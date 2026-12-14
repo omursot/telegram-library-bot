@@ -113,7 +113,7 @@ def _sent_lang(s: str) -> str:
     ar_score = len(toks & ar_words) + (2 if "ي" in s or "ك" in s else 0)
     return "fa" if fa_score >= ar_score else "ar"
 
-def _extractive_answer(query: str, hits: list[tuple[Chunk, float]]) -> str:
+def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentences: int = 5) -> str:
     """No-LLM mode: answer = the most relevant sentences, each cited.
     Nothing is invented; every sentence comes verbatim from a source.
     Cross-lingual hits (fa question, ar source) pick sentences by semantic
@@ -273,12 +273,12 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]]) -> str:
                     picked.append((s, i))
     if not picked:
         return NOT_FOUND
-    # de-duplicate, keep order, cap at 5 sentences
+    # de-duplicate, keep order, cap the sentence count (deep mode keeps more)
     seen, uniq = set(), []
     for s, i in picked:
         if s not in seen:
             seen.add(s); uniq.append((s, i))
-    uniq = uniq[:5]
+    uniq = uniq[:max_sentences]
     # renumber citations so the source list contains only sources actually used
     used_order = []
     for _, i in uniq:
@@ -305,35 +305,96 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]]) -> str:
         note = "\n(بخشی از پاسخ از منبع عربی آمده است؛ با فعال شدن ترجمه هوشمند، همین بخش به فارسی برگردانده می‌شود.)" if q_lang == "fa" else ""
     return "بر اساس منابع:\n" + "\n".join(out) + note + "\n" + format_sources(query, used_hits)
 
-def _llm_answer(query: str, hits: list[tuple[Chunk, float]]) -> str | None:
+def _llm_client():
     key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
     if not key:
-        return None
+        return None, None
+    from openai import OpenAI
+    return OpenAI(api_key=key, base_url=os.getenv("LLM_BASE_URL") or None), os.getenv("LLM_MODEL", "gpt-4o-mini")
+
+def _llm_chat(client, model, system, user, max_tokens):
+    resp = client.chat.completions.create(
+        model=model, temperature=0.1, max_tokens=max_tokens,
+        messages=[{"role": "system", "content": system},
+                  {"role": "user", "content": user}])
+    return (resp.choices[0].message.content or "").strip()
+
+def _check_citations(text: str, n_hits: int) -> str | None:
+    """Drop citations that do not exist; require at least one valid citation."""
+    valid = {str(i) for i in range(1, n_hits + 1)}
+    used = set(re.findall(r"\[(\d+)\]", text))
+    text = re.sub(r"\[(\d+)\]", lambda m: m.group(0) if m.group(1) in valid else "", text)
+    return text if (used & valid) else None
+
+def _expand_queries(query: str) -> list[str]:
+    """Deep mode only: ask the LLM for up to 3 alternative search phrasings
+    (Persian and Arabic terms) so retrieval reaches sources that phrase the
+    topic differently. Expansions only widen retrieval; the answer is still
+    grounded solely in retrieved sources."""
     try:
-        from openai import OpenAI
-        client = OpenAI(api_key=key, base_url=os.getenv("LLM_BASE_URL") or None)
+        client, model = _llm_client()
+        if client is None:
+            return []
+        text = _llm_chat(
+            client, model,
+            "تو برای جست‌وجو در یک کتابخانه فارسی و عربی، عبارت‌های جست‌وجوی جایگزین پیشنهاد می‌دهی.",
+            f"سؤال: {query}\n\nحداکثر ۳ عبارت جست‌وجوی کوتاه و متفاوت برای پیدا کردن پاسخ این سؤال در کتاب‌ها بنویس؛ "
+            "یکی با واژه‌های فارسی، یکی با واژه‌های عربی معادل، و یکی با مترادف یا صورت دیگر موضوع. "
+            "هر عبارت در یک خط جدا، بدون شماره و توضیح اضافه.", 200)
+        out = []
+        for line in text.splitlines():
+            line = line.strip(" -•\t0123456789.۰۱٢٣٤٥٦٧٨٩")
+            if len(line) >= 4 and line != query:
+                out.append(line)
+        return out[:3]
+    except Exception as e:
+        print(f"LLM expand failed: {e}", flush=True)
+        return []
+
+_BASE_RULES = ("تو فقط بر اساس متن‌های داده‌شده جواب می‌دهی. هیچ اطلاعاتی بیرون از این متن‌ها اضافه نکن. "
+               "برای هر ادعا ارجاع [شماره] بگذار. اگر پاسخ در متن‌ها نیست، دقیقاً بنویس: در منابع موجود پیدا نشد. "
+               "به زبان سؤال جواب بده. "
+               "اگر سؤال فارسی است و شاهد در منبع عربی است، معنای شاهد عربی را وفادارانه به فارسی ترجمه کن و در پاسخ بیاور؛ "
+               "ترجمه باید دقیقاً همان معنای متن عربی باشد و چیزی به آن اضافه یا از آن کم نشود. "
+               "اگر سؤال عربی است و شاهد فارسی است، همین کار را برعکس انجام بده.")
+
+def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast") -> str | None:
+    try:
+        client, model = _llm_client()
+        if client is None:
+            return None
+        per_chunk = 1500 if mode == "deep" else 4000
         context = "\n\n".join(
-            f"[{i}] ({ch.title}{'، صفحه '+str(ch.page) if ch.page else ''}{'، '+ch.section if ch.section else ''})\n{ch.text}"
+            f"[{i}] ({ch.title}{'، صفحه '+str(ch.page) if ch.page else ''}{'، '+ch.section if ch.section else ''})\n{ch.text[:per_chunk]}"
             for i, (ch, _) in enumerate(hits, start=1))
-        system = ("تو فقط بر اساس متن‌های داده‌شده جواب می‌دهی. هیچ اطلاعاتی بیرون از این متن‌ها اضافه نکن. "
-                  "برای هر ادعا ارجاع [شماره] بگذار. اگر پاسخ در متن‌ها نیست، دقیقاً بنویس: در منابع موجود پیدا نشد. "
-                  "به زبان سؤال جواب بده و کوتاه و دقیق باش. "
-                  "اگر سؤال فارسی است و شاهد در منبع عربی است، معنای شاهد عربی را وفادارانه به فارسی ترجمه کن و در پاسخ بیاور؛ "
-                  "ترجمه باید دقیقاً همان معنای متن عربی باشد و چیزی به آن اضافه یا از آن کم نشود. "
-                  "اگر سؤال عربی است و شاهد فارسی است، همین کار را برعکس انجام بده.")
-        resp = client.chat.completions.create(
-            model=os.getenv("LLM_MODEL", "gpt-4o-mini"), temperature=0.1,
-            messages=[{"role": "system", "content": system},
-                      {"role": "user", "content": f"سؤال: {query}\n\nمتن منابع:\n{context}"}])
-        text = (resp.choices[0].message.content or "").strip()
-        # Citation check: drop citations that do not exist; require at least one valid citation
-        valid = {str(i) for i in range(1, len(hits) + 1)}
-        used = set(re.findall(r"\[(\d+)\]", text))
-        text = re.sub(r"\[(\d+)\]", lambda m: m.group(0) if m.group(1) in valid else "", text)
-        if not (used & valid):
+        if mode == "deep":
+            # Pass 1: map the evidence in each source before composing.
+            evidence = _llm_chat(
+                client, model, _BASE_RULES,
+                f"سؤال: {query}\n\nمتن منابع:\n{context}\n\n"
+                "برای هر منبع شماره‌دار، نکته‌های مرتبط با سؤال را جداگانه و کوتاه فهرست کن و برای هر نکته ارجاع [شماره] بگذار. "
+                "اگر منبعی به سؤال ربطی ندارد بنویس: نامرتبط. فقط همین فهرست را بنویس.", 1400)
+            # Pass 2: compose a thorough, structured answer from the evidence map.
+            text = _llm_chat(
+                client, model, _BASE_RULES,
+                f"سؤال: {query}\n\nنقشه شواهد منابع:\n{evidence}\n\nمتن منابع:\n{context}\n\n"
+                "بر اساس نقشه شواهد و متن منابع، یک پاسخ عمیق و کامل بنویس با این ساختار:\n"
+                "۱) «پاسخ کوتاه»: نتیجه اصلی در چند جمله.\n"
+                "۲) «بررسی منابع»: هر منبع مرتبط چه می‌گوید؛ اگر منابع با هم اختلاف دارند، اختلاف را صریح بگو.\n"
+                "۳) «جمع‌بندی»: نتیجه‌گیری از مجموع منابع.\n"
+                "برای هر ادعا ارجاع [شماره] بگذار و هیچ مطلبی بیرون از منابع نیاور.", 2400)
+        else:
+            text = _llm_chat(
+                client, model,
+                _BASE_RULES + " کوتاه، روان و دقیق جواب بده؛ مثل یک دستیار هوش مصنوعی توضیح بده اما فقط از روی همین متن‌ها.",
+                f"سؤال: {query}\n\nمتن منابع:\n{context}", 700)
+        text = _check_citations(text, len(hits))
+        if text is None:
+            print("LLM answer rejected: no valid citation", flush=True)
             return None  # uncited answer -> fall back to extractive (safe)
         return text + "\n" + format_sources(query, hits)
-    except Exception:
+    except Exception as e:
+        print(f"LLM answer failed: {e}", flush=True)
         return None
 
 _POINTER_RE = re.compile(r"(?:پرسش|سؤال|السؤال|سوال)\s*[:：]?\s*([0-9۰-۹٠-٩]+)")
@@ -532,8 +593,23 @@ def _pointer_followup(query: str, hits: list[tuple[Chunk, float]]) -> list[tuple
     topic_hits = [(ch, sc) for ch, sc in extra if ch.id not in seen]
     return book_hits, topic_hits
 
-def answer_question(query: str, top_k: int = 6) -> tuple[str, list[tuple[Chunk, float]]]:
-    hits = search(query, top_k=top_k)
+def answer_question(query: str, mode: str = "fast") -> tuple[str, list[tuple[Chunk, float]]]:
+    """mode='fast': top sources, one concise LLM pass.
+    mode='deep': wider retrieval (query expansion + more sources) and a
+    two-pass LLM answer (evidence map, then structured composition)."""
+    deep = mode == "deep"
+    hits = search(query, top_k=14 if deep else 6)
+    if deep:
+        seen = {ch.id for ch, _ in hits}
+        for alt in _expand_queries(query):
+            try:
+                for ch, sc in search(alt, top_k=8):
+                    if ch.id not in seen:
+                        seen.add(ch.id)
+                        hits.append((ch, sc))
+            except Exception as e:
+                print(f"deep expansion search failed: {e}", flush=True)
+        _malloc_trim()
     if not hits:
         return NOT_FOUND, []
     book_hits, topic_hits = _pointer_followup(query, hits)
@@ -545,9 +621,12 @@ def answer_question(query: str, top_k: int = 6) -> tuple[str, list[tuple[Chunk, 
             if ch.id not in seen:
                 seen.add(ch.id)
                 merged.append((ch, sc))
-        hits = merged[:10]
+        hits = merged[:24 if deep else 10]
+    elif deep:
+        hits = hits[:24]
     _malloc_trim()
-    llm = _llm_answer(query, hits)
+    print(f"answer mode={mode} hits={len(hits)}", flush=True)
+    llm = _llm_answer(query, hits, mode=mode)
     if llm:
         return llm, hits
-    return _extractive_answer(query, hits), hits
+    return _extractive_answer(query, hits, max_sentences=10 if deep else 5), hits

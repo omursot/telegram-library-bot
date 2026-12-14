@@ -117,6 +117,22 @@ def recent_qa(user_id: int, limit: int = 5):
                          (user_id, limit)).fetchall()
     return [dict(r) for r in rows]
 
+def get_mode(user_id: int) -> str:
+    """Per-user answer mode: 'fast' (default) or 'deep'."""
+    init_db()
+    with _conn() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS user_modes(user_id INTEGER PRIMARY KEY, mode TEXT NOT NULL)")
+        row = c.execute("SELECT mode FROM user_modes WHERE user_id=?", (user_id,)).fetchone()
+    return row[0] if row and row[0] in ("fast", "deep") else "fast"
+
+def set_mode(user_id: int, mode: str):
+    init_db()
+    with _conn() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS user_modes(user_id INTEGER PRIMARY KEY, mode TEXT NOT NULL)")
+        c.execute("INSERT INTO user_modes(user_id,mode) VALUES(?,?) "
+                  "ON CONFLICT(user_id) DO UPDATE SET mode=excluded.mode",
+                  (user_id, "deep" if mode == "deep" else "fast"))
+
 def source_id_for(uri: str, title: str) -> str:
     return hashlib.sha256(f"{uri}|{title}".encode()).hexdigest()[:16]
 

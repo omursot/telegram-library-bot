@@ -12,6 +12,7 @@ Setup:
      (or .env). Get your numeric id from @userinfobot or this bot's /whoami.
   3) pip install -r requirements.txt && python bot.py
 """
+import asyncio
 import os
 import tempfile
 
@@ -23,7 +24,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 from app import access
 from app.answer import answer_question
 from app.ingest import ingest_file, ingest_url
-from app.store import get_chunk, list_sources, log_qa, recent_qa
+from app.store import get_chunk, get_mode, list_sources, log_qa, recent_qa, set_mode
 
 load_dotenv()
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -80,6 +81,14 @@ def ensure_semantic_assets():
 ensure_library_db()
 ensure_semantic_assets()
 LAST_HITS: dict[int, list[str]] = {}
+LAST_Q: dict[int, str] = {}
+MODE_LABEL = {"fast": "⚡ حالت سریع", "deep": "🔍 حالت عمیق"}
+
+def _mode_keyboard(current: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(("✅ " if current == "fast" else "") + "⚡ سریع", callback_data="mode:fast"),
+        InlineKeyboardButton(("✅ " if current == "deep" else "") + "🔍 عمیق", callback_data="mode:deep"),
+    ]])
 
 def _chat_type(update: Update) -> str:
     return update.effective_chat.type if update.effective_chat else "private"
@@ -97,10 +106,44 @@ async def whoami(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not access.can_ask(update.effective_user.id, _chat_type(update)):
         await _deny(update); return
+    mode = get_mode(update.effective_user.id)
     await update.message.reply_text(
         "سلام رضا جان! سؤالت را بپرس؛ فقط از روی کتاب‌ها و مقاله‌های کتابخانه‌ات جواب می‌دهم و منبع دقیقش را می‌آورم.\n"
-        "دستورها: /sources فهرست منابع، /history سؤال‌های اخیر\n"
-        "برای افزودن منبع، فایل PDF/DOCX/TXT/MD بفرست یا از /addurl استفاده کن.")
+        f"حالت پاسخ فعلی: {MODE_LABEL[mode]}\n"
+        "⚡ سریع: پاسخ کوتاه و مستقیم از بهترین منابع.\n"
+        "🔍 عمیق: جست‌وجوی گسترده‌تر در منابع بیشتر و پاسخ کامل و ساخت‌یافته؛ کمی دیرتر آماده می‌شود.\n"
+        "دستورها: /fast حالت سریع، /deep حالت عمیق، /sources فهرست منابع، /history سؤال‌های اخیر\n"
+        "برای افزودن منبع، فایل PDF/DOCX/TXT/MD بفرست یا از /addurl استفاده کن.",
+        reply_markup=_mode_keyboard(mode))
+
+async def mode_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not access.can_ask(update.effective_user.id, _chat_type(update)):
+        await _deny(update); return
+    mode = get_mode(update.effective_user.id)
+    await update.message.reply_text(
+        f"حالت پاسخ فعلی: {MODE_LABEL[mode]}\nحالت را انتخاب کن:",
+        reply_markup=_mode_keyboard(mode))
+
+async def fast_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not access.can_ask(update.effective_user.id, _chat_type(update)):
+        await _deny(update); return
+    set_mode(update.effective_user.id, "fast")
+    await update.message.reply_text("⚡ حالت سریع فعال شد؛ پاسخ‌ها کوتاه و مستقیم می‌آیند.")
+
+async def deep_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not access.can_ask(update.effective_user.id, _chat_type(update)):
+        await _deny(update); return
+    set_mode(update.effective_user.id, "deep")
+    await update.message.reply_text("🔍 حالت عمیق فعال شد؛ منابع بیشتری بررسی می‌شود و پاسخ کامل‌تر می‌آید، کمی دیرتر.")
+
+async def mode_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not access.can_ask(q.from_user.id, "private"):
+        await q.message.reply_text("این ربات خصوصی است."); return
+    mode = q.data.split(":")[1]
+    set_mode(q.from_user.id, mode)
+    await q.message.reply_text(f"{MODE_LABEL[mode]} فعال شد.")
 
 async def sources(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not access.can_see_sources(update.effective_user.id, _chat_type(update)):
@@ -152,22 +195,52 @@ async def handle_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             await update.message.reply_text(f"نشد: {e}")
 
+async def _answer_and_send(message, uid: int, q: str, mode: str):
+    async def _typing():
+        while True:
+            await message.chat.send_action("typing")
+            await asyncio.sleep(4)
+    typing = asyncio.create_task(_typing())
+    try:
+        text, hits = await asyncio.to_thread(answer_question, q, mode)
+    finally:
+        typing.cancel()
+    log_qa(uid, q, text, [ch.chunk_id for ch, _ in hits])
+    LAST_HITS[uid] = [ch.chunk_id for ch, _ in hits]
+    LAST_Q[uid] = q
+    rows = []
+    if hits:
+        rows += [[InlineKeyboardButton(f"متن کامل منبع {i}", callback_data=f"full:{i-1}")]
+                 for i in range(1, len(hits) + 1)]
+    other = "deep" if mode == "fast" else "fast"
+    rows.append([InlineKeyboardButton(
+        "🔍 همین سؤال را عمیق‌تر جواب بده" if other == "deep" else "⚡ همین سؤال را سریع و خلاصه جواب بده",
+        callback_data=f"re:{other}")])
+    keyboard = InlineKeyboardMarkup(rows)
+    text = f"{MODE_LABEL[mode]}\n" + text
+    for i in range(0, len(text), 4000):
+        await message.reply_text(text[i:i + 4000], reply_markup=keyboard if i == 0 else None)
+
 async def handle_question(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if _chat_type(update) != "private":
         return  # private bot: never answer in groups
     if not access.can_ask(update.effective_user.id, _chat_type(update)):
         await _deny(update); return
     q = update.message.text.strip()
-    await update.message.chat.send_action("typing")
-    text, hits = answer_question(q)
-    log_qa(update.effective_user.id, q, text, [ch.chunk_id for ch, _ in hits])
-    LAST_HITS[update.effective_user.id] = [ch.chunk_id for ch, _ in hits]
-    keyboard = None
-    if hits:
-        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(f"متن کامل منبع {i}", callback_data=f"full:{i-1}")]
-                                         for i in range(1, len(hits) + 1)])
-    for i in range(0, len(text), 4000):
-        await update.message.reply_text(text[i:i + 4000], reply_markup=keyboard if i == 0 else None)
+    await _answer_and_send(update.message, update.effective_user.id, q,
+                           get_mode(update.effective_user.id))
+
+async def reanswer(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not access.can_ask(q.from_user.id, "private"):
+        await q.message.reply_text("این ربات خصوصی است."); return
+    mode = q.data.split(":")[1]
+    set_mode(q.from_user.id, mode)
+    last = LAST_Q.get(q.from_user.id)
+    if not last:
+        await q.message.reply_text(f"{MODE_LABEL[mode]} فعال شد؛ سؤالت را بپرس."); return
+    await _answer_and_send(q.message, q.from_user.id, last, mode)
 
 async def full_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -191,6 +264,9 @@ def main():
         print("WARNING: private mode but ADMIN_IDS is empty; use /whoami and set ADMIN_IDS/ALLOWED_IDS.")
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("mode", mode_cmd))
+    app.add_handler(CommandHandler("fast", fast_cmd))
+    app.add_handler(CommandHandler("deep", deep_cmd))
     app.add_handler(CommandHandler("whoami", whoami))
     app.add_handler(CommandHandler("sources", sources))
     app.add_handler(CommandHandler("history", history))
@@ -198,6 +274,8 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL, handle_file))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_question))
     app.add_handler(CallbackQueryHandler(full_text, pattern=r"^full:"))
+    app.add_handler(CallbackQueryHandler(mode_callback, pattern=r"^mode:"))
+    app.add_handler(CallbackQueryHandler(reanswer, pattern=r"^re:"))
     print("Private bot is running (polling)…")
     app.run_polling()
 
