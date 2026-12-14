@@ -86,9 +86,24 @@ def garble_score(text: str) -> float:
             score += 0.05
     return score
 
+def _visual_ratio(text: str) -> float:
+    """Share of sentences that look visual-order reversed (preposition-
+    final or verb-initial) — garble_score alone misses word-order
+    damage (تفسیر scored 0.036 while its lines were reversed)."""
+    sents = [s.strip() for s in re.split(r"[.؟!؛\n]", text) if len(s.split()) >= 6]
+    if not sents:
+        return 0.0
+    verb_start = {"است", "بود", "شد", "می‌شود", "شود", "کند", "دارد", "باشد", "نیست", "خواهد"}
+    bad = 0
+    for s in sents:
+        toks = [t.strip("،.:؛؟()«»") for t in s.split()]
+        if toks and (toks[-1] in _PREP_END or toks[0] in verb_start):
+            bad += 1
+    return bad / len(sents)
+
 def _pages_garble(pages: list) -> float:
     sample = " ".join(t for _, _, t in pages[:8])[:20000]
-    return garble_score(sample)
+    return garble_score(sample) + 0.5 * _visual_ratio(sample)
 
 _PREP_END = {"و", "که", "در", "به", "از", "با", "را", "برای", "تا", "یا", "هم", "نیز", "بر",
              "فی", "من", "الی", "علی", "ما", "لا", "لم", "لن", "ان", "أن", "إن", "به‌سوی"}

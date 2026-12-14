@@ -6,7 +6,7 @@
 """
 import argparse
 
-from .answer import answer_question
+from .answer import answer_question, compose_answer_text
 from .ingest import ingest_file, ingest_url
 from .store import list_sources, delete_source
 
@@ -29,7 +29,7 @@ def main():
     elif args.cmd == "delete":
         print("deleted" if delete_source(args.source_id) else "not found")
     elif args.cmd == "ask":
-        text, hits = answer_question(args.question); print(text); print(f"\n-- hits: {len(hits)}")
+        result = answer_question(args.question); print(compose_answer_text(args.question, result)); print(f"\n-- hits: {len(result['hits'])}")
 
 if __name__ == "__main__":
     main()

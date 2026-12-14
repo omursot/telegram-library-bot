@@ -18,7 +18,8 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from .answer import NOT_FOUND, _cite_label, _evidence_quote, answer_question
+from .answer import (NOT_FOUND, _chunk_lang, _cite_label, _evidence_quote,
+                     _translate_to_fa, answer_question, display_clean)
 from .store import get_chunk, log_qa
 
 app = FastAPI(title="Library Q&A", docs_url=None, redoc_url=None)
@@ -68,26 +69,31 @@ def _run_job(job_id: str, question: str, mode: str):
     with _jobs_lock:
         _jobs[job_id]["status"] = "running"
     try:
-        text, hits = answer_question(question, mode=mode)
-        body = text
-        marker = "\nمنابع:"
-        if marker in text:
-            body = text.split(marker)[0].rstrip()
-        sources = []
-        for i, (ch, _sc) in enumerate(hits, start=1):
-            sources.append({
+        result = answer_question(question, mode=mode)
+        hits = result["hits"]
+        body = result["answer"]
+        def _src(i, ch):
+            d = {
                 "n": i,
                 "label": _cite_label(i, ch).split("\n")[0],
-                "quote": _evidence_quote(question, ch),
+                "quote": display_clean(_evidence_quote(question, ch)),
                 "chunk_id": ch.chunk_id,
-            })
+                "lang": _chunk_lang(ch),
+            }
+            if d["lang"] == "ar":
+                tr = _translate_to_fa(ch)
+                if tr:
+                    d["translation"] = tr
+            return d
+        sources = [_src(i, ch) for i, (ch, _sc) in enumerate(hits, start=1)]
+        related = [_src(0, ch) for ch, _sc in result.get("related") or []]
         try:
-            log_qa(0, question, text, [ch.chunk_id for ch, _ in hits])
+            log_qa(0, question, body, [ch.chunk_id for ch, _ in hits])
         except Exception:
             pass
         with _jobs_lock:
             _jobs[job_id].update(status="done", answer=body, sources=sources,
-                                 found=bool(hits) and text != NOT_FOUND)
+                                 related=related, found=result.get("found", bool(hits)))
     except Exception as e:
         print(f"web job failed: {e}", flush=True)
         with _jobs_lock:
@@ -174,4 +180,4 @@ def chunk(chunk_id: str):
     ch = get_chunk(chunk_id)
     if not ch:
         raise HTTPException(status_code=404, detail="یافت نشد.")
-    return {"label": _cite_label(0, ch).split("\n")[0], "text": ch.text}
+    return {"label": _cite_label(0, ch).split("\n")[0], "text": display_clean(ch.text)}

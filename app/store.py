@@ -104,6 +104,24 @@ def _to_chunk(row: sqlite3.Row) -> Chunk:
         chunk_index=row["chunk_index"], text=_row_text(row),
     )
 
+def get_translation(chunk_id: str) -> str | None:
+    try:
+        with _conn() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS translations (chunk_id TEXT PRIMARY KEY, fa_text TEXT)")
+            row = c.execute("SELECT fa_text FROM translations WHERE chunk_id=?", (chunk_id,)).fetchone()
+            return row[0] if row else None
+    except Exception:
+        return None
+
+def save_translation(chunk_id: str, fa_text: str):
+    try:
+        with _conn() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS translations (chunk_id TEXT PRIMARY KEY, fa_text TEXT)")
+            c.execute("INSERT OR REPLACE INTO translations (chunk_id, fa_text) VALUES (?,?)",
+                      (chunk_id, fa_text))
+    except Exception:
+        pass
+
 def log_qa(user_id: int, question: str, answer: str, chunk_ids: list[str]):
     init_db()
     with _conn() as c:

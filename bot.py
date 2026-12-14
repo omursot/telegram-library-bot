@@ -22,7 +22,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 from app import access
-from app.answer import answer_question
+from app.answer import answer_question, compose_answer_text
 from app.ingest import ingest_file, ingest_url
 from app.store import get_chunk, get_mode, list_sources, log_qa, recent_qa, set_mode
 
@@ -35,15 +35,50 @@ def ensure_library_db():
     from app.store import db_path
     path = db_path()
     url = os.getenv("LIBRARY_DB_URL", "")
+    marker = path + ".url"
     if os.path.exists(path) and os.path.getsize(path) > 0:
-        return
+        # Re-download when the configured library URL changes (repaired
+        # library releases), not only on first deploy.
+        try:
+            if not url or open(marker).read().strip() == url:
+                return
+        except Exception:
+            if not url:
+                return
     if not url:
         return
     import urllib.request
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".download"
     urllib.request.urlretrieve(url, tmp)
+    # Preserve runtime tables (user modes, Q&A log, cached translations)
+    # from the previous library file across a library upgrade.
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        try:
+            import sqlite3
+            old = sqlite3.connect(path)
+            new = sqlite3.connect(tmp)
+            for table in ("user_modes", "qa_log", "translations"):
+                try:
+                    cols = [r[1] for r in old.execute(f"PRAGMA table_info({table})")]
+                    if not cols:
+                        continue
+                    new.execute(f"CREATE TABLE IF NOT EXISTS {table} ({','.join(cols)})")
+                    rows = old.execute(f"SELECT * FROM {table}").fetchall()
+                    if rows:
+                        ph = ",".join("?" * len(cols))
+                        new.executemany(f"INSERT OR IGNORE INTO {table} VALUES ({ph})", rows)
+                except Exception:
+                    pass
+            new.commit()
+            old.close(); new.close()
+        except Exception:
+            pass
     os.replace(tmp, path)
+    try:
+        open(marker, "w").write(url)
+    except Exception:
+        pass
 
 def ensure_semantic_assets():
     """Download the precomputed embeddings + ONNX model on first run when
@@ -202,9 +237,11 @@ async def _answer_and_send(message, uid: int, q: str, mode: str):
             await asyncio.sleep(4)
     typing = asyncio.create_task(_typing())
     try:
-        text, hits = await asyncio.to_thread(answer_question, q, mode)
+        result = await asyncio.to_thread(answer_question, q, mode)
     finally:
         typing.cancel()
+    hits = result["hits"]
+    text = compose_answer_text(q, result)
     log_qa(uid, q, text, [ch.chunk_id for ch, _ in hits])
     LAST_HITS[uid] = [ch.chunk_id for ch, _ in hits]
     LAST_Q[uid] = q

@@ -102,8 +102,12 @@ footer{margin-top:28px;color:var(--muted);font-size:13px;text-align:center}
     <span class="badge" id="modeBadge"></span>
     <div class="answer" id="answer"></div>
     <div class="sources" id="sourcesBox" style="display:none">
-      <h2>منابع</h2>
+      <h2>📚 منابع</h2>
       <div id="sources"></div>
+    </div>
+    <div class="sources" id="relatedBox" style="display:none">
+      <h2>🔗 موضوع‌های نزدیک به سؤال شما</h2>
+      <div id="related"></div>
     </div>
   </div>
 
@@ -133,17 +137,18 @@ function renderAnswer(text){
   h=h.replace(/\[(\d+)\]/g,(m,n)=>`<sup><a href="#src-${n}">[${faNum(n)}]</a></sup>`);
   $('answer').innerHTML=h;
 }
-function renderSources(sources){
-  const box=$('sourcesBox'),list=$('sources');list.innerHTML='';
-  if(!sources||!sources.length){box.style.display='none';return;}
+function renderCards(boxId,listId,items,numbered){
+  const box=$(boxId),list=$(listId);list.innerHTML='';
+  if(!items||!items.length){box.style.display='none';return;}
   box.style.display='block';
-  sources.forEach(s=>{
-    const d=document.createElement('div');d.className='src';d.id='src-'+s.n;
-    d.innerHTML=`<div class="lbl">[${faNum(s.n)}] ${esc(s.label)}</div><div class="q">«${esc(s.quote)}»</div>`;
-    const b=document.createElement('button');b.type='button';b.textContent='متن کامل این بخش';
+  items.forEach(s=>{
+    const d=document.createElement('div');d.className='src';if(numbered)d.id='src-'+s.n;
+    d.innerHTML=`<div class="lbl">${numbered?'['+faNum(s.n)+'] ':''}${esc(s.label)}</div><div class="q">«${esc(s.quote)}»</div>`;
+    const b=document.createElement('button');b.type='button';b.textContent=s.translation?'متن کامل (ترجمه فارسی)':'متن کامل این بخش';
     const f=document.createElement('div');f.className='full';
     b.onclick=async()=>{
-      if(f.style.display==='block'){f.style.display='none';b.textContent='متن کامل این بخش';return;}
+      if(f.style.display==='block'){f.style.display='none';b.textContent=s.translation?'متن کامل (ترجمه فارسی)':'متن کامل این بخش';return;}
+      if(s.translation){f.textContent=s.translation;f.style.display='block';b.textContent='بستن متن کامل';return;}
       b.textContent='در حال آوردن…';
       try{const r=await fetch('/api/chunk/'+s.chunk_id);const j=await r.json();f.textContent=j.text||'';}
       catch(e){f.textContent='نشد؛ دوباره تلاش کن.';}
@@ -152,6 +157,8 @@ function renderSources(sources){
     d.appendChild(b);d.appendChild(f);list.appendChild(d);
   });
 }
+function renderSources(sources){renderCards('sourcesBox','sources',sources,true);}
+function renderRelated(related){renderCards('relatedBox','related',related,false);}
 function saveHist(q){
   const h=JSON.parse(localStorage.getItem('hist')||'[]');
   const nh=[q,...h.filter(x=>x!==q)].slice(0,8);
@@ -196,6 +203,7 @@ async function ask(){
         $('modeBadge').textContent=jj.mode==='deep'?'🔍 حالت عمیق':'⚡ حالت سریع';
         renderAnswer(jj.answer||'');
         renderSources(jj.sources);
+        renderRelated(jj.related);
         $('result').style.display='block';
         saveHist(q);
         break;
@@ -207,6 +215,7 @@ async function ask(){
     $('modeBadge').textContent='خطا';
     $('answer').innerHTML='<span class="err">'+esc(e.message)+'</span>';
     $('sourcesBox').style.display='none';
+    $('relatedBox').style.display='none';
     $('result').style.display='block';
   }finally{
     clearInterval(timer);$('status').style.display='none';$('askBtn').disabled=false;

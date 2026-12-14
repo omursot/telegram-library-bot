@@ -24,17 +24,19 @@ def main():
     assert get_mode(42) == "fast"
 
     # fast mode (extractive fallback without an LLM key)
-    text, hits = answer_question("بدن انسان چند درصد آب دارد؟", mode="fast")
+    r = answer_question("بدن انسان چند درصد آب دارد؟", mode="fast")
+    text, hits = r["answer"], r["hits"]
     assert hits and "[1]" in text and "شصت درصد" in text, text
 
     # deep mode (wider retrieval; extractive fallback keeps citations)
-    text_d, hits_d = answer_question("بدن انسان چند درصد آب دارد؟", mode="deep")
+    r_d = answer_question("بدن انسان چند درصد آب دارد؟", mode="deep")
+    text_d, hits_d = r_d["answer"], r_d["hits"]
     assert hits_d and "[1]" in text_d and "شصت درصد" in text_d, text_d
 
     # refusal holds in both modes
     for m in ("fast", "deep"):
-        t, _ = answer_question("قیمت بیت‌کوین امروز چقدر است؟", mode=m)
-        assert "پیدا نشد" in t, (m, t)
+        r = answer_question("قیمت بیت‌کوین امروز چقدر است؟", mode=m)
+        assert "پیدا نشد" in r["answer"], (m, r["answer"])
 
     print("MODE TESTS PASSED")
 

@@ -131,7 +131,7 @@ def _sent_lang(s: str) -> str:
     ar_score = len(toks & ar_words) + (2 if "ي" in s or "ك" in s else 0)
     return "fa" if fa_score >= ar_score else "ar"
 
-def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentences: int = 5) -> str:
+def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentences: int = 5) -> tuple[str, list[tuple[Chunk, float]]]:
     """No-LLM mode: answer = the most relevant sentences, each cited.
     Nothing is invented; every sentence comes verbatim from a source.
     Cross-lingual hits (fa question, ar source) pick sentences by semantic
@@ -290,7 +290,7 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                 if effective_overlap(q, compounds, _dtoks(s)) >= need:
                     picked.append((s, i))
     if not picked:
-        return NOT_FOUND
+        return NOT_FOUND, []
     # de-duplicate, keep order, cap the sentence count (deep mode keeps more)
     seen, uniq = set(), []
     for s, i in picked:
@@ -321,7 +321,7 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
     note = ""
     if has_cross:
         note = "\n(بخشی از پاسخ از منبع عربی آمده است؛ با فعال شدن ترجمه هوشمند، همین بخش به فارسی برگردانده می‌شود.)" if q_lang == "fa" else ""
-    return "بر اساس منابع:\n" + "\n".join(out) + note + "\n" + format_sources(query, used_hits)
+    return "بر اساس منابع:\n" + "\n".join(out) + note, used_hits
 
 def _llm_client():
     key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
@@ -410,11 +410,14 @@ def _select_judged(pool: list[tuple[Chunk, float]], scores: dict[int, int],
 
 def _judge_pool(query: str, understanding: dict | None,
                 pool: list[tuple[Chunk, float]], anchors: set,
-                limit: int) -> list[tuple[Chunk, float]] | None:
+                limit: int) -> tuple[list[tuple[Chunk, float]], list[tuple[Chunk, float]]] | None:
     """Read the candidate texts and judge which of them actually answer
     this question — the step that separates understanding from plain
-    search. Returns None when judging is unavailable (caller falls back
-    to retrieval order); returns [] when nothing answers the question."""
+    search. Returns (kept, related): kept chunks answer the question;
+    related chunks are nearby places that may also interest the asker
+    (score 2 beyond the limit, or score 1 carrying an anchor word).
+    Returns None when judging is unavailable (caller falls back to
+    retrieval order); kept=[] when nothing answers the question."""
     try:
         client, model = _llm_client()
         if client is None or not pool:
@@ -453,9 +456,21 @@ def _judge_pool(query: str, understanding: dict | None,
         if not scores:
             return None
         kept = _select_judged(pool, scores, anchors, limit)
+        kept_ids = {ch.id for ch, _ in kept}
+        ranked = sorted(range(len(pool)), key=lambda i: (-scores.get(i, 0), i))
+        related = []
+        for i in ranked:
+            ch = pool[i][0]
+            if ch.id in kept_ids:
+                continue
+            s = scores.get(i, 0)
+            if s >= 2 or (s == 1 and _chunk_anchor_count(ch, anchors) >= 1):
+                related.append(pool[i])
+            if len(related) >= 5:
+                break
         hist = {s: sum(1 for v in scores.values() if v == s) for s in (3, 2, 1, 0)}
-        print(f"judge pool={len(pool)} scores={hist} kept={len(kept)}", flush=True)
-        return kept
+        print(f"judge pool={len(pool)} scores={hist} kept={len(kept)} related={len(related)}", flush=True)
+        return kept, related
     except Exception as e:
         print(f"LLM judge failed: {e}", flush=True)
         return None
@@ -490,8 +505,9 @@ _BASE_RULES = ("تو فقط بر اساس متن‌های داده‌شده جو
                "به زبان سؤال جواب بده. "
                "مستقیم به همان موضوعی که پرسیده شده جواب بده و پاسخ را با پاسخ مستقیم به سؤال شروع کن؛ "
                "منابعی که درباره موضوع سؤال نیستند را نادیده بگیر و مطلب نامرتبط به سؤال (مثل بحث‌های دیگر همان متن‌ها) را در پاسخ نیاور. "
-               "اگر سؤال فارسی است و شاهد در منبع عربی است، معنای شاهد عربی را وفادارانه به فارسی ترجمه کن و در پاسخ بیاور؛ "
-               "ترجمه باید دقیقاً همان معنای متن عربی باشد و چیزی به آن اضافه یا از آن کم نشود. "
+               "منابع فارسی را اول بیاور و منابع عربی را بعد از آن‌ها. "
+               "اگر سؤال فارسی است و شاهد در منبع عربی است، معنای شاهد عربی را به فارسی سلیس و روان ترجمه کن و در پاسخ بیاور؛ "
+               "ترجمه طبیعی و روان باشد، نه کلمه‌به‌کلمه و خشک، ولی دقیقاً همان معنای متن عربی حفظ شود و چیزی به آن اضافه یا از آن کم نشود. "
                "اگر سؤال عربی است و شاهد فارسی است، همین کار را برعکس انجام بده.")
 
 _QUESTION_WORDS = {"یعنی", "چی", "چیست", "چرا", "چگونه", "چطور", "کی", "کجا",
@@ -586,7 +602,7 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
         if text is None:
             print("LLM answer rejected: no valid citation", flush=True)
             return None  # uncited answer -> fall back to extractive (safe)
-        return text + "\n" + format_sources(query, hits)
+        return text
     except Exception as e:
         print(f"LLM answer failed: {e}", flush=True)
         return None
@@ -868,8 +884,105 @@ def _diversify(hits: list[tuple[Chunk, float]], limit: int, per_source: int,
     selected.sort(key=lambda x: x[1], reverse=True)
     return head + selected
 
-def answer_question(query: str, mode: str = "fast") -> tuple[str, list[tuple[Chunk, float]]]:
-    """mode='fast': top sources, one concise LLM pass.
+_AHMED_AUTHOR = ("احمدالحسن", "احمد الحسن", "أحمد الحسن", "احمدالحسن(ع)", "سید احمد")
+
+def _chunk_lang(ch: Chunk) -> str:
+    """'fa' when the chunk carries Persian text (bilingual chunks with a
+    Persian translation count as Persian), else 'ar'."""
+    t = ch.text or ""
+    fa = sum(t.count(c) for c in "پچگژیک")
+    ar = sum(t.count(c) for c in "يكةؤئ")
+    if fa >= 8 and fa >= ar * 0.35:
+        return "fa"
+    return "ar" if ar > fa else "fa"
+
+def _type_rank(ch: Chunk) -> int:
+    """0 = book by Ahmed Al-Hassan, 1 = other book (Ansar etc.),
+    2 = article / other text."""
+    if not _is_book(ch):
+        return 2
+    author = (ch.author or "").replace("‌", "")
+    if any(a in author for a in _AHMED_AUTHOR):
+        return 0
+    return 1
+
+def _order_by_priority(hits: list[tuple[Chunk, float]]) -> list[tuple[Chunk, float]]:
+    """Owner's source priority: Persian sources first, then Arabic;
+    books before articles; Ahmed Al-Hassan's books first among books.
+    Stable: relevance order is preserved inside each tier."""
+    return sorted(hits, key=lambda x: (0 if _chunk_lang(x[0]) == "fa" else 1,
+                                       _type_rank(x[0])))
+
+def _translate_to_fa(ch: Chunk) -> str | None:
+    """Fluent Persian translation of an Arabic chunk (cached in the DB)."""
+    from .store import get_translation, save_translation
+    cached = get_translation(ch.chunk_id)
+    if cached:
+        return cached
+    try:
+        client, model = _llm_client()
+        if client is None:
+            return None
+        text = _llm_chat(
+            client, model,
+            "تو مترجم عربی به فارسی هستی.",
+            "این متن عربی را به فارسی سلیس و روان ترجمه کن؛ ترجمه طبیعی و روان باشد، "
+            "نه کلمه‌به‌کلمه و خشک، ولی معنا دقیقاً حفظ شود و چیزی اضافه یا کم نشود. "
+            "فقط ترجمه را بنویس:\n\n" + display_clean(ch.text)[:3000], 1600)
+        if text:
+            save_translation(ch.chunk_id, text)
+            return text
+    except Exception as e:
+        print(f"translate failed: {e}", flush=True)
+    return None
+
+_PUA_MAP = {"\uf050": "﴿", "\uf04f": "﴾", "\uf0b7": "•", "\uf0a7": "§"}
+
+def display_clean(text: str) -> str:
+    """Make stored chunk text presentable: ornament glyphs become
+    ﴿ ﴾, other private-use/control glyphs are dropped."""
+    out = []
+    for ch in text or "":
+        if ch in _PUA_MAP:
+            out.append(_PUA_MAP[ch])
+        elif 0xE000 <= ord(ch) <= 0xF8FF or (ord(ch) < 32 and ch not in "\n\t"):
+            continue
+        else:
+            out.append(ch)
+    return re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
+
+def compose_answer_text(query: str, result: dict) -> str:
+    """Full plain-text rendering: the complete answer first, then a
+    separate sources section with each source's full text, then
+    nearby topics that may also be relevant."""
+    parts = [result["answer"]]
+    hits = result.get("hits") or []
+    if hits:
+        parts.append("📚 منابع")
+        for i, (ch, _) in enumerate(hits, start=1):
+            label = _cite_label(i, ch).splitlines()[0]
+            if _chunk_lang(ch) == "ar":
+                tr = _translate_to_fa(ch)
+                if tr:
+                    parts.append(f"{label}\nمتن کامل منبع (ترجمه فارسی):\n{tr}")
+                    continue
+            parts.append(f"{label}\nمتن کامل منبع:\n{display_clean(ch.text)}")
+    related = result.get("related") or []
+    if related:
+        parts.append("🔗 موضوع‌های نزدیک به سؤال شما")
+        for ch, _ in related:
+            label = _cite_label(0, ch).splitlines()[0].lstrip("[0] ").strip()
+            if _chunk_lang(ch) == "ar":
+                tr = _translate_to_fa(ch)
+                excerpt = (tr or display_clean(ch.text))[:260].replace("\n", " ")
+            else:
+                excerpt = display_clean(ch.text)[:260].replace("\n", " ")
+            parts.append(f"• {label}\n{excerpt}…")
+    return "\n\n".join(parts)
+
+def answer_question(query: str, mode: str = "fast") -> dict:
+    """Returns {"answer", "hits", "related", "found"}.
+    mode='fast': top sources, one concise LLM pass.
     mode='deep': wider retrieval (query expansion + more sources) and a
     two-pass LLM answer (evidence map, then structured composition)."""
     deep = mode == "deep"
@@ -896,7 +1009,7 @@ def answer_question(query: str, mode: str = "fast") -> tuple[str, list[tuple[Chu
             print(f"expansion search failed: {e}", flush=True)
     _malloc_trim()
     if not hits:
-        return NOT_FOUND, []
+        return {"answer": NOT_FOUND, "hits": [], "related": [], "found": False}
     book_hits, topic_hits = _pointer_followup(query, hits)
     merged, seen = [], set()
     for ch, sc in book_hits + hits + topic_hits:
@@ -910,10 +1023,12 @@ def answer_question(query: str, mode: str = "fast") -> tuple[str, list[tuple[Chu
     #    asked topic's anchor words leading.
     judged = _judge_pool(query, understanding, pool, anchors,
                          limit=16 if deep else 8)
+    related: list[tuple[Chunk, float]] = []
     if judged is not None:
-        hits = judged
+        hits, related = judged
         if not hits:
-            return NOT_FOUND, []
+            return {"answer": NOT_FOUND, "hits": [], "related": related,
+                    "found": False}
     else:
         hits = pool[:24 if deep else 8]
         if anchors:
@@ -937,10 +1052,23 @@ def answer_question(query: str, mode: str = "fast") -> tuple[str, list[tuple[Chu
                                          + (3 if a in head else 0))
                            for a in anchors)
             hits = sorted(hits, key=lambda x: -_weighted(x[0]))
+        # Nearby topics without a judge: pool chunks beyond the answer
+        # set that still carry an anchor word.
+        hit_ids = {ch.id for ch, _ in hits}
+        related = [(ch, sc) for ch, sc in pool
+                   if ch.id not in hit_ids
+                   and _chunk_anchor_count(ch, anchors) >= 1][:5]
+    # Owner's source priority orders the final set (and its citation
+    # numbers): Persian first, books before articles, Ahmed's books first.
+    hits = _order_by_priority(hits)
+    related = _order_by_priority(related)
     _malloc_trim()
-    print(f"answer mode={mode} hits={len(hits)}", flush=True)
+    print(f"answer mode={mode} hits={len(hits)} related={len(related)}", flush=True)
     llm = _llm_answer(query, hits, mode=mode, understanding=understanding,
                       anchors=anchors)
     if llm:
-        return llm, hits
-    return _extractive_answer(query, hits, max_sentences=10 if deep else 5), hits
+        return {"answer": llm, "hits": hits, "related": related, "found": True}
+    text, used = _extractive_answer(query, hits, max_sentences=10 if deep else 5)
+    if not used:
+        return {"answer": text, "hits": [], "related": related, "found": False}
+    return {"answer": text, "hits": used, "related": related, "found": True}
