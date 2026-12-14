@@ -344,6 +344,122 @@ def _check_citations(text: str, n_hits: int) -> str | None:
     text = re.sub(r"\[(\d+)\]", lambda m: m.group(0) if m.group(1) in valid else "", text)
     return text if (used & valid) else None
 
+def _parse_json(text: str):
+    """Tolerant JSON extraction from an LLM reply (object or array)."""
+    if not text:
+        return None
+    import json as _json
+    text = text.strip()
+    pairs = [("{", "}"), ("[", "]")]
+    pairs.sort(key=lambda p: (text.find(p[0]) < 0, text.find(p[0])))
+    for opener, closer in pairs:
+        i, j = text.find(opener), text.rfind(closer)
+        if 0 <= i < j:
+            try:
+                return _json.loads(text[i:j + 1])
+            except Exception:
+                continue
+    return None
+
+def _understand_question(query: str, deep: bool) -> dict | None:
+    """First understand the question, then search: the LLM states what
+    the user is really asking, what a correct answer must establish,
+    the topic's key words (fa+ar) and alternative search phrasings.
+    Retrieval and judging then work against that understanding instead
+    of raw keywords alone."""
+    try:
+        client, model = _llm_client()
+        if client is None:
+            return None
+        n_exp = 4 if deep else 2
+        text = _llm_chat(
+            client, model,
+            "تو سؤال کاربر را برای جست‌وجو در یک کتابخانه فارسی و عربی تحلیل می‌کنی.",
+            f"سؤال: {query}\n\n"
+            "فقط یک JSON برگردان با این کلیدها:\n"
+            '{"intent": "منظور دقیق سؤال در یک جمله", '
+            '"criteria": "پاسخ درست باید دقیقاً چه چیزی را روشن کند", '
+            '"anchors": ["کلمه‌های کلیدی موضوع، فارسی و معادل عربی"], '
+            f'"expansions": ["حداکثر {n_exp} عبارت جست‌وجوی کوتاه فارسی یا عربی که متن پاسخ را پیدا کند"]}}\n'
+            "بدون هیچ توضیح اضافه.", 350)
+        data = _parse_json(text)
+        if not isinstance(data, dict):
+            return None
+        anchors = [str(a) for a in (data.get("anchors") or []) if str(a).strip()]
+        expansions = [str(e).strip() for e in (data.get("expansions") or [])
+                      if len(str(e).strip()) >= 4 and str(e).strip() != query]
+        return {"intent": str(data.get("intent") or ""),
+                "criteria": str(data.get("criteria") or ""),
+                "anchors": anchors[:8], "expansions": expansions[:n_exp]}
+    except Exception as e:
+        print(f"LLM understand failed: {e}", flush=True)
+        return None
+
+def _select_judged(pool: list[tuple[Chunk, float]], scores: dict[int, int],
+                   anchors: set, limit: int) -> list[tuple[Chunk, float]]:
+    """Keep chunks the judge scored as answering the question (3=direct
+    answer, 2=important part of the answer). A passing mention (1)
+    survives only when nothing better exists and it carries an anchor
+    word; unrelated chunks (0) never reach the answer."""
+    ranked = sorted(range(len(pool)), key=lambda i: (-scores.get(i, 0), i))
+    kept = [pool[i] for i in ranked if scores.get(i, 0) >= 2]
+    if not kept:
+        kept = [pool[i] for i in ranked
+                if scores.get(i, 0) == 1 and _chunk_anchor_count(pool[i][0], anchors) >= 1][:3]
+    return kept[:limit]
+
+def _judge_pool(query: str, understanding: dict | None,
+                pool: list[tuple[Chunk, float]], anchors: set,
+                limit: int) -> list[tuple[Chunk, float]] | None:
+    """Read the candidate texts and judge which of them actually answer
+    this question — the step that separates understanding from plain
+    search. Returns None when judging is unavailable (caller falls back
+    to retrieval order); returns [] when nothing answers the question."""
+    try:
+        client, model = _llm_client()
+        if client is None or not pool:
+            return None
+        intent = (understanding or {}).get("intent", "")
+        criteria = (understanding or {}).get("criteria", "")
+        scores: dict[int, int] = {}
+        batch = 8
+        for start in range(0, len(pool), batch):
+            part = pool[start:start + batch]
+            blocks = []
+            for k, (ch, _) in enumerate(part, start=1):
+                head = ch.title + (f"، {ch.section}" if ch.section else "")
+                blocks.append(f"[{k}] {head}\n{_focused_text(ch, anchors, 700)}")
+            text = _llm_chat(
+                client, model,
+                "تو داور ارتباط متن‌ها با سؤال کاربر هستی؛ سخت‌گیر باش.",
+                f"سؤال کاربر: {query}\n"
+                + (f"منظور سؤال: {intent}\n" if intent else "")
+                + (f"پاسخ درست باید این را روشن کند: {criteria}\n" if criteria else "")
+                + "\nمتن‌ها:\n" + "\n\n".join(blocks) + "\n\n"
+                "برای هر متن نمره بده: ۳ یعنی مستقیم جواب همین سؤال است؛ ۲ یعنی بخش مهمی از جواب را دارد؛ "
+                "۱ یعنی فقط اشاره گذرا یا موضوع نزدیک است ولی جواب سؤال نیست؛ ۰ یعنی نامرتبط است. "
+                "متنی که درباره موضوع دیگری حرف می‌زند، حتی اگر کلمه‌ای از سؤال در آن باشد، نمره ۰ یا ۱ می‌گیرد. "
+                'فقط JSON برگردان: [{"i":1,"s":3},{"i":2,"s":0}]', 300)
+            data = _parse_json(text)
+            if isinstance(data, list):
+                for item in data:
+                    try:
+                        i = int(item.get("i", 0)) - 1
+                        s = int(item.get("s", 0))
+                    except Exception:
+                        continue
+                    if 0 <= i < len(part):
+                        scores[start + i] = max(0, min(3, s))
+        if not scores:
+            return None
+        kept = _select_judged(pool, scores, anchors, limit)
+        hist = {s: sum(1 for v in scores.values() if v == s) for s in (3, 2, 1, 0)}
+        print(f"judge pool={len(pool)} scores={hist} kept={len(kept)}", flush=True)
+        return kept
+    except Exception as e:
+        print(f"LLM judge failed: {e}", flush=True)
+        return None
+
 def _expand_queries(query: str) -> list[str]:
     """Deep mode only: ask the LLM for up to 3 alternative search phrasings
     (Persian and Arabic terms) so retrieval reaches sources that phrase the
@@ -372,30 +488,90 @@ def _expand_queries(query: str) -> list[str]:
 _BASE_RULES = ("تو فقط بر اساس متن‌های داده‌شده جواب می‌دهی. هیچ اطلاعاتی بیرون از این متن‌ها اضافه نکن. "
                "برای هر ادعا ارجاع [شماره] بگذار. اگر پاسخ در متن‌ها نیست، دقیقاً بنویس: در منابع موجود پیدا نشد. "
                "به زبان سؤال جواب بده. "
+               "مستقیم به همان موضوعی که پرسیده شده جواب بده و پاسخ را با پاسخ مستقیم به سؤال شروع کن؛ "
+               "منابعی که درباره موضوع سؤال نیستند را نادیده بگیر و مطلب نامرتبط به سؤال (مثل بحث‌های دیگر همان متن‌ها) را در پاسخ نیاور. "
                "اگر سؤال فارسی است و شاهد در منبع عربی است، معنای شاهد عربی را وفادارانه به فارسی ترجمه کن و در پاسخ بیاور؛ "
                "ترجمه باید دقیقاً همان معنای متن عربی باشد و چیزی به آن اضافه یا از آن کم نشود. "
                "اگر سؤال عربی است و شاهد فارسی است، همین کار را برعکس انجام بده.")
 
-def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast") -> str | None:
+_QUESTION_WORDS = {"یعنی", "چی", "چیست", "چرا", "چگونه", "چطور", "کی", "کجا",
+                   "معنای", "معنی", "چه", "آیا", "مگر", "چقدر", "چند", "کدام"}
+
+def _anchor_tokens(query: str) -> set:
+    from .normalize import topical_tokens
+    return {t for t in topical_tokens(query) if t not in _QUESTION_WORDS}
+
+def _chunk_anchor_count(ch: Chunk, anchors: set) -> int:
+    if not anchors:
+        return 0
+    toks = set(content_tokens(ch.text))
+    toks |= {t[2:] for t in toks if t.startswith("ال") and len(t) > 4}
+    return len(anchors & toks)
+
+def _anchor_score(ch: Chunk, anchors: set) -> float:
+    """How much this chunk is *about* the asked topic: anchor words in
+    the title/section weigh most, repeated mentions next; a single
+    passing mention inside a long unrelated chunk scores low."""
+    if not anchors:
+        return 0.0
+    from collections import Counter
+    toks = content_tokens(ch.text)
+    counts = Counter(toks)
+    counts.update({t[2:]: c for t, c in list(counts.items())
+                   if t.startswith("ال") and len(t) > 4})
+    score = sum(min(counts.get(a, 0), 3) for a in anchors)
+    head_toks = set(content_tokens((ch.title or "") + " " + (ch.section or "")))
+    head_toks |= {t[2:] for t in head_toks if t.startswith("ال") and len(t) > 4}
+    score += 3 * len(anchors & head_toks)
+    return float(score)
+
+def _focused_text(ch: Chunk, anchors: set, cap: int) -> str:
+    """Context for the LLM: the chunk's sentences that discuss the asked
+    topic (anchor tokens, ±1 neighbour), not the whole tangential chunk.
+    Falls back to the chunk head when no anchor sentence exists."""
+    if not anchors:
+        return ch.text[:cap]
+    sents = split_sentences(ch.text)
+    keep = set()
+    for i, s in enumerate(sents):
+        toks = set(content_tokens(s))
+        toks |= {t[2:] for t in toks if t.startswith("ال") and len(t) > 4}
+        if anchors & toks:
+            keep.update({i - 1, i, i + 1})
+    if not keep:
+        return ch.text[:min(cap, 700)]
+    picked = [sents[i] for i in sorted(keep) if 0 <= i < len(sents)]
+    return " ".join(picked)[:cap]
+
+def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
+                understanding: dict | None = None, anchors: set | None = None) -> str | None:
     try:
         client, model = _llm_client()
         if client is None:
             return None
-        per_chunk = 1500 if mode == "deep" else 4000
+        per_chunk = 1500 if mode == "deep" else 2500
+        anchors = anchors if anchors is not None else _anchor_tokens(query)
+        intent = (understanding or {}).get("intent", "")
+        criteria = (understanding or {}).get("criteria", "")
+        q_block = f"سؤال: {query}\n"
+        if intent:
+            q_block += f"منظور سؤال: {intent}\n"
+        if criteria:
+            q_block += f"پاسخ درست باید این را روشن کند: {criteria}\n"
         context = "\n\n".join(
-            f"[{i}] ({ch.title}{'، صفحه '+str(ch.page) if ch.page else ''}{'، '+ch.section if ch.section else ''})\n{ch.text[:per_chunk]}"
+            f"[{i}] ({ch.title}{'، صفحه '+str(ch.page) if ch.page else ''}{'، '+ch.section if ch.section else ''})\n{_focused_text(ch, anchors, per_chunk)}"
             for i, (ch, _) in enumerate(hits, start=1))
         if mode == "deep":
             # Pass 1: map the evidence in each source before composing.
             evidence = _llm_chat(
                 client, model, _BASE_RULES,
-                f"سؤال: {query}\n\nمتن منابع:\n{context}\n\n"
+                f"{q_block}\nمتن منابع:\n{context}\n\n"
                 "برای هر منبع شماره‌دار، نکته‌های مرتبط با سؤال را جداگانه و کوتاه فهرست کن و برای هر نکته ارجاع [شماره] بگذار. "
                 "اگر منبعی به سؤال ربطی ندارد بنویس: نامرتبط. فقط همین فهرست را بنویس.", 1400)
             # Pass 2: compose a thorough, structured answer from the evidence map.
             text = _llm_chat(
                 client, model, _BASE_RULES,
-                f"سؤال: {query}\n\nنقشه شواهد منابع:\n{evidence}\n\nمتن منابع:\n{context}\n\n"
+                f"{q_block}\nنقشه شواهد منابع:\n{evidence}\n\nمتن منابع:\n{context}\n\n"
                 "بر اساس نقشه شواهد و متن منابع، یک پاسخ عمیق و کامل بنویس با این ساختار:\n"
                 "۱) «پاسخ کوتاه»: نتیجه اصلی در چند جمله.\n"
                 "۲) «بررسی منابع»: هر منبع مرتبط چه می‌گوید؛ اگر منابع با هم اختلاف دارند، اختلاف را صریح بگو.\n"
@@ -405,7 +581,7 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast")
             text = _llm_chat(
                 client, model,
                 _BASE_RULES + " کوتاه، روان و دقیق جواب بده؛ مثل یک دستیار هوش مصنوعی توضیح بده اما فقط از روی همین متن‌ها.",
-                f"سؤال: {query}\n\nمتن منابع:\n{context}", 700)
+                f"{q_block}\nمتن منابع:\n{context}", 700)
         text = _check_citations(text, len(hits))
         if text is None:
             print("LLM answer rejected: no valid citation", flush=True)
@@ -697,20 +873,28 @@ def answer_question(query: str, mode: str = "fast") -> tuple[str, list[tuple[Chu
     mode='deep': wider retrieval (query expansion + more sources) and a
     two-pass LLM answer (evidence map, then structured composition)."""
     deep = mode == "deep"
-    # Wider candidate pool than the final answer set: _diversify then
-    # picks varied, book-first sources instead of one site's repeats.
-    hits = search(query, top_k=30 if deep else 18)
-    if deep:
-        seen = {ch.id for ch, _ in hits}
-        for alt in _expand_queries(query):
-            try:
-                for ch, sc in search(alt, top_k=12):
-                    if ch.id not in seen:
-                        seen.add(ch.id)
-                        hits.append((ch, sc))
-            except Exception as e:
-                print(f"deep expansion search failed: {e}", flush=True)
-        _malloc_trim()
+    # 1) Understand the question before searching (intent, criteria,
+    #    key words fa/ar, alternative phrasings). Without an LLM this
+    #    degrades to plain keyword anchors.
+    understanding = _understand_question(query, deep)
+    expansions = (understanding or {}).get("expansions") or []
+    if deep and not expansions:
+        expansions = _expand_queries(query)
+    anchors = _anchor_tokens(query)
+    for a in (understanding or {}).get("anchors") or []:
+        anchors |= set(content_tokens(a))
+    # 2) Wide candidate pool: base search + expansion searches.
+    hits = search(query, top_k=36 if deep else 24)
+    seen = {ch.id for ch, _ in hits}
+    for alt in expansions:
+        try:
+            for ch, sc in search(alt, top_k=12 if deep else 10):
+                if ch.id not in seen:
+                    seen.add(ch.id)
+                    hits.append((ch, sc))
+        except Exception as e:
+            print(f"expansion search failed: {e}", flush=True)
+    _malloc_trim()
     if not hits:
         return NOT_FOUND, []
     book_hits, topic_hits = _pointer_followup(query, hits)
@@ -719,11 +903,44 @@ def answer_question(query: str, mode: str = "fast") -> tuple[str, list[tuple[Chu
         if ch.id not in seen:
             seen.add(ch.id)
             merged.append((ch, sc))
-    hits = _diversify(merged, limit=24 if deep else 8,
+    pool = _diversify(merged, limit=32 if deep else 20,
                       per_source=3 if deep else 2, pinned=len(book_hits))
+    # 3) Read the candidates and keep only the ones that actually answer
+    #    this question. Judging unavailable -> retrieval order with the
+    #    asked topic's anchor words leading.
+    judged = _judge_pool(query, understanding, pool, anchors,
+                         limit=16 if deep else 8)
+    if judged is not None:
+        hits = judged
+        if not hits:
+            return NOT_FOUND, []
+    else:
+        hits = pool[:24 if deep else 8]
+        if anchors:
+            # Weight anchors by rarity inside the pool: قرآن appears in
+            # nearly every candidate and must not outweigh زیتون, the
+            # word the question is actually about.
+            import math
+            df_pool = {a: sum(1 for ch, _ in pool
+                              if _chunk_anchor_count(ch, {a}) >= 1)
+                       for a in anchors}
+            weights = {a: math.log((len(pool) + 1) / (df_pool[a] + 1)) + 0.5
+                       for a in anchors}
+            def _weighted(ch: Chunk) -> float:
+                from collections import Counter
+                counts = Counter(content_tokens(ch.text))
+                counts.update({t[2:]: c for t, c in list(counts.items())
+                               if t.startswith("ال") and len(t) > 4})
+                head = set(content_tokens((ch.title or "") + " " + (ch.section or "")))
+                head |= {t[2:] for t in head if t.startswith("ال") and len(t) > 4}
+                return sum(weights[a] * (min(counts.get(a, 0), 3)
+                                         + (3 if a in head else 0))
+                           for a in anchors)
+            hits = sorted(hits, key=lambda x: -_weighted(x[0]))
     _malloc_trim()
     print(f"answer mode={mode} hits={len(hits)}", flush=True)
-    llm = _llm_answer(query, hits, mode=mode)
+    llm = _llm_answer(query, hits, mode=mode, understanding=understanding,
+                      anchors=anchors)
     if llm:
         return llm, hits
     return _extractive_answer(query, hits, max_sentences=10 if deep else 5), hits

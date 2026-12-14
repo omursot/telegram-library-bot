@@ -283,9 +283,19 @@ def search(query: str, top_k: int = 6) -> list[tuple[Chunk, float]]:
             df0_tokens = set()
             df_map = {}
     rare_cap = max(50, int(total * 0.01))
+    # Anchor tokens: the rare topical words the question is really about
+    # (زیتون in «زیتون در قرآن یعنی چی؟»). Semantic hits about the common
+    # words alone (قرآن) must not outrank chunks that actually discuss
+    # the anchor — measured leak: قرآن-general articles filled the top
+    # ranks while پرسش ۱۵۵ (تین و زیتون) sat at rank 15.
+    _QUESTION_WORDS = {"یعنی", "چی", "چیست", "چرا", "چگونه", "چطور", "کی", "کجا",
+                       "معنای", "معنی", "چه", "آیا", "مگر", "چقدر", "چند", "کدام"}
+    anchors = {t for t in qset
+               if t not in _QUESTION_WORDS and 0 < df_map.get(t, 0) <= rare_cap}
     gated: list[tuple[Chunk, float]] = []
+    gated_anchor: dict[str, int] = {}
     for cid in candidate_ids:
-        if len(gated) >= top_k:
+        if len(gated) >= top_k * 4:
             break
         ch = fetched.get(cid)
         if ch is None:
@@ -325,6 +335,11 @@ def search(query: str, top_k: int = 6) -> list[tuple[Chunk, float]]:
                 or (sem >= 0.45 and overlap >= 1 and rare_hit)
                 or overlap >= need)):
             gated.append((ch, float(cand_scores.get(cid, 0.0))))
+            gated_anchor[cid] = len(anchors & doc_tokens) if anchors else 0
+    if anchors:
+        # Anchored chunks first (stable within each group), then cut.
+        gated.sort(key=lambda x: -gated_anchor.get(x[0].id, 0))
+    gated = gated[:top_k]
     # Title-guided injection: a book whose title names the topic
     # (شبهات وردود for a شبهات question) can hold the answer even when
     # none of its chunks rank globally — its chunks discuss specific
@@ -382,6 +397,14 @@ def search(query: str, top_k: int = 6) -> list[tuple[Chunk, float]]:
                 gated = gated[:top_k + len(injected)]
     except Exception:
         pass
+    if anchors:
+        def _anchor_count(ch: Chunk) -> int:
+            if ch.id in gated_anchor:
+                return gated_anchor[ch.id]
+            toks = set(content_tokens(ch.text))
+            toks |= {t[2:] for t in toks if t.startswith("ال") and len(t) > 4}
+            return len(anchors & toks)
+        gated.sort(key=lambda x: -_anchor_count(x[0]))
     try:
         import ctypes
         ctypes.CDLL("libc.so.6").malloc_trim(0)
