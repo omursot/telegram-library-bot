@@ -1,0 +1,177 @@
+"""Public web front-end for the library Q&A (same process as the bot).
+
+Visitors ask a question and get an answer grounded only in the library,
+with exact citations — the same engine and fast/deep modes as Telegram.
+Answers are computed one at a time (512MB host cap) behind a job queue:
+POST /api/ask -> {job_id}; GET /api/job/{id} -> status/result.
+
+Optional gate: set APP_ACCESS_CODE to require a shared code for asking.
+"""
+import os
+import threading
+import time
+import uuid
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from .answer import NOT_FOUND, _cite_label, _evidence_quote, answer_question
+from .store import get_chunk, log_qa
+
+app = FastAPI(title="Library Q&A", docs_url=None, redoc_url=None)
+
+_WEB_DIR = os.path.join(os.path.dirname(__file__), "..", "web")
+_executor = ThreadPoolExecutor(max_workers=1)  # serialize: memory cap
+_jobs: dict[str, dict] = {}
+_jobs_lock = threading.Lock()
+_hits_by_ip: dict[str, deque] = defaultdict(deque)
+_deep_by_ip: dict[str, deque] = defaultdict(deque)
+_RATE_WINDOW = 3600
+_RATE_MAX = 30
+_RATE_DEEP_MAX = 10
+
+
+class AskIn(BaseModel):
+    question: str
+    mode: str = "fast"
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _rate_ok(ip: str, mode: str) -> bool:
+    now = time.time()
+    q = _hits_by_ip[ip]
+    while q and now - q[0] > _RATE_WINDOW:
+        q.popleft()
+    if len(q) >= _RATE_MAX:
+        return False
+    if mode == "deep":
+        dq = _deep_by_ip[ip]
+        while dq and now - dq[0] > _RATE_WINDOW:
+            dq.popleft()
+        if len(dq) >= _RATE_DEEP_MAX:
+            return False
+        dq.append(now)
+    q.append(now)
+    return True
+
+
+def _run_job(job_id: str, question: str, mode: str):
+    with _jobs_lock:
+        _jobs[job_id]["status"] = "running"
+    try:
+        text, hits = answer_question(question, mode=mode)
+        body = text
+        marker = "\nمنابع:"
+        if marker in text:
+            body = text.split(marker)[0].rstrip()
+        sources = []
+        for i, (ch, _sc) in enumerate(hits, start=1):
+            sources.append({
+                "n": i,
+                "label": _cite_label(i, ch).split("\n")[0],
+                "quote": _evidence_quote(question, ch),
+                "chunk_id": ch.chunk_id,
+            })
+        try:
+            log_qa(0, question, text, [ch.chunk_id for ch, _ in hits])
+        except Exception:
+            pass
+        with _jobs_lock:
+            _jobs[job_id].update(status="done", answer=body, sources=sources,
+                                 found=bool(hits) and text != NOT_FOUND)
+    except Exception as e:
+        print(f"web job failed: {e}", flush=True)
+        with _jobs_lock:
+            _jobs[job_id].update(status="error",
+                                 error="در پردازش سؤال خطایی پیش آمد؛ کمی بعد دوباره تلاش کن.")
+
+
+@app.get("/")
+def index():
+    return FileResponse(os.path.join(_WEB_DIR, "index.html"))
+
+
+@app.get("/manifest.json")
+def manifest():
+    return FileResponse(os.path.join(_WEB_DIR, "manifest.json"),
+                        media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+def service_worker():
+    return FileResponse(os.path.join(_WEB_DIR, "sw.js"),
+                        media_type="application/javascript")
+
+
+@app.get("/icons/{name}")
+def icon(name: str):
+    path = os.path.join(_WEB_DIR, "icons", os.path.basename(name))
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="یافت نشد.")
+    return FileResponse(path, media_type="image/png")
+
+
+@app.get("/.well-known/assetlinks.json")
+def assetlinks():
+    # Filled with the Android signing fingerprint once the APK is built;
+    # until then an empty list keeps the TWA verification harmless.
+    from fastapi.responses import JSONResponse
+    path = os.path.join(_WEB_DIR, "assetlinks.json")
+    if os.path.exists(path):
+        return FileResponse(path, media_type="application/json")
+    return JSONResponse([])
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True}
+
+
+@app.post("/api/ask")
+def ask(payload: AskIn, request: Request, x_access_code: str = Header(default="")):
+    code = os.getenv("APP_ACCESS_CODE", "")
+    if code and x_access_code != code:
+        raise HTTPException(status_code=401, detail="کد دسترسی لازم است.")
+    question = (payload.question or "").strip()
+    if len(question) < 3:
+        raise HTTPException(status_code=400, detail="سؤال را کامل‌تر بنویس.")
+    if len(question) > 500:
+        raise HTTPException(status_code=400, detail="سؤال خیلی طولانی است (حداکثر ۵۰۰ حرف).")
+    mode = "deep" if payload.mode == "deep" else "fast"
+    if not _rate_ok(_client_ip(request), mode):
+        raise HTTPException(status_code=429, detail="تعداد سؤال‌ها در این ساعت زیاد شده؛ کمی بعد دوباره تلاش کن.")
+    job_id = uuid.uuid4().hex
+    with _jobs_lock:
+        # keep the job table small
+        if len(_jobs) > 200:
+            for old in list(_jobs)[:100]:
+                _jobs.pop(old, None)
+        _jobs[job_id] = {"status": "queued", "mode": mode, "created": time.time()}
+    _executor.submit(_run_job, job_id, question, mode)
+    return {"job_id": job_id, "mode": mode}
+
+
+@app.get("/api/job/{job_id}")
+def job(job_id: str):
+    with _jobs_lock:
+        j = _jobs.get(job_id)
+        if not j:
+            raise HTTPException(status_code=404, detail="یافت نشد.")
+        return dict(j)
+
+
+@app.get("/api/chunk/{chunk_id}")
+def chunk(chunk_id: str):
+    ch = get_chunk(chunk_id)
+    if not ch:
+        raise HTTPException(status_code=404, detail="یافت نشد.")
+    return {"label": _cite_label(0, ch).split("\n")[0], "text": ch.text}

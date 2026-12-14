@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>کتابخانه یمانی</title>
+<meta name="theme-color" content="#0f766e">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/icon-192.png">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css">
+<style>
+:root{
+  --bg:#f7f7f5; --card:#ffffff; --text:#1c1c1a; --muted:#6b6b66;
+  --border:#e6e4de; --accent:#0f766e; --accent-soft:#e6f4f1; --chip:#f0efe9;
+  --shadow:0 1px 2px rgba(20,20,20,.05),0 8px 24px rgba(20,20,20,.05);
+}
+html[data-theme="dark"]{
+  --bg:#141412; --card:#1e1e1c; --text:#f2f1ec; --muted:#a3a29a;
+  --border:#2e2e2a; --accent:#2dd4bf; --accent-soft:#123b36; --chip:#262622;
+  --shadow:none;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+  font-family:Vazirmatn,Tahoma,system-ui,sans-serif;line-height:1.9}
+.wrap{max-width:760px;margin:0 auto;padding:28px 16px 64px}
+header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:18px}
+h1{font-size:26px;margin:0;font-weight:800}
+.sub{color:var(--muted);font-size:14px;margin-top:2px}
+.theme-btn{background:var(--card);border:1px solid var(--border);color:var(--text);
+  border-radius:999px;padding:6px 14px;cursor:pointer;font-family:inherit;font-size:13px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:16px;
+  box-shadow:var(--shadow);padding:18px}
+textarea{width:100%;border:1px solid var(--border);border-radius:12px;background:transparent;
+  color:var(--text);font-family:inherit;font-size:16px;padding:12px;resize:vertical;min-height:84px}
+textarea:focus{outline:2px solid var(--accent);outline-offset:1px}
+.row{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
+.seg{display:flex;background:var(--chip);border-radius:999px;padding:3px}
+.seg button{border:0;background:transparent;color:var(--muted);font-family:inherit;
+  font-size:14px;padding:6px 16px;border-radius:999px;cursor:pointer}
+.seg button.on{background:var(--card);color:var(--text);font-weight:700;box-shadow:var(--shadow)}
+.ask{margin-inline-start:auto;background:var(--accent);color:#fff;border:0;border-radius:999px;
+  padding:10px 26px;font-family:inherit;font-size:15px;font-weight:700;cursor:pointer}
+.ask:disabled{opacity:.55;cursor:wait}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.chip{background:var(--chip);border:1px solid var(--border);color:var(--text);border-radius:999px;
+  padding:4px 12px;font-size:13px;cursor:pointer;font-family:inherit}
+#status{display:none;margin-top:16px;color:var(--muted);font-size:14px;align-items:center;gap:10px}
+.spinner{width:18px;height:18px;border-radius:50%;border:2px solid var(--border);
+  border-top-color:var(--accent);animation:spin .8s linear infinite;flex:none}
+@keyframes spin{to{transform:rotate(360deg)}}
+#result{display:none;margin-top:18px}
+.badge{display:inline-block;background:var(--accent-soft);color:var(--accent);
+  border-radius:999px;padding:2px 12px;font-size:13px;font-weight:700;margin-bottom:8px}
+.answer{font-size:16.5px;white-space:pre-wrap;word-break:break-word}
+.answer sup a{color:var(--accent);text-decoration:none;font-weight:700}
+.sources{margin-top:20px}
+.sources h2{font-size:16px;margin:0 0 10px}
+.src{border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-bottom:10px;background:var(--card)}
+.src .lbl{font-weight:700;font-size:14.5px}
+.src .q{color:var(--muted);font-size:14px;margin-top:4px}
+.src button{background:none;border:0;color:var(--accent);font-family:inherit;font-size:13.5px;
+  cursor:pointer;padding:4px 0 0}
+.src .full{display:none;margin-top:8px;font-size:14.5px;white-space:pre-wrap;
+  border-top:1px dashed var(--border);padding-top:8px;max-height:320px;overflow:auto}
+.hist{margin-top:22px}
+.hist h2{font-size:15px;color:var(--muted);margin:0 0 8px}
+.hist button{display:block;width:100%;text-align:right;background:none;border:0;color:var(--text);
+  font-family:inherit;font-size:14px;padding:6px 2px;cursor:pointer;border-bottom:1px solid var(--border)}
+footer{margin-top:28px;color:var(--muted);font-size:13px;text-align:center}
+.err{color:#b42318}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>کتابخانه یمانی</h1>
+      <div class="sub">سؤالت را بپرس؛ پاسخ فقط از روی کتاب‌ها و مقاله‌های کتابخانه می‌آید، با منبع دقیق.</div>
+    </div>
+    <button class="theme-btn" id="themeBtn" type="button">تیره / روشن</button>
+  </header>
+
+  <div class="card">
+    <textarea id="q" placeholder="سؤالت را اینجا بنویس…"></textarea>
+    <div class="row">
+      <div class="seg" role="group" aria-label="حالت پاسخ">
+        <button type="button" id="mFast" class="on">⚡ سریع</button>
+        <button type="button" id="mDeep">🔍 عمیق</button>
+      </div>
+      <button class="ask" id="askBtn" type="button">بپرس</button>
+    </div>
+    <div class="chips">
+      <button class="chip" type="button">سرگردانی چهل سال یعنی چه؟</button>
+      <button class="chip" type="button">معنای قبله و حقیقت آن چیست؟</button>
+      <button class="chip" type="button">حکم روزه در سفر چیست؟</button>
+    </div>
+    <div id="status"><div class="spinner"></div><span id="statusText">در حال جست‌وجو در کتابخانه…</span></div>
+  </div>
+
+  <div class="card" id="result">
+    <span class="badge" id="modeBadge"></span>
+    <div class="answer" id="answer"></div>
+    <div class="sources" id="sourcesBox" style="display:none">
+      <h2>منابع</h2>
+      <div id="sources"></div>
+    </div>
+  </div>
+
+  <div class="hist" id="histBox" style="display:none">
+    <h2>سؤال‌های قبلی</h2>
+    <div id="hist"></div>
+  </div>
+
+  <footer>پاسخ‌ها فقط از منابع کتابخانه‌اند و هر ادعا ارجاع دارد؛ اگر پاسخی در منابع نباشد، گفته می‌شود پیدا نشد.</footer>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+let mode='fast';
+const faNum=n=>String(n).replace(/\d/g,d=>'۰۱۲۳۴۵۶۷۸۹'[d]);
+function setMode(m){mode=m;$('mFast').classList.toggle('on',m==='fast');$('mDeep').classList.toggle('on',m==='deep');}
+$('mFast').onclick=()=>setMode('fast');
+$('mDeep').onclick=()=>setMode('deep');
+document.querySelectorAll('.chip').forEach(c=>c.onclick=()=>{$('q').value=c.textContent.trim();ask();});
+const root=document.documentElement;
+if(localStorage.getItem('theme')==='dark')root.dataset.theme='dark';
+$('themeBtn').onclick=()=>{const d=root.dataset.theme==='dark';root.dataset.theme=d?'':'dark';localStorage.setItem('theme',d?'light':'dark');};
+function esc(s){return s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function renderAnswer(text){
+  let h=esc(text);
+  h=h.replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>');
+  h=h.replace(/\[(\d+)\]/g,(m,n)=>`<sup><a href="#src-${n}">[${faNum(n)}]</a></sup>`);
+  $('answer').innerHTML=h;
+}
+function renderSources(sources){
+  const box=$('sourcesBox'),list=$('sources');list.innerHTML='';
+  if(!sources||!sources.length){box.style.display='none';return;}
+  box.style.display='block';
+  sources.forEach(s=>{
+    const d=document.createElement('div');d.className='src';d.id='src-'+s.n;
+    d.innerHTML=`<div class="lbl">[${faNum(s.n)}] ${esc(s.label)}</div><div class="q">«${esc(s.quote)}»</div>`;
+    const b=document.createElement('button');b.type='button';b.textContent='متن کامل این بخش';
+    const f=document.createElement('div');f.className='full';
+    b.onclick=async()=>{
+      if(f.style.display==='block'){f.style.display='none';b.textContent='متن کامل این بخش';return;}
+      b.textContent='در حال آوردن…';
+      try{const r=await fetch('/api/chunk/'+s.chunk_id);const j=await r.json();f.textContent=j.text||'';}
+      catch(e){f.textContent='نشد؛ دوباره تلاش کن.';}
+      f.style.display='block';b.textContent='بستن متن کامل';
+    };
+    d.appendChild(b);d.appendChild(f);list.appendChild(d);
+  });
+}
+function saveHist(q){
+  const h=JSON.parse(localStorage.getItem('hist')||'[]');
+  const nh=[q,...h.filter(x=>x!==q)].slice(0,8);
+  localStorage.setItem('hist',JSON.stringify(nh));renderHist();
+}
+function renderHist(){
+  const h=JSON.parse(localStorage.getItem('hist')||'[]');
+  $('histBox').style.display=h.length?'block':'none';
+  $('hist').innerHTML='';
+  h.forEach(q=>{const b=document.createElement('button');b.type='button';b.textContent=q;
+    b.onclick=()=>{$('q').value=q;ask();};$('hist').appendChild(b);});
+}
+renderHist();
+let timer=null;
+async function ask(){
+  const q=$('q').value.trim();
+  if(q.length<3){$('q').focus();return;}
+  $('askBtn').disabled=true;
+  $('result').style.display='none';
+  $('status').style.display='flex';
+  const t0=Date.now();
+  const phases=mode==='deep'
+    ?['در حال جست‌وجوی گسترده در کتابخانه…','در حال بررسی منابع و نوشتن پاسخ عمیق…']
+    :['در حال جست‌وجو در کتابخانه…','در حال نوشتن پاسخ…'];
+  timer=setInterval(()=>{const s=Math.floor((Date.now()-t0)/1000);
+    $('statusText').textContent=phases[s>20?1:0]+' ('+faNum(s)+' ثانیه)';},500);
+  try{
+    const headers={'Content-Type':'application/json'};
+    const code=localStorage.getItem('accessCode');if(code)headers['X-Access-Code']=code;
+    const r=await fetch('/api/ask',{method:'POST',headers,body:JSON.stringify({question:q,mode})});
+    if(r.status===401){
+      const c=prompt('کد دسترسی را وارد کن:');
+      if(c){localStorage.setItem('accessCode',c);return ask();}
+      throw new Error('کد دسترسی لازم است.');
+    }
+    const j=await r.json();
+    if(!r.ok)throw new Error(j.detail||'خطا پیش آمد.');
+    while(true){
+      await new Promise(res=>setTimeout(res,2000));
+      const jr=await fetch('/api/job/'+j.job_id);const jj=await jr.json();
+      if(jj.status==='done'){
+        $('modeBadge').textContent=jj.mode==='deep'?'🔍 حالت عمیق':'⚡ حالت سریع';
+        renderAnswer(jj.answer||'');
+        renderSources(jj.sources);
+        $('result').style.display='block';
+        saveHist(q);
+        break;
+      }
+      if(jj.status==='error')throw new Error(jj.error||'خطا پیش آمد.');
+      if(Date.now()-t0>300000)throw new Error('پاسخ خیلی طول کشید؛ دوباره تلاش کن.');
+    }
+  }catch(e){
+    $('modeBadge').textContent='خطا';
+    $('answer').innerHTML='<span class="err">'+esc(e.message)+'</span>';
+    $('sourcesBox').style.display='none';
+    $('result').style.display='block';
+  }finally{
+    clearInterval(timer);$('status').style.display='none';$('askBtn').disabled=false;
+  }
+}
+if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(()=>{});}
+$('askBtn').onclick=ask;
+$('q').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey))ask();});
+</script>
+</body>
+</html>

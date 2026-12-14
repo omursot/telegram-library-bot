@@ -257,9 +257,28 @@ async def full_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     head = f"{ch.title}" + (f"، صفحه {ch.page}" if ch.page else "") + (f"، {ch.section}" if ch.section else "")
     await q.message.reply_text(head + "\n\n" + ch.text[:3800])
 
+def _start_web():
+    """Serve the public Q&A web app in the same process when the host
+    gives us a PORT (Railway public networking). One process keeps the
+    library, embeddings and memory footprint shared with the bot."""
+    port = os.getenv("PORT")
+    if not port:
+        return
+    import threading
+
+    import uvicorn
+
+    from app.web import app as web_app
+    threading.Thread(
+        target=uvicorn.run, args=(web_app,),
+        kwargs={"host": "0.0.0.0", "port": int(port), "log_level": "warning"},
+        daemon=True).start()
+    print(f"Web app listening on port {port}", flush=True)
+
 def main():
     if not TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN تنظیم نشده است.")
+    _start_web()
     if access.private_mode() and not access.admin_ids():
         print("WARNING: private mode but ADMIN_IDS is empty; use /whoami and set ADMIN_IDS/ALLOWED_IDS.")
     app = Application.builder().token(TOKEN).build()
