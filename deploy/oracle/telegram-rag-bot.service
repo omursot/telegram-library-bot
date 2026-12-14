@@ -1,0 +1,18 @@
+[Unit]
+Description=Private Telegram RAG bot (answers from Reza's library with citations)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tgbot
+WorkingDirectory=/opt/telegram-rag-bot
+EnvironmentFile=/opt/telegram-rag-bot/.env
+ExecStart=/opt/telegram-rag-bot/.venv/bin/python bot.py
+Restart=always
+RestartSec=10
+# Keep the free VM looking used enough and the bot healthy
+CPUQuota=150%
+
+[Install]
+WantedBy=multi-user.target

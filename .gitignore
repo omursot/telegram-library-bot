@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/library.db
+data/embeddings*
+data/fts.db
+data/crawl_state.json
+data/models/
+data/sources/incoming/
+tests/test_library.db
+tests/fts.db

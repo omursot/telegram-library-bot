@@ -1,0 +1,286 @@
+import hashlib
+import json
+import os
+import sqlite3
+import zlib
+from dataclasses import dataclass, asdict
+
+DB_PATH = os.getenv("LIBRARY_DB", os.path.join(os.path.dirname(__file__), "..", "data", "library.db"))
+
+@dataclass
+class Chunk:
+    chunk_id: str
+    source_id: str
+    title: str
+    author: str
+    source_type: str  # pdf / docx / txt / md / url
+    uri: str
+    page: int | None
+    section: str
+    chunk_index: int
+    text: str
+
+    @property
+    def id(self) -> str:
+        return self.chunk_id
+
+def db_path() -> str:
+    return DB_PATH
+
+def _conn():
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA busy_timeout=10000")
+    return c
+
+# --- schema handling -------------------------------------------------------
+# Slim schema (post deploy-fit migration): chunks(chunk_id, source_id, page,
+# section, chunk_index, text_z) with title/author/source_type/uri only in
+# sources. Legacy schema additionally has denormalized title/author/
+# source_type/uri and a plain `text` column. All reads work on both: text
+# comes from text_z when present (zlib-compressed UTF-8), else from `text`;
+# metadata always comes from sources via JOIN (sources is the truth, so
+# retitle_source only updates sources).
+_COLS_CACHE: dict[str, frozenset] = {}
+
+def _chunks_columns() -> frozenset:
+    cols = _COLS_CACHE.get(DB_PATH)
+    if cols is None:
+        with _conn() as c:
+            cols = frozenset(r[1] for r in c.execute("PRAGMA table_info(chunks)"))
+        _COLS_CACHE[DB_PATH] = cols
+    return cols
+
+def init_db():
+    with _conn() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS sources(
+            source_id TEXT PRIMARY KEY, title TEXT, author TEXT, source_type TEXT,
+            uri TEXT, meta TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS chunks(
+            chunk_id TEXT PRIMARY KEY, source_id TEXT, page INTEGER, section TEXT,
+            chunk_index INTEGER, text_z BLOB)""")
+        cols = {r[1] for r in c.execute("PRAGMA table_info(chunks)")}
+        if "text_z" not in cols:  # idempotent migration for legacy DBs
+            c.execute("ALTER TABLE chunks ADD COLUMN text_z BLOB")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source_id)")
+        c.execute("""CREATE TABLE IF NOT EXISTS qa_log(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, question TEXT,
+            answer TEXT, chunk_ids TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    _COLS_CACHE.pop(DB_PATH, None)
+
+def _compress(text: str) -> bytes:
+    return zlib.compress(text.encode("utf-8"), 6)
+
+def _row_text(row: sqlite3.Row) -> str:
+    z = row["text_z"]
+    if z:
+        try:
+            return zlib.decompress(z).decode("utf-8")
+        except Exception:
+            pass  # fall through to legacy plain text
+    keys = row.keys()
+    if "text" in keys and row["text"]:
+        return row["text"]
+    return ""
+
+def _select_sql(where: str = "", order: str = "") -> str:
+    cols = _chunks_columns()
+    text_expr = "c.text_z, c.text" if "text" in cols else "c.text_z"
+    if "title" in cols:  # legacy denormalized columns: fall back if source row missing
+        meta = ("COALESCE(s.title, c.title) AS title, COALESCE(s.author, c.author) AS author, "
+                "COALESCE(s.source_type, c.source_type) AS source_type, COALESCE(s.uri, c.uri) AS uri")
+    else:
+        meta = "s.title AS title, s.author AS author, s.source_type AS source_type, s.uri AS uri"
+    return (f"SELECT c.chunk_id, c.source_id, {meta}, c.page, c.section, c.chunk_index, {text_expr} "
+            f"FROM chunks c LEFT JOIN sources s ON s.source_id = c.source_id {where} {order}")
+
+def _to_chunk(row: sqlite3.Row) -> Chunk:
+    return Chunk(
+        chunk_id=row["chunk_id"], source_id=row["source_id"],
+        title=row["title"] or "", author=row["author"] or "",
+        source_type=row["source_type"] or "", uri=row["uri"] or "",
+        page=row["page"], section=row["section"] or "",
+        chunk_index=row["chunk_index"], text=_row_text(row),
+    )
+
+def log_qa(user_id: int, question: str, answer: str, chunk_ids: list[str]):
+    init_db()
+    with _conn() as c:
+        c.execute("INSERT INTO qa_log(user_id,question,answer,chunk_ids) VALUES(?,?,?,?)",
+                  (user_id, question, answer, json.dumps(chunk_ids)))
+
+def recent_qa(user_id: int, limit: int = 5):
+    init_db()
+    with _conn() as c:
+        rows = c.execute("SELECT question, answer, created_at FROM qa_log WHERE user_id=? ORDER BY id DESC LIMIT ?",
+                         (user_id, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+def source_id_for(uri: str, title: str) -> str:
+    return hashlib.sha256(f"{uri}|{title}".encode()).hexdigest()[:16]
+
+def add_source(title: str, author: str, source_type: str, uri: str, pages: list[tuple[int | None, str, str]]):
+    """pages: list of (page_number_or_None, section, text)"""
+    from .chunking import chunk_text
+    init_db()
+    sid = source_id_for(uri, title)
+    chunks: list[Chunk] = []
+    idx = 0
+    for page, section, text in pages:
+        for piece in chunk_text(text):
+            if len([c for c in piece if c.isalpha()]) < 30:
+                continue  # junk fragment (cover marks, stray glyphs) - not evidence
+            cid = hashlib.sha256(f"{sid}|{idx}|{piece[:80]}".encode()).hexdigest()[:16]
+            chunks.append(Chunk(cid, sid, title, author, source_type, uri, page, section or "", idx, piece))
+            idx += 1
+    cols = _chunks_columns()
+    names = ["chunk_id", "source_id", "page", "section", "chunk_index", "text_z"]
+    if "text" in cols:
+        names.append("text")  # legacy column kept empty; text_z is authoritative
+    for legacy in ("title", "author", "source_type", "uri"):
+        if legacy in cols:  # legacy DB: keep denormalized copies in sync until migration drops them
+            names.append(legacy)
+    sql = f"INSERT OR REPLACE INTO chunks({','.join(names)}) VALUES({','.join('?' * len(names))})"
+    def _row(ch: Chunk):
+        vals = {"chunk_id": ch.chunk_id, "source_id": ch.source_id, "page": ch.page,
+                "section": ch.section, "chunk_index": ch.chunk_index,
+                "text_z": _compress(ch.text), "text": "",
+                "title": ch.title, "author": ch.author,
+                "source_type": ch.source_type, "uri": ch.uri}
+        return tuple(vals[n] for n in names)
+    with _conn() as c:
+        c.execute("DELETE FROM chunks WHERE source_id=?", (sid,))
+        c.execute("INSERT OR REPLACE INTO sources(source_id,title,author,source_type,uri,meta) VALUES(?,?,?,?,?,?)",
+                  (sid, title, author, source_type, uri, json.dumps({"chunks": len(chunks)}, ensure_ascii=False)))
+        c.executemany(sql, [_row(ch) for ch in chunks])
+    return sid, len(chunks)
+
+def list_sources():
+    init_db()
+    with _conn() as c:
+        rows = c.execute("SELECT s.*, COUNT(ch.chunk_id) AS n FROM sources s LEFT JOIN chunks ch ON ch.source_id=s.source_id GROUP BY s.source_id ORDER BY s.created_at").fetchall()
+    return [dict(r) for r in rows]
+
+def retitle_source(source_id: str, title: str, author: str | None = None) -> bool:
+    init_db()
+    with _conn() as c:
+        if author is None:
+            cur = c.execute("UPDATE sources SET title=? WHERE source_id=?", (title, source_id))
+        else:
+            cur = c.execute("UPDATE sources SET title=?, author=? WHERE source_id=?", (title, author, source_id))
+    return cur.rowcount > 0
+
+def delete_source(source_id: str) -> bool:
+    init_db()
+    with _conn() as c:
+        cur = c.execute("DELETE FROM sources WHERE source_id=?", (source_id,))
+        c.execute("DELETE FROM chunks WHERE source_id=?", (source_id,))
+    return cur.rowcount > 0
+
+def delete_chunks(chunk_ids: list[str]) -> int:
+    init_db()
+    n = 0
+    with _conn() as c:
+        for i in range(0, len(chunk_ids), 900):
+            part = chunk_ids[i:i + 900]
+            cur = c.execute(f"DELETE FROM chunks WHERE chunk_id IN ({','.join('?' * len(part))})", part)
+            n += cur.rowcount
+    return n
+
+def chunk_count() -> int:
+    init_db()
+    with _conn() as c:
+        return c.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+
+def get_chunks_by_ids(ids: list[str]) -> list[Chunk]:
+    """Fetch chunks by id, preserving the order of `ids`; missing ids skipped."""
+    if not ids:
+        return []
+    init_db()
+    by_id: dict[str, Chunk] = {}
+    with _conn() as c:
+        for i in range(0, len(ids), 900):
+            part = ids[i:i + 900]
+            sql = _select_sql(f"WHERE c.chunk_id IN ({','.join('?' * len(part))})")
+            for r in c.execute(sql, part):
+                by_id[r["chunk_id"]] = _to_chunk(r)
+    return [by_id[cid] for cid in ids if cid in by_id]
+
+def get_chunk(chunk_id: str) -> Chunk | None:
+    got = get_chunks_by_ids([chunk_id])
+    return got[0] if got else None
+
+def iter_chunks(batch: int = 1000):
+    """Stream all chunks (ordered like the old all_chunks) without loading
+    the whole library into memory."""
+    init_db()
+    conn = _conn()
+    try:
+        cur = conn.execute(_select_sql(order="ORDER BY c.source_id, c.chunk_index"))
+        while True:
+            rows = cur.fetchmany(batch)
+            if not rows:
+                break
+            for r in rows:
+                yield _to_chunk(r)
+    finally:
+        conn.close()
+
+def iter_id_text(batch: int = 2000):
+    """Stream (chunk_id, text) pairs — lean path for FTS/index rebuilds."""
+    init_db()
+    cols = _chunks_columns()
+    text_expr = "text_z, text" if "text" in cols else "text_z"
+    conn = _conn()
+    try:
+        cur = conn.execute(f"SELECT chunk_id, {text_expr} FROM chunks ORDER BY source_id, chunk_index")
+        while True:
+            rows = cur.fetchmany(batch)
+            if not rows:
+                break
+            for r in rows:
+                yield r["chunk_id"], _row_text(r)
+    finally:
+        conn.close()
+
+def source_chunks(source_id: str, limit: int | None = None) -> list[Chunk]:
+    init_db()
+    order = "ORDER BY c.chunk_index" + (f" LIMIT {int(limit)}" if limit else "")
+    with _conn() as c:
+        rows = c.execute(_select_sql("WHERE c.source_id=?", order), (source_id,)).fetchall()
+    return [_to_chunk(r) for r in rows]
+
+def iter_source_chunks(source_id: str, batch: int = 500):
+    """Stream one source's chunks without materializing them all."""
+    init_db()
+    conn = _conn()
+    try:
+        cur = conn.execute(_select_sql("WHERE c.source_id=?", "ORDER BY c.chunk_index"), (source_id,))
+        while True:
+            rows = cur.fetchmany(batch)
+            if not rows:
+                break
+            for r in rows:
+                yield _to_chunk(r)
+    finally:
+        conn.close()
+
+def source_chunk_ids(source_id: str, limit: int = 2500) -> list[str]:
+    """Chunk ids of one source without decompressing any text."""
+    init_db()
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT chunk_id FROM chunks WHERE source_id=? ORDER BY chunk_index LIMIT ?",
+            (source_id, limit)).fetchall()
+    return [r[0] for r in rows]
+
+def source_titles() -> list[tuple[str, str]]:
+    """(source_id, title) for every source — light alternative to list_sources."""
+    init_db()
+    with _conn() as c:
+        rows = c.execute("SELECT source_id, title FROM sources").fetchall()
+    return [(r["source_id"], r["title"] or "") for r in rows]
+
+def all_chunks() -> list[Chunk]:
+    return list(iter_chunks())
