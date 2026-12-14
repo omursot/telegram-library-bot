@@ -45,8 +45,26 @@ def _is_nav_junk(s: str) -> bool:
         return True
     return False
 
+def _clean_title(title: str) -> str:
+    """Display cleanup for book titles extracted from PDFs (stretched
+    tatweel letters, stray leading separators); stored titles untouched."""
+    t = re.sub(r"ـ{2,}", "", title or "")
+    t = t.replace("ـ", "")
+    t = re.sub(r"\s+", " ", t).strip(" |")
+    return t
+
+def _is_book(ch: Chunk) -> bool:
+    # PDF books, plus web book editions: ahmedalhasan.org library books
+    # (page-numbered) and ahmedalhasan.com ledger items (book chapters
+    # such as شرائع الإسلام) — all cite as books.
+    if ch.source_type == "pdf" or ch.page is not None:
+        return True
+    uri = ch.uri or ""
+    return "/Library/" in uri or "/d/ledger/" in uri
+
 def _cite_label(i: int, ch: Chunk) -> str:
-    bits = [ch.title]
+    title = _clean_title(ch.title)
+    bits = [f"کتاب «{title}»" if _is_book(ch) else title]
     if ch.author:
         bits.append(ch.author)
     loc = []
@@ -593,17 +611,100 @@ def _pointer_followup(query: str, hits: list[tuple[Chunk, float]]) -> list[tuple
     topic_hits = [(ch, sc) for ch, sc in extra if ch.id not in seen]
     return book_hits, topic_hits
 
+def _diversify(hits: list[tuple[Chunk, float]], limit: int, per_source: int,
+               pinned: int = 0) -> list[tuple[Chunk, float]]:
+    """Keep the answer grounded in varied, book-first sources.
+
+    ahmedalhasan.com republishes much of the books' text as clean web
+    pages, so raw ranking fills the answer with that one site (often the
+    same page several times) while the books themselves — the citations
+    the owner wants, e.g. «شرح شرایع اسلام، جلد 2» — sink below. So:
+    drop duplicate/overlapping chunks preferring the book (pdf) copy,
+    cap chunks per source, and make sure book chunks are represented."""
+    from .normalize import normalize
+    if not hits:
+        return hits
+    head, rest = hits[:pinned], hits[pinned:]
+    # 1) exact-duplicate text (or same source+page+section): keep the book copy
+    by_fp: dict[str, tuple[Chunk, float]] = {}
+    order: list[str] = []
+    for ch, sc in rest:
+        fp = normalize(ch.text[:300])
+        loc = f"{ch.source_id}|{ch.page}|{ch.section}" if ch.page is not None else None
+        key = loc if (loc and loc in by_fp) else fp
+        if key not in by_fp and fp not in by_fp:
+            by_fp[fp] = (ch, sc)
+            if loc:
+                by_fp[loc] = (ch, sc)
+            order.append(fp)
+        else:
+            cur_key = fp if fp in by_fp else loc
+            if cur_key and not _is_book(by_fp[cur_key][0]) and _is_book(ch):
+                by_fp[cur_key] = (ch, sc)
+                if fp in by_fp:
+                    by_fp[fp] = (ch, sc)
+    rest = [by_fp[fp] for fp in order]
+    # 2) a web page that substantially repeats a book chunk loses to the book
+    def _toks(ch: Chunk) -> set:
+        return set(content_tokens(ch.text[:900]))
+    pdf_toks = [(ch, _toks(ch)) for ch, _ in rest if _is_book(ch)]
+    if pdf_toks:
+        kept = []
+        for ch, sc in rest:
+            if _is_book(ch):
+                kept.append((ch, sc))
+                continue
+            t = _toks(ch)
+            dup = False
+            for _pch, pt in pdf_toks[:60]:
+                inter = len(t & pt)
+                if inter and inter / max(len(t | pt), 1) >= 0.5:
+                    dup = True
+                    break
+            if not dup:
+                kept.append((ch, sc))
+        rest = kept
+    # 3) greedy by score with a per-source cap
+    rest.sort(key=lambda x: x[1], reverse=True)
+    selected: list[tuple[Chunk, float]] = []
+    counts: dict[str, int] = {}
+    for ch, sc in rest:
+        if counts.get(ch.source_id, 0) >= per_source:
+            continue
+        selected.append((ch, sc))
+        counts[ch.source_id] = counts.get(ch.source_id, 0) + 1
+        if len(selected) >= limit:
+            break
+    # 4) books must be represented when the pool has them
+    pdf_pool = [(ch, sc) for ch, sc in rest
+                if _is_book(ch) and all(ch.id != s.id for s, _ in selected)]
+    want_pdf = min(3, len(pdf_pool) + sum(1 for ch, _ in selected if _is_book(ch)))
+    have_pdf = sum(1 for ch, _ in selected if _is_book(ch))
+    for ch, sc in pdf_pool:
+        if have_pdf >= want_pdf:
+            break
+        # swap out the lowest-scored non-book selection
+        for j in range(len(selected) - 1, -1, -1):
+            if not _is_book(selected[j][0]):
+                selected[j] = (ch, sc)
+                have_pdf += 1
+                break
+    selected.sort(key=lambda x: x[1], reverse=True)
+    return head + selected
+
 def answer_question(query: str, mode: str = "fast") -> tuple[str, list[tuple[Chunk, float]]]:
     """mode='fast': top sources, one concise LLM pass.
     mode='deep': wider retrieval (query expansion + more sources) and a
     two-pass LLM answer (evidence map, then structured composition)."""
     deep = mode == "deep"
-    hits = search(query, top_k=14 if deep else 6)
+    # Wider candidate pool than the final answer set: _diversify then
+    # picks varied, book-first sources instead of one site's repeats.
+    hits = search(query, top_k=30 if deep else 18)
     if deep:
         seen = {ch.id for ch, _ in hits}
         for alt in _expand_queries(query):
             try:
-                for ch, sc in search(alt, top_k=8):
+                for ch, sc in search(alt, top_k=12):
                     if ch.id not in seen:
                         seen.add(ch.id)
                         hits.append((ch, sc))
@@ -613,17 +714,13 @@ def answer_question(query: str, mode: str = "fast") -> tuple[str, list[tuple[Chu
     if not hits:
         return NOT_FOUND, []
     book_hits, topic_hits = _pointer_followup(query, hits)
-    if book_hits or topic_hits:
-        # book chunks hold the actual answer and lead; original hits
-        # (which passed the user-query gate) are always kept
-        merged, seen = [], set()
-        for ch, sc in book_hits + hits + topic_hits:
-            if ch.id not in seen:
-                seen.add(ch.id)
-                merged.append((ch, sc))
-        hits = merged[:24 if deep else 10]
-    elif deep:
-        hits = hits[:24]
+    merged, seen = [], set()
+    for ch, sc in book_hits + hits + topic_hits:
+        if ch.id not in seen:
+            seen.add(ch.id)
+            merged.append((ch, sc))
+    hits = _diversify(merged, limit=24 if deep else 8,
+                      per_source=3 if deep else 2, pinned=len(book_hits))
     _malloc_trim()
     print(f"answer mode={mode} hits={len(hits)}", flush=True)
     llm = _llm_answer(query, hits, mode=mode)
