@@ -734,12 +734,42 @@ def _llm_client():
     _llm_client_cache = (client, os.getenv("LLM_MODEL", "gpt-4o-mini"))
     return _llm_client_cache
 
-def _llm_chat(client, model, system, user, max_tokens):
-    resp = client.chat.completions.create(
-        model=model, temperature=0.1, max_tokens=max_tokens,
-        messages=[{"role": "system", "content": system},
-                  {"role": "user", "content": user}])
-    return (resp.choices[0].message.content or "").strip()
+def _is_transient_llm_error(e: Exception, allow_timeout: bool = True) -> bool:
+    """Retryable LLM failures: timeouts/connections (optionally),
+    429 rate limits and 5xx. Anything else (bad request, auth) would
+    fail identically on a retry."""
+    status = getattr(e, "status_code", None)
+    if status == 429 or (isinstance(status, int) and status >= 500):
+        return True
+    name = type(e).__name__
+    if "Connection" in name:
+        return True
+    return allow_timeout and ("Timeout" in name or "timed out" in str(e).lower())
+
+def _llm_chat(client, model, system, user, max_tokens,
+              timeout: float = 30.0, retries: int = 0,
+              retry_timeouts: bool = True):
+    """One chat completion with a per-stage timeout budget. A single
+    60s client timeout let one slow Gemini call dominate a whole
+    answer (fast runs of 105-125s); each stage now caps its own wait
+    and every caller keeps its existing fallback (keyword anchors,
+    retrieval-order judging, extractive answer, original Arabic)."""
+    import time as _time
+    last: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            resp = client.with_options(timeout=timeout, max_retries=0).chat.completions.create(
+                model=model, temperature=0.1, max_tokens=max_tokens,
+                messages=[{"role": "system", "content": system},
+                          {"role": "user", "content": user}])
+            return (resp.choices[0].message.content or "").strip()
+        except Exception as e:
+            last = e
+            if attempt < retries and _is_transient_llm_error(e, retry_timeouts):
+                _time.sleep(2.0)
+                continue
+            raise
+    raise last  # pragma: no cover
 
 def _check_citations(text: str, n_hits: int) -> str | None:
     """Drop citations that do not exist; require at least one valid citation.
@@ -790,7 +820,7 @@ def _understand_question(query: str, deep: bool) -> dict | None:
             '"criteria": "پاسخ درست باید دقیقاً چه چیزی را روشن کند", '
             '"anchors": ["کلمه‌های کلیدی موضوع، فارسی و معادل عربی"], '
             f'"expansions": ["حداکثر {n_exp} عبارت جست‌وجوی کوتاه فارسی یا عربی که متن پاسخ را پیدا کند"]}}\n'
-            "بدون هیچ توضیح اضافه.", 350)
+            "بدون هیچ توضیح اضافه.", 350, timeout=12.0)
         data = _parse_json(text)
         if not isinstance(data, dict):
             return None
@@ -834,7 +864,7 @@ def _judge_pool(query: str, understanding: dict | None,
         intent = (understanding or {}).get("intent", "")
         criteria = (understanding or {}).get("criteria", "")
         scores: dict[int, int] = {}
-        batch = 10
+        batch = 8
         starts = list(range(0, len(pool), batch))
 
         def _judge_batch(start: int) -> dict[int, int]:
@@ -853,7 +883,8 @@ def _judge_pool(query: str, understanding: dict | None,
                 "برای هر متن نمره بده: ۳ یعنی مستقیم جواب همین سؤال است؛ ۲ یعنی بخش مهمی از جواب را دارد؛ "
                 "۱ یعنی فقط اشاره گذرا یا موضوع نزدیک است ولی جواب سؤال نیست؛ ۰ یعنی نامرتبط است. "
                 "متنی که درباره موضوع دیگری حرف می‌زند، حتی اگر کلمه‌ای از سؤال در آن باشد، نمره ۰ یا ۱ می‌گیرد. "
-                'فقط JSON برگردان: [{"i":1,"s":3},{"i":2,"s":0}]', 300)
+                'فقط JSON برگردان: [{"i":1,"s":3},{"i":2,"s":0}]', 300,
+                timeout=18.0, retries=1)
             out: dict[int, int] = {}
             data = _parse_json(text)
             if isinstance(data, list):
@@ -909,7 +940,7 @@ def _expand_queries(query: str) -> list[str]:
             "تو برای جست‌وجو در یک کتابخانه فارسی و عربی، عبارت‌های جست‌وجوی جایگزین پیشنهاد می‌دهی.",
             f"سؤال: {query}\n\nحداکثر ۳ عبارت جست‌وجوی کوتاه و متفاوت برای پیدا کردن پاسخ این سؤال در کتاب‌ها بنویس؛ "
             "یکی با واژه‌های فارسی، یکی با واژه‌های عربی معادل، و یکی با مترادف یا صورت دیگر موضوع. "
-            "هر عبارت در یک خط جدا، بدون شماره و توضیح اضافه.", 200)
+            "هر عبارت در یک خط جدا، بدون شماره و توضیح اضافه.", 200, timeout=15.0)
         out = []
         for line in text.splitlines():
             line = line.strip(" -•\t0123456789.۰۱٢٣٤٥٦٧٨٩")
@@ -985,7 +1016,7 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
         client, model = _llm_client()
         if client is None:
             return None
-        per_chunk = 1500 if mode == "deep" else 1600
+        per_chunk = 1500 if mode == "deep" else 1200
         anchors = anchors if anchors is not None else _anchor_tokens(query)
         intent = (understanding or {}).get("intent", "")
         criteria = (understanding or {}).get("criteria", "")
@@ -1003,7 +1034,8 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
                 client, model, _BASE_RULES,
                 f"{q_block}\nمتن منابع:\n{context}\n\n"
                 "برای هر منبع شماره‌دار، نکته‌های مرتبط با سؤال را جداگانه و کوتاه فهرست کن و برای هر نکته ارجاع [شماره] بگذار. "
-                "اگر منبعی به سؤال ربطی ندارد بنویس: نامرتبط. فقط همین فهرست را بنویس.", 1400)
+                "اگر منبعی به سؤال ربطی ندارد بنویس: نامرتبط. فقط همین فهرست را بنویس.", 1400,
+                timeout=45.0)
             # Pass 2: compose a thorough, structured answer from the evidence map.
             text = _llm_chat(
                 client, model, _BASE_RULES,
@@ -1012,12 +1044,13 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
                 "۱) «پاسخ کوتاه»: نتیجه اصلی در چند جمله.\n"
                 "۲) «بررسی منابع»: هر منبع مرتبط چه می‌گوید؛ اگر منابع با هم اختلاف دارند، اختلاف را صریح بگو.\n"
                 "۳) «جمع‌بندی»: نتیجه‌گیری از مجموع منابع.\n"
-                "برای هر ادعا ارجاع [شماره] بگذار و هیچ مطلبی بیرون از منابع نیاور.", 2400)
+                "برای هر ادعا ارجاع [شماره] بگذار و هیچ مطلبی بیرون از منابع نیاور.", 2400,
+                timeout=45.0)
         else:
             text = _llm_chat(
                 client, model,
                 _BASE_RULES + " کوتاه، روان و دقیق جواب بده؛ مثل یک دستیار هوش مصنوعی توضیح بده اما فقط از روی همین متن‌ها.",
-                f"{q_block}\nمتن منابع:\n{context}", 700)
+                f"{q_block}\nمتن منابع:\n{context}", 700, timeout=30.0)
         text = _check_citations(text, len(hits))
         if text is None:
             print("LLM answer rejected: no valid citation", flush=True)
@@ -1038,8 +1071,8 @@ def _pointer_title_maps() -> tuple[dict, list]:
     every question)."""
     global _pointer_titles_cache
     from .normalize import normalize
-    from .store import chunk_count, source_titles
-    total = chunk_count()
+    from .store import library_version, source_titles
+    total = library_version()
     if _pointer_titles_cache is not None and _pointer_titles_cache[0] == total:
         return _pointer_titles_cache[1], _pointer_titles_cache[2]
     titles: dict[str, list[str]] = {}
@@ -1366,7 +1399,8 @@ def _translate_to_fa(ch: Chunk) -> str | None:
             "تو مترجم عربی به فارسی هستی.",
             "این متن عربی را به فارسی سلیس و روان ترجمه کن؛ ترجمه طبیعی و روان باشد، "
             "نه کلمه‌به‌کلمه و خشک، ولی معنا دقیقاً حفظ شود و چیزی اضافه یا کم نشود. "
-            "فقط ترجمه را بنویس:\n\n" + display_clean(ch.text)[:3000], 1600)
+            "فقط ترجمه را بنویس:\n\n" + display_clean(ch.text)[:3000], 1600,
+            timeout=20.0, retries=1, retry_timeouts=False)
         if text:
             save_translation(ch.chunk_id, text)
             return text
@@ -1383,7 +1417,7 @@ def translate_many(chunks: list[Chunk]) -> dict[str, str | None]:
     if not todo:
         return {}
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=min(4, len(todo))) as ex:
+    with ThreadPoolExecutor(max_workers=min(8, len(todo))) as ex:
         results = list(ex.map(_translate_to_fa, todo))
     return {ch.chunk_id: tr for ch, tr in zip(todo, results)}
 
@@ -1409,7 +1443,10 @@ def compose_answer_text(query: str, result: dict) -> str:
     parts = [result["answer"]]
     hits = result.get("hits") or []
     related = result.get("related") or []
+    import time as _time
+    _tt0 = _time.perf_counter()
     translations = translate_many([ch for ch, _ in hits] + [ch for ch, _ in related])
+    print(f"timing compose translate={_time.perf_counter() - _tt0:.2f}s", flush=True)
     if hits:
         parts.append("📚 منابع")
         for i, (ch, _) in enumerate(hits, start=1):
@@ -1444,12 +1481,13 @@ _RETRIEVAL_SEM = _threading.Semaphore(1)
 def _cache_key(query: str, mode: str) -> str:
     import hashlib
     from .normalize import normalize
-    from .store import chunk_count, db_path
-    try:
-        version = f"{chunk_count()}:{int(os.stat(db_path()).st_mtime)}"
-    except Exception:
-        version = "?"
-    return hashlib.sha256(f"{normalize(query)}|{mode}|{version}".encode()).hexdigest()
+    from .store import library_version
+    # Content-derived version (store.library_version): keying on the DB
+    # file's mtime made every WAL checkpoint invalidate the whole
+    # cache, so identical repeat questions kept re-running the full
+    # pipeline.
+    return hashlib.sha256(
+        f"{normalize(query)}|{mode}|{library_version()}".encode()).hexdigest()
 
 def _from_cache(query: str, mode: str) -> dict | None:
     from .store import get_cached_answer, get_chunks_by_ids
@@ -1483,9 +1521,12 @@ def answer_question(query: str, mode: str = "fast") -> dict:
     mode='deep': wider retrieval (query expansion + more sources) and a
     two-pass LLM answer (evidence map, then structured composition).
     Identical repeat questions replay from the answer cache."""
+    import time as _time
+    t0 = _time.perf_counter()
     cached = _from_cache(query, mode)
     if cached is not None:
-        print(f"answer cache hit mode={mode}", flush=True)
+        print(f"timing mode={mode} cache=hit total={_time.perf_counter() - t0:.2f}s",
+              flush=True)
         return cached
     result = _answer_question_fresh(query, mode)
     _to_cache(query, mode, result)
@@ -1493,6 +1534,22 @@ def answer_question(query: str, mode: str = "fast") -> dict:
 
 def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     deep = mode == "deep"
+    # Per-stage timings, one compact log line per question so slow
+    # answers show exactly which stage ate the time (understand and
+    # the base search overlap, so stage times can sum past total).
+    import time as _time
+    _t0 = _time.perf_counter()
+    _st: dict[str, float] = {}
+
+    def _mark(name: str, since: float):
+        _st[name] = _time.perf_counter() - since
+
+    def _done(result: dict) -> dict:
+        stages = " ".join(f"{k}={v:.2f}s" for k, v in _st.items())
+        print(f"timing mode={mode} cache=miss {stages} "
+              f"total={_time.perf_counter() - _t0:.2f}s", flush=True)
+        return result
+
     # 1) Understand the question (intent, criteria, key words fa/ar,
     #    alternative phrasings) while the base search — which needs
     #    only the raw question — runs concurrently. Without an LLM
@@ -1500,14 +1557,20 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     from concurrent.futures import ThreadPoolExecutor
 
     def _base_search():
+        _ts = _time.perf_counter()
         with _RETRIEVAL_SEM:
-            return search(query, 36 if deep else 24)
+            _st["sem_wait"] = _time.perf_counter() - _ts
+            out = search(query, 36 if deep else 24)
+        _mark("search", _ts)
+        return out
 
     with ThreadPoolExecutor(max_workers=1) as ex:
         base_future = ex.submit(_base_search)
         # The understand call is a network wait; it must not hold the
         # retrieval semaphore while other questions wait to search.
+        _tu = _time.perf_counter()
         understanding = _understand_question(query, deep)
+        _mark("understand", _tu)
         hits = base_future.result()
     expansions = (understanding or {}).get("expansions") or []
     if deep and not expansions:
@@ -1516,6 +1579,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     for a in (understanding or {}).get("anchors") or []:
         anchors |= set(content_tokens(a))
     # 2) Expansion searches share one semantic-matrix pass.
+    _te = _time.perf_counter()
     with _RETRIEVAL_SEM:
         if expansions:
             seen = {ch.id for ch, _ in hits}
@@ -1528,10 +1592,13 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
                             hits.append((ch, sc))
             except Exception as e:
                 print(f"expansion search failed: {e}", flush=True)
+        _mark("expansions", _te)
         _malloc_trim()
         if not hits:
-            return {"answer": NOT_FOUND, "hits": [], "related": [], "found": False}
+            return _done({"answer": NOT_FOUND, "hits": [], "related": [], "found": False})
+        _tp = _time.perf_counter()
         book_hits, topic_hits = _pointer_followup(query, hits)
+        _mark("pointer", _tp)
     merged, seen = [], set()
     for ch, sc in book_hits + hits + topic_hits:
         if ch.id not in seen:
@@ -1542,14 +1609,16 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     # 3) Read the candidates and keep only the ones that actually answer
     #    this question. Judging unavailable -> retrieval order with the
     #    asked topic's anchor words leading.
+    _tj = _time.perf_counter()
     judged = _judge_pool(query, understanding, pool, anchors,
                          limit=16 if deep else 8)
+    _mark("judge", _tj)
     related: list[tuple[Chunk, float]] = []
     if judged is not None:
         hits, related = judged
         if not hits:
-            return {"answer": NOT_FOUND, "hits": [], "related": related,
-                    "found": False}
+            return _done({"answer": NOT_FOUND, "hits": [], "related": related,
+                          "found": False})
     else:
         hits = pool[:24 if deep else 8]
         if anchors:
@@ -1585,12 +1654,14 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     related = _order_by_priority(related)
     _malloc_trim()
     print(f"answer mode={mode} hits={len(hits)} related={len(related)}", flush=True)
+    _ta = _time.perf_counter()
     llm = _llm_answer(query, hits, mode=mode, understanding=understanding,
                       anchors=anchors)
+    _mark("answer", _ta)
     _malloc_trim()
     if llm:
-        return {"answer": llm, "hits": hits, "related": related, "found": True}
+        return _done({"answer": llm, "hits": hits, "related": related, "found": True})
     text, used = _extractive_answer(query, hits, max_sentences=10 if deep else 5)
     if not used:
-        return {"answer": text, "hits": [], "related": related, "found": False}
-    return {"answer": text, "hits": used, "related": related, "found": True}
+        return _done({"answer": text, "hits": [], "related": related, "found": False})
+    return _done({"answer": text, "hits": used, "related": related, "found": True})

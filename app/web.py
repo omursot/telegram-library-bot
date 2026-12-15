@@ -73,12 +73,19 @@ def _run_job(job_id: str, question: str, mode: str):
     with _jobs_lock:
         _jobs[job_id]["status"] = "running"
     try:
+        import time as _time
+        _tj0 = _time.perf_counter()
         result = answer_question(question, mode=mode)
+        _t_ans = _time.perf_counter() - _tj0
         hits = result["hits"]
         body = result["answer"]
         related_hits = result.get("related") or []
+        _tt0 = _time.perf_counter()
         translations = translate_many(
             [ch for ch, _ in hits] + [ch for ch, _ in related_hits])
+        print(f"timing job={job_id[:8]} mode={mode} answer={_t_ans:.2f}s "
+              f"translate={_time.perf_counter() - _tt0:.2f}s "
+              f"total={_time.perf_counter() - _tj0:.2f}s", flush=True)
         def _src(i, ch):
             d = {
                 "n": i,
@@ -116,6 +123,8 @@ def _warm_up():
     try:
         from .embeddings import _embed_query, _load_index
         from .retrieval import _fts_ensure, _title_tokens
+        from .store import library_version
+        library_version()  # answer-cache key material; ~seconds cold
         _fts_ensure()
         _load_index()
         _embed_query("گرم کردن")

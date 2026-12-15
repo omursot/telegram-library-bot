@@ -288,6 +288,48 @@ def chunk_count() -> int:
     _COUNT_CACHE = (_db_sig(), n)
     return n
 
+_LIB_VERSION: str | None = None
+
+def library_version() -> str:
+    """Content-derived library identity, stable across runtime writes.
+
+    The answer cache used to key on the DB file's mtime; every WAL
+    checkpoint (auto-checkpoint after ~4MB of qa_log/translation/cache
+    writes, and around container restarts) bumps that mtime and
+    silently invalidated the whole cache. This version hashes chunk
+    ids + stored-text lengths instead: runtime tables never touch
+    chunks, so the value only changes when the library itself does.
+    Memoized per process — the library changes only via redeploy,
+    which starts a new process."""
+    global _LIB_VERSION
+    if _LIB_VERSION is not None:
+        return _LIB_VERSION
+    try:
+        init_db()
+        h = hashlib.sha256()
+        n = 0
+        with _conn() as c:
+            # Index-only scan over chunk ids (chunk_id hashes source +
+            # index + the text's first 80 chars, so text repairs move
+            # ids); reading length(text_z) for every row instead cost
+            # 456k random row lookups (~3 min cold). A 1-in-997 length
+            # sample plus the sources table (titles feed citation
+            # labels) covers the remaining change shapes.
+            for (cid,) in c.execute("SELECT chunk_id FROM chunks ORDER BY chunk_id"):
+                h.update(cid.encode())
+                n += 1
+            expr = "length(text_z)" if "text_z" in _chunks_columns() else "length(text)"
+            for cid, ln in c.execute(
+                    f"SELECT chunk_id, {expr} FROM chunks WHERE rowid % 997 = 0"):
+                h.update(f"{cid}:{ln}\n".encode())
+            for sid, title in c.execute(
+                    "SELECT source_id, title FROM sources ORDER BY source_id"):
+                h.update(f"{sid}|{title}\n".encode())
+        _LIB_VERSION = f"{n}:{h.hexdigest()[:16]}"
+    except Exception:
+        _LIB_VERSION = "?"
+    return _LIB_VERSION
+
 def get_chunks_by_ids(ids: list[str]) -> list[Chunk]:
     """Fetch chunks by id, preserving the order of `ids`; missing ids skipped."""
     if not ids:
