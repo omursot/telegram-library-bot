@@ -185,6 +185,11 @@ def add_source(title: str, author: str, source_type: str, uri: str, pages: list[
                 "source_type": ch.source_type, "uri": ch.uri}
         return tuple(vals[n] for n in names)
     with _conn() as c:
+        existing = c.execute("SELECT COUNT(*) FROM chunks WHERE source_id=?", (sid,)).fetchone()[0]
+        if existing >= 20 and len(chunks) < existing * 0.4:
+            # A broken download (challenge page, truncated file) must
+            # never wipe a book's stored text.
+            raise ValueError(f"refusing to shrink source {sid}: {existing} -> {len(chunks)} chunks")
         c.execute("DELETE FROM chunks WHERE source_id=?", (sid,))
         c.execute("INSERT OR REPLACE INTO sources(source_id,title,author,source_type,uri,meta) VALUES(?,?,?,?,?,?)",
                   (sid, title, author, source_type, uri, json.dumps({"chunks": len(chunks)}, ensure_ascii=False)))
