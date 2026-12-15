@@ -82,6 +82,34 @@ def main():
     out = _check_citations("پاسخ [1] و [2] و [9]", 2)
     assert out == "پاسخ [۱] و [۲] و ", out
 
+    # chapter (season) sources must name their book too (owner rule):
+    # «مقدمۀ سوم: قبله» cites شرائع الإسلام, never the bare chapter
+    from app.answer import _book_display, _chapter_book_index
+    assert _book_display("شرائع الإسلام جلد اول کتاب نماز") == \
+        ("شرائع الإسلام (جلد اول)", "کتاب نماز")
+    assert _book_display("الرسالة الجزء الثالث | رسالت جلد سوم") == \
+        ("رسالت (جلد سوم)", "")
+    answer._chapter_cache = {
+        "s-qibla": ("شرائع الإسلام (جلد اول)", "کتاب نماز"),
+    }
+    label = _cite_label(1, _chunk(
+        source_id="s-qibla", title="مقدمۀ سوم: قبله",
+        uri="https://ahmedalhasan.com/fa/d/season/third-prefix-qibla"))
+    assert "کتاب «شرائع الإسلام (جلد اول)»" in label, label
+    assert "کتاب نماز — مقدمۀ سوم: قبله" in label, label
+    # the real index maps every season source to a book
+    answer._chapter_cache = None
+    from app.store import source_rows
+    idx = _chapter_book_index()
+    qidx = answer._question_book_index()
+    season = [(sid, t, u) for sid, t, u in source_rows()
+              if "/d/season/" in (u or "")]
+    assert season and all(sid in idx or sid in qidx
+                          for sid, _, _ in season)
+    qibla = [sid for sid, _, u in season
+             if u.endswith("third-prefix-qibla")]
+    assert qibla and "شرائع الإسلام" in idx[qibla[0]][0], idx.get(qibla[0])
+
     print("CITATION TESTS PASSED")
 
 

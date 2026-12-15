@@ -1,5 +1,6 @@
 import os
 import re
+from urllib.parse import unquote as _unquote
 
 from .chunking import split_sentences
 from .normalize import content_tokens
@@ -221,6 +222,167 @@ def _question_book(ch: Chunk):
         qtext = qtext[:110].rstrip() + "…"
     return (_book_label(book, vol), n, qtext)
 
+# --- chapter (season) sources -> their book -------------------------------
+# Non-پرسش chapters (e.g. «مقدمۀ سوم: قبله») also cited by chapter title
+# alone. data/season_books.json maps every ahmedalhasan.com season slug
+# to its book, harvested 2026-12-15 from the site's own book/ledger
+# pages and each season page's embedded _seasonsOfBook data.
+_VOL_WORDS = {"اول": 1, "دوم": 2, "سوّم": 3, "سوم": 3, "چهارم": 4, "پنجم": 5,
+              "ششم": 6, "هفتم": 7, "الأول": 1, "الثاني": 2, "الثالث": 3,
+              "الرابع": 4, "الخامس": 5, "السادس": 6, "السابع": 7}
+_VOL_RE = re.compile(
+    r"(?:جلد|الجزء|جزء)\s*\(?\s*(اول|دوم|سوّم|سوم|چهارم|پنجم|ششم|هفتم|"
+    r"الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|[0-9۰-۹٠-٩]+)\s*\)?")
+
+def _fa_part(s: str) -> str:
+    """Bilingual site titles join Arabic | Persian (or with ،);
+    citations show the Persian part when there is one."""
+    parts = [p.strip() for p in re.split(r"[|،]", s or "") if p.strip()]
+    if not parts:
+        return ""
+    def _fa_score(p: str) -> int:
+        return (3 * len(re.findall(r"[پچگژ]", p))
+                + len(re.findall(r"[یک]", p))
+                - len(re.findall(r"[يك]", p))
+                + (2 if "جلد" in p else 0))
+    return max(parts, key=_fa_score)
+
+def _book_display(raw: str) -> tuple[str, str]:
+    """(book label, part label) from a site book title: extracts the
+    volume («شرائع الإسلام جلد اول کتاب نماز» -> book «شرائع الإسلام
+    (جلد اول)», part «کتاب نماز»)."""
+    t = _fa_part(_clean_title(raw))
+    m = _VOL_RE.search(t)
+    if not m:
+        return t, ""
+    vol = _VOL_WORDS.get(m.group(1))
+    if vol is None:
+        try:
+            vol = _to_int(m.group(1))
+        except Exception:
+            vol = None
+    name = re.sub(r"\s+", " ", t[:m.start()]).strip(" ،()")
+    part = re.sub(r"\s+", " ", t[m.end():]).strip(" ،()")
+    if not name:
+        return t, ""
+    if part and _VOL_RE.search(part) and re.search(r"[پچگژیک]", part) \
+            and not re.search(r"[پچگژ]", name):
+        # «الرسالة الجزء الأول رسالت جلد اول»: the Persian rendering
+        # follows the Arabic volume phrase; prefer it as the name
+        return _book_display(part)
+    label = f"{name} (جلد {_VOL_FA[vol]})" if vol in _VOL_FA else name
+    return label, part
+
+def _chapter_display(title: str) -> str:
+    t = _fa_part(_clean_title(title))
+    return t[:110].rstrip() + "…" if len(t) > 110 else t
+
+_chapter_cache: dict | None = None
+
+def _chapter_book_index() -> dict:
+    """source_id -> (book label, part label) for chapter sources that
+    are not پرسش chapters. Layers: season slug -> harvested book map;
+    title match (PDF duplicates of season chapters); a few manual
+    entries proven from the sources' own text."""
+    global _chapter_cache
+    if _chapter_cache is not None:
+        return _chapter_cache
+    import json as _json
+    from .store import source_rows
+    path = os.path.join(os.path.dirname(__file__), "..", "data",
+                        "season_books.json")
+    seasons = {}
+    harvested_titles = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            _data = _json.load(f)
+            seasons = _data.get("seasons", {})
+            harvested_titles = _data.get("chapter_titles", {})
+    except Exception:
+        seasons = {}
+    rows = source_rows()
+    qindex = _question_book_index()
+    out: dict[str, tuple] = {}
+    # title-part -> book, from season sources (unique mappings only)
+    def _tkey(s: str) -> str:
+        return re.sub(r"\s+", " ", (s or "").replace("‌", " ")).strip().lower()
+    title_book: dict[str, set] = {}
+    for sid, title, uri in rows:
+        m = re.search(r"/d/season/([^/?#]+)", uri or "")
+        if not m or m.group(1) not in seasons:
+            continue
+        book = _book_display(seasons[m.group(1)]["book"])
+        if sid not in qindex:
+            out[sid] = book
+        for part in re.split(r"[|]", title or ""):
+            k = _tkey(part)
+            if len(k.split()) >= 2:
+                title_book.setdefault(k, set()).add(book)
+    # chapter titles harvested from the books' own season lists
+    # (covers chapter PDFs whose season page was never ingested)
+    for _lt, _info in harvested_titles.items():
+        book = _book_display(_info.get("book", ""))
+        for part in re.split(r"[|]", _info.get("title", "")):
+            k = _tkey(part)
+            if len(k.split()) >= 2:
+                title_book.setdefault(k, set()).add(book)
+    for sid, title, uri in rows:
+        if sid in out or sid in qindex:
+            continue
+        for part in re.split(r"[|]", title or ""):
+            books = title_book.get(_tkey(part))
+            if books and len(books) == 1:
+                out[sid] = next(iter(books))
+                break
+    # fuzzy title match for PDF chapter duplicates whose titles differ
+    # slightly from the season title (ء/ی spellings, punctuation)
+    def _ttoks(s: str) -> frozenset:
+        return frozenset(re.findall(r"[\w\u0600-\u06FF]+", _tkey(s)))
+    part_toks = [(k, _ttoks(k), next(iter(v)))
+                 for k, v in title_book.items() if len(v) == 1]
+    for sid, title, uri in rows:
+        if sid in out or sid in qindex:
+            continue
+        t = _ttoks(title)
+        if len(t) < 3:
+            continue
+        scored = sorted(
+            ((len(t & p) / len(t | p), book) for _, p, book in part_toks
+             if p), reverse=True)
+        if scored and scored[0][0] >= 0.6:
+            second = next((s for s, b in scored[1:]
+                           if b != scored[0][1]), 0.0)
+            if scored[0][0] - second >= 0.15:
+                out[sid] = scored[0][1]
+    # manual, from the sources' own text (ahmedalhasan.org library):
+    # BookContent/485 is the introduction to the «روز حسین» set;
+    # BookContent/333 «متن کتاب» is پژوهشی در شخصیت یمانی موعود ج۲
+    # (title page inside the text).
+    for sid, title, uri in rows:
+        u = uri or ""
+        if "/Library/BookContent/485" in u:
+            out[sid] = ("روز حسین", "")
+        elif "/Library/BookContent/333" in u:
+            out[sid] = ("پژوهشی در شخصیت یمانی موعود (قسمت دوم)", "")
+        elif sid not in out and ("يوم الحسين" in title
+                                 or "يوم الحسین" in title) \
+                and "مقدمه" in title:
+            out[sid] = ("یوم الحسین (روز حسین)", "")
+    _chapter_cache = out
+    return out
+
+def _chapter_book(ch: Chunk):
+    """(book label, chapter label) if ch is a mapped chapter source."""
+    info = _chapter_book_index().get(ch.source_id)
+    if not info:
+        return None
+    book, part = info
+    chapter = _chapter_display(ch.title)
+    if chapter in ("متن کتاب", "نص الكتاب"):
+        chapter = ""  # the book name replaces the generic page title
+    label = " — ".join(x for x in (part, chapter) if x)
+    return book, label
+
 def _section_display(section: str, qb) -> str:
     """Sections are shown only when they look like headings; some
     crawled pages stored whole sentences as the section."""
@@ -242,11 +404,20 @@ def _section_display(section: str, qb) -> str:
 
 def _cite_label(i: int, ch: Chunk) -> str:
     qb = _question_book(ch)
+    cb = None if qb else _chapter_book(ch)
     if qb:
         book_label, qnum, qtext = qb
         bits = [f"کتاب «{book_label}» — پرسش {_fa_num(qnum)}"]
         if qtext:
             bits[0] += f": {qtext}"
+    elif cb:
+        book_label, chapter_label = cb
+        bits = [f"کتاب «{book_label}»"]
+        if chapter_label:
+            bits[0] += f" — {chapter_label}"
+    elif "از-انکار-تا-تکفیر" in _unquote(ch.uri or ""):
+        # varesin article series about توهم بی‌خدایی: name the series
+        bits = [f"مقالۀ «از انکار تا تکفیر» — {_clean_title(ch.title)}"]
     else:
         title = _clean_title(ch.title)
         bits = [f"کتاب «{title}»" if _is_book(ch) else title]
@@ -256,6 +427,8 @@ def _cite_label(i: int, ch: Chunk) -> str:
     if ch.page:
         loc.append(f"صفحه {_fa_num(ch.page)}")
     sec = _section_display(ch.section, qb)
+    if sec and cb and sec in cb[1]:
+        sec = ""  # already shown as the chapter label
     if sec:
         loc.append(sec)
     label = " — ".join(bits)
