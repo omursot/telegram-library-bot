@@ -103,13 +103,34 @@ def ensure_semantic_assets():
             jobs.append((f"{model_base}/{asset}", os.path.join(model_dir, rel)))
     import urllib.request
     for url, dest in jobs:
+        marker = dest + ".url"
         if os.path.exists(dest) and os.path.getsize(dest) > 0:
-            continue
+            try:
+                if open(marker).read().strip() == url:
+                    continue
+            except Exception:
+                pass  # no marker (older deploy): re-download once so a
+                # changed EMBEDDINGS_URL actually replaces the old index
         try:
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             tmp = dest + ".download"
             urllib.request.urlretrieve(url, tmp)
             os.replace(tmp, dest)
+            try:
+                open(marker, "w").write(url)
+            except Exception:
+                pass
+            if dest.endswith(".npz"):
+                # The loader prefers the memmap trio over the npz; drop a
+                # stale trio so the freshly downloaded index is the one
+                # that loads.
+                base = dest[:-4]
+                for stale in (base + ".q.npy", base + ".scales.npy",
+                              base + ".ids.json"):
+                    try:
+                        os.remove(stale)
+                    except Exception:
+                        pass
         except Exception:
             pass  # semantic search stays off; keyword search still answers
 
