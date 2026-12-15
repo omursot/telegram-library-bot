@@ -26,6 +26,8 @@ import threading as _threading
 _fts_local = _threading.local()
 _fts_generation = 0
 _fts_ready_count = -1
+_fts_schema_gen = -1  # generation whose on-disk schema was verified
+_fts_build_lock = _threading.Lock()
 
 def _fts_conn() -> sqlite3.Connection | None:
     """Per-thread cached FTS connection. Opening a fresh connection
@@ -37,26 +39,32 @@ def _fts_conn() -> sqlite3.Connection | None:
     try:
         conn = sqlite3.connect(_fts_path())
         conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA cache_size=-2000")
-        conn.execute("PRAGMA mmap_size=67108864")
-        row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'").fetchone()
-        sql = row[0] or "" if row else ""
-        if row is None or "content=''" not in sql or "chunk_id" in sql or "detail=column" in sql:
-            # missing, legacy (content-storing) or interim schema -> start fresh
-            conn.execute("DROP TABLE IF EXISTS chunks_fts")
-            conn.execute(_FTS_DDL)
-            conn.execute("DROP TABLE IF NOT EXISTS fts_meta")
-            conn.execute("DROP TABLE IF EXISTS fts_ids")
+        conn.execute("PRAGMA cache_size=-8000")
+        conn.execute("PRAGMA mmap_size=268435456")
+        if _fts_schema_gen != _fts_generation:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'").fetchone()
+            sql = row[0] or "" if row else ""
+            if row is None or "content=''" not in sql or "chunk_id" in sql or "detail=column" in sql:
+                # missing, legacy (content-storing) or interim schema -> start fresh
+                conn.execute("DROP TABLE IF EXISTS chunks_fts")
+                conn.execute(_FTS_DDL)
+                conn.execute("DROP TABLE IF EXISTS fts_meta")
+                conn.execute("DROP TABLE IF EXISTS fts_ids")
+                conn.commit()
+            conn.execute("CREATE TABLE IF NOT EXISTS fts_meta(key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("CREATE TABLE IF NOT EXISTS fts_ids(rowid INTEGER PRIMARY KEY, chunk_id TEXT)")
+            conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts_vocab USING fts5vocab(chunks_fts, 'row')")
             conn.commit()
-        conn.execute("CREATE TABLE IF NOT EXISTS fts_meta(key TEXT PRIMARY KEY, value TEXT)")
-        conn.execute("CREATE TABLE IF NOT EXISTS fts_ids(rowid INTEGER PRIMARY KEY, chunk_id TEXT)")
-        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts_vocab USING fts5vocab(chunks_fts, 'row')")
-        conn.commit()
+            globals()["_fts_schema_gen"] = _fts_generation
         _fts_local.conn = conn
         _fts_local.gen = _fts_generation
         return conn
-    except Exception:
+    except Exception as e:
+        # Never fail silently: a swallowed error here once made boot
+        # warm-up report success while the first user search paid the
+        # full index rebuild.
+        print(f"FTS connection failed: {type(e).__name__}: {e}", flush=True)
         return None
 
 def _fts_ensure() -> sqlite3.Connection | None:
@@ -64,39 +72,52 @@ def _fts_ensure() -> sqlite3.Connection | None:
     total = chunk_count()
     if _fts_ready_count == total:
         return _fts_conn()
-    conn = _fts_conn()
-    if conn is None:
-        return None
-    try:
-        row = conn.execute("SELECT value FROM fts_meta WHERE key='chunk_count'").fetchone()
-        indexed = int(row[0]) if row else -1
-        if indexed != total:
-            conn.execute("DROP TABLE IF EXISTS chunks_fts")
-            conn.execute(_FTS_DDL)
-            conn.execute("DELETE FROM fts_ids")
-            batch: list[tuple[int, str]] = []
-            ids_batch: list[tuple[int, str]] = []
-            rowid = 0
-            for cid, text in iter_id_text():
-                rowid += 1
-                batch.append((rowid, normalize(text)))
-                ids_batch.append((rowid, cid))
-                if len(batch) >= 2000:
+    with _fts_build_lock:
+        if _fts_ready_count == total:  # another thread built it
+            return _fts_conn()
+        conn = _fts_conn()
+        if conn is None:
+            return None
+        try:
+            row = conn.execute("SELECT value FROM fts_meta WHERE key='chunk_count'").fetchone()
+            indexed = int(row[0]) if row else -1
+            if indexed != total:
+                import time as _time
+                _tb = _time.perf_counter()
+                # The FTS file is disposable (rebuildable from library.db),
+                # so build it in one transaction without fsyncs.
+                conn.execute("PRAGMA journal_mode=MEMORY")
+                conn.execute("PRAGMA synchronous=OFF")
+                conn.execute("DROP TABLE IF EXISTS chunks_fts")
+                conn.execute(_FTS_DDL)
+                conn.execute("DELETE FROM fts_ids")
+                batch: list[tuple[int, str]] = []
+                ids_batch: list[tuple[int, str]] = []
+                rowid = 0
+                for cid, text in iter_id_text():
+                    rowid += 1
+                    batch.append((rowid, normalize(text)))
+                    ids_batch.append((rowid, cid))
+                    if len(batch) >= 2000:
+                        conn.executemany("INSERT INTO chunks_fts(rowid, norm_text) VALUES (?, ?)", batch)
+                        conn.executemany("INSERT INTO fts_ids(rowid, chunk_id) VALUES (?, ?)", ids_batch)
+                        batch, ids_batch = [], []
+                if batch:
                     conn.executemany("INSERT INTO chunks_fts(rowid, norm_text) VALUES (?, ?)", batch)
                     conn.executemany("INSERT INTO fts_ids(rowid, chunk_id) VALUES (?, ?)", ids_batch)
-                    conn.commit()
-                    batch, ids_batch = [], []
-            if batch:
-                conn.executemany("INSERT INTO chunks_fts(rowid, norm_text) VALUES (?, ?)", batch)
-                conn.executemany("INSERT INTO fts_ids(rowid, chunk_id) VALUES (?, ?)", ids_batch)
-            conn.execute("INSERT OR REPLACE INTO fts_meta(key, value) VALUES ('chunk_count', ?)", (str(total),))
-            conn.commit()
-            _fts_generation += 1  # other threads reopen against the new index
-            _fts_local.gen = _fts_generation
-        _fts_ready_count = total
-        return conn
-    except Exception:
-        return None
+                conn.execute("INSERT OR REPLACE INTO fts_meta(key, value) VALUES ('chunk_count', ?)", (str(total),))
+                conn.commit()
+                conn.execute("PRAGMA synchronous=NORMAL")
+                _fts_generation += 1  # other threads reopen against the new index
+                _fts_local.gen = _fts_generation
+                globals()["_fts_schema_gen"] = _fts_generation
+                print(f"FTS index built: {total} chunks in "
+                      f"{_time.perf_counter() - _tb:.1f}s", flush=True)
+            _fts_ready_count = total
+            return conn
+        except Exception as e:
+            print(f"FTS ensure failed: {type(e).__name__}: {e}", flush=True)
+            return None
 
 _df_cache: dict[tuple[int, str], int] = {}
 _fts_result_cache: dict[tuple, list] = {}
@@ -551,3 +572,44 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
     except Exception:
         pass
     return gated
+
+# --- boot warm-up -----------------------------------------------------------
+# The first real search after a fresh boot used to pay every one-time
+# cost (FTS build, memmap page faults, id-argsort, cold page caches)
+# because warm-up only opened things without exercising them — and a
+# swallowed SQL error once made it skip the FTS build entirely while
+# still logging success. warm_retrieval() runs real dummy searches
+# through the same paths user questions take; wait_warm() makes the
+# first cache-miss question block on it instead of paying the costs
+# mid-answer.
+_warm_lock = _threading.Lock()
+_warmed = False
+
+def warm_retrieval() -> None:
+    global _warmed
+    if _warmed:
+        return
+    with _warm_lock:
+        if _warmed:
+            return
+        import time as _time
+        _t0 = _time.perf_counter()
+        try:
+            _fts_ensure()
+            hits = search("زیتون در قرآن یعنی چی؟", 24)
+            search("ستاره قطبی چیه؟", 24)
+            if hits:
+                from .embeddings import scores_for_ids
+                scores_for_ids("زیتون", [ch.id for ch, _ in hits[:20]])
+            _title_tokens()
+            print(f"retrieval warm-up done in {_time.perf_counter() - _t0:.1f}s "
+                  f"(fts_ready={_fts_ready_count})", flush=True)
+        except Exception as e:
+            print(f"retrieval warm-up failed: {type(e).__name__}: {e}", flush=True)
+        _warmed = True
+
+def wait_warm() -> None:
+    """Block until boot warm-up has run (running it inline if the
+    background thread has not). Cache hits never call this."""
+    if not _warmed:
+        warm_retrieval()

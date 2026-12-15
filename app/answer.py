@@ -1528,6 +1528,11 @@ def answer_question(query: str, mode: str = "fast") -> dict:
         print(f"timing mode={mode} cache=hit total={_time.perf_counter() - t0:.2f}s",
               flush=True)
         return cached
+    # First cache-miss after boot waits for retrieval warm-up (FTS
+    # build + dummy searches) instead of paying those costs inside
+    # its own search stage; later questions pass straight through.
+    from .retrieval import wait_warm
+    wait_warm()
     result = _answer_question_fresh(query, mode)
     _to_cache(query, mode, result)
     return result

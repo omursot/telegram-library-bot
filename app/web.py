@@ -117,18 +117,15 @@ def _run_job(job_id: str, question: str, mode: str):
 
 def _warm_up():
     """Pay the one-time costs (FTS index build after a fresh boot,
-    embedding index + ONNX session load, title caches) in the
-    background so the first visitor's question is not the one that
-    waits minutes for them."""
+    embedding scan page faults, title caches) in the background so
+    the first visitor's question is not the one that waits for them.
+    Runs real dummy searches; a cache-miss question arriving early
+    blocks on the same warm-up via answer_question -> wait_warm."""
     try:
-        from .embeddings import _embed_query, _load_index
-        from .retrieval import _fts_ensure, _title_tokens
+        from .retrieval import warm_retrieval
         from .store import library_version
         library_version()  # answer-cache key material; ~seconds cold
-        _fts_ensure()
-        _load_index()
-        _embed_query("گرم کردن")
-        _title_tokens()
+        warm_retrieval()
         print("warm-up done", flush=True)
     except Exception as e:
         print(f"warm-up failed: {e}", flush=True)
