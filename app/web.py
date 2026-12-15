@@ -19,13 +19,17 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .answer import (NOT_FOUND, _chunk_lang, _cite_label, _evidence_quote,
-                     _translate_to_fa, answer_question, display_clean)
+                     answer_question, display_clean, translate_many)
 from .store import get_chunk, log_qa
 
 app = FastAPI(title="Library Q&A", docs_url=None, redoc_url=None)
 
 _WEB_DIR = os.path.join(os.path.dirname(__file__), "..", "web")
-_executor = ThreadPoolExecutor(max_workers=1)  # serialize: memory cap
+# Three concurrent jobs: most of a job's life is waiting on LLM calls,
+# and answer.py bounds the memory-heavy retrieval phase separately,
+# so users no longer queue behind each other (or behind health
+# probes) for the full duration of another answer.
+_executor = ThreadPoolExecutor(max_workers=3)
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
 _hits_by_ip: dict[str, deque] = defaultdict(deque)
@@ -72,6 +76,9 @@ def _run_job(job_id: str, question: str, mode: str):
         result = answer_question(question, mode=mode)
         hits = result["hits"]
         body = result["answer"]
+        related_hits = result.get("related") or []
+        translations = translate_many(
+            [ch for ch, _ in hits] + [ch for ch, _ in related_hits])
         def _src(i, ch):
             d = {
                 "n": i,
@@ -81,12 +88,12 @@ def _run_job(job_id: str, question: str, mode: str):
                 "lang": _chunk_lang(ch),
             }
             if d["lang"] == "ar":
-                tr = _translate_to_fa(ch)
+                tr = translations.get(ch.chunk_id)
                 if tr:
                     d["translation"] = tr
             return d
         sources = [_src(i, ch) for i, (ch, _sc) in enumerate(hits, start=1)]
-        related = [_src(0, ch) for ch, _sc in result.get("related") or []]
+        related = [_src(0, ch) for ch, _sc in related_hits]
         try:
             log_qa(0, question, body, [ch.chunk_id for ch, _ in hits])
         except Exception:
@@ -100,6 +107,26 @@ def _run_job(job_id: str, question: str, mode: str):
             _jobs[job_id].update(status="error",
                                  error="در پردازش سؤال خطایی پیش آمد؛ کمی بعد دوباره تلاش کن.")
 
+
+def _warm_up():
+    """Pay the one-time costs (FTS index build after a fresh boot,
+    embedding index + ONNX session load, title caches) in the
+    background so the first visitor's question is not the one that
+    waits minutes for them."""
+    try:
+        from .embeddings import _embed_query, _load_index
+        from .retrieval import _fts_ensure, _title_tokens
+        _fts_ensure()
+        _load_index()
+        _embed_query("گرم کردن")
+        _title_tokens()
+        print("warm-up done", flush=True)
+    except Exception as e:
+        print(f"warm-up failed: {e}", flush=True)
+
+@app.on_event("startup")
+def _startup():
+    threading.Thread(target=_warm_up, daemon=True).start()
 
 @app.get("/")
 def index():

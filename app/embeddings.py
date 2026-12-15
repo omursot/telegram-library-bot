@@ -279,37 +279,106 @@ def _load_index():
     _index = (_ids_array([str(x) for x in d["ids"]]), d["q"], d["scales"])
     return _index
 
+_query_vec_cache: dict[str, np.ndarray] = {}
+
+def _embed_query(query: str) -> np.ndarray:
+    """Query embedding with a small LRU cache (repeat questions and the
+    watchdog's identical probes skip the ONNX call)."""
+    v = _query_vec_cache.get(query)
+    if v is not None:
+        return v
+    v = embed_texts([query])[0].astype(np.float32)
+    if len(_query_vec_cache) >= 128:
+        _query_vec_cache.clear()
+    _query_vec_cache[query] = v
+    return v
+
+def _scan_scores(qvs: np.ndarray) -> np.ndarray | None:
+    """Cosine of every index row against each query vector in ONE pass
+    over the int8 matrix. The fused int8@float32 matmul upcasts inside
+    numpy and beats an explicit float32 dequantization copy (measured
+    0.55s vs 0.82s for one query, 0.79s for three queries in one pass
+    vs 2.46s for three separate passes). Returns (n_queries, n_rows)."""
+    idx = _load_index()
+    if idx is None:
+        return None
+    ids, q, scales = idx
+    out = np.empty((len(qvs), len(ids)), dtype=np.float32)
+    block = 8192
+    qt = np.ascontiguousarray(qvs.T)
+    for s in range(0, len(ids), block):
+        out[:, s:s + block] = (np.asarray(q[s:s + block]) @ qt).T * scales[s:s + block]
+    return out
+
+def _top_ids(scores: np.ndarray, ids, k: int = 800,
+             thresh: float = 0.35) -> list[tuple[str, float]]:
+    """Top-k ids at/above thresh, best first. argpartition avoids a
+    full argsort and materializing every above-threshold id (the olive
+    question has 215k of those; callers only walk the first ~200)."""
+    n = len(scores)
+    if n == 0:
+        return []
+    k = min(k, n)
+    part = np.argpartition(-scores, k - 1)[:k] if k < n else np.arange(n)
+    part = part[np.argsort(-scores[part])]
+    out = []
+    for i in part:
+        sc = float(scores[int(i)])
+        if sc < thresh:
+            break
+        out.append((ids[int(i)].decode(), sc))
+    return out
+
 def _ranked_ids(query: str) -> list[tuple[str, float]]:
-    """All index ids scored >= 0.35 against the query, best first."""
+    """Top index ids scored >= 0.35 against the query, best first."""
     if os.getenv("SEMANTIC", "1") == "0":
         return []
     idx = _load_index()
     if idx is None:
         return []
-    ids, q, scales = idx
+    ids = idx[0]
     try:
-        qv = embed_texts([query])[0].astype(np.float32)
+        qv = _embed_query(query)
     except Exception:
         return []
-    scores = np.empty(len(ids), dtype=np.float32)
-    block = 5000
-    for s in range(0, len(ids), block):
-        part = np.asarray(q[s:s + block]).astype(np.float32) * scales[s:s + block][:, None]
-        scores[s:s + block] = part @ qv
-    order = np.argsort(-scores)
-    out = []
-    for i in order:
-        sc = float(scores[int(i)])
-        if sc < 0.35:
-            break
-        out.append((ids[int(i)].decode(), sc))
-    return out
+    scores = _scan_scores(qv[None, :])
+    if scores is None:
+        return []
+    return _top_ids(scores[0], ids)
 
 def _degenerate(text: str) -> bool:
     # near-empty or extraction-damaged chunks can score spuriously high;
     # they are never usable evidence
     from .ingest import garble_score
     return len([c for c in text if c.isalpha()]) < 30 or garble_score(text) > 0.05
+
+_degenerate_memo: dict[str, bool] = {}
+
+def _degenerate_cid(cid: str, text: str) -> bool:
+    hit = _degenerate_memo.get(cid)
+    if hit is None:
+        hit = _degenerate(text)
+        if len(_degenerate_memo) >= 8192:
+            _degenerate_memo.clear()
+        _degenerate_memo[cid] = hit
+    return hit
+
+_ids_sorted_cache = None
+
+def _positions_of(ids, want_ids: list[str]) -> np.ndarray:
+    """Row positions of want_ids in the ids array via a cached sorted
+    order + binary search (np.isin re-sorted the whole 457k id array
+    on every call)."""
+    global _ids_sorted_cache
+    if _ids_sorted_cache is None or _ids_sorted_cache[0] is not ids:
+        order = np.argsort(ids)
+        _ids_sorted_cache = (ids, order, ids[order])
+    _, order, sorted_ids = _ids_sorted_cache
+    want = np.array([w.encode() for w in want_ids], dtype=ids.dtype)
+    pos = np.searchsorted(sorted_ids, want)
+    pos = np.clip(pos, 0, len(sorted_ids) - 1)
+    found = sorted_ids[pos] == want
+    return order[pos[found]]
 
 def scores_for_ids(query: str, want_ids: list[str]) -> dict[str, float]:
     """Cosine of the query against specific chunk ids from the stored
@@ -323,37 +392,69 @@ def scores_for_ids(query: str, want_ids: list[str]) -> dict[str, float]:
         return {}
     ids, q, scales = idx
     try:
-        qv = embed_texts([query])[0].astype(np.float32)
+        qv = _embed_query(query)
     except Exception:
         return {}
-    want = np.array([w.encode() for w in want_ids], dtype=ids.dtype)
-    poss = np.where(np.isin(ids, want))[0]
+    poss = _positions_of(ids, want_ids)
     if len(poss) == 0:
         return {}
-    part = np.asarray(q[poss]).astype(np.float32) * scales[poss][:, None]
-    sc = part @ qv
+    sc = (np.asarray(q[poss]) @ qv) * scales[poss]
     return {ids[int(p)].decode(): float(s) for p, s in zip(poss, sc)}
 
 def semantic_search_ids(query: str, top_k: int = 50) -> list[tuple[str, float]]:
     """Top semantic hit ids (degenerate chunks filtered by fetching their
     texts by id and walking down the ranking)."""
+    return semantic_search_ids_multi([query], top_k=top_k)[0]
+
+def semantic_search_ids_multi(queries: list[str],
+                              top_k: int = 50) -> list[list[tuple[str, float]]]:
+    """semantic_search_ids for several queries with ONE pass over the
+    embedding matrix and one batched text fetch for the degenerate
+    filter — the per-query scans used to repeat the full 457k-row
+    dequantization for every expansion phrasing."""
     from .store import get_chunks_by_ids
 
-    ranked = _ranked_ids(query)
-    out: list[tuple[str, float]] = []
-    pos = 0
-    while len(out) < top_k and pos < len(ranked):
-        window = ranked[pos:pos + 40]
-        pos += len(window)
-        texts = {c.id: c.text for c in get_chunks_by_ids([cid for cid, _ in window])}
-        for cid, sc in window:
-            if len(out) >= top_k:
-                break
-            text = texts.get(cid)
-            if text is None or _degenerate(text):
-                continue
-            out.append((cid, sc))
-    return out
+    if os.getenv("SEMANTIC", "1") == "0" or not queries:
+        return [[] for _ in queries]
+    idx = _load_index()
+    if idx is None:
+        return [[] for _ in queries]
+    ids = idx[0]
+    try:
+        qvs = np.vstack([_embed_query(q) for q in queries])
+    except Exception:
+        return [[] for _ in queries]
+    scores = _scan_scores(qvs)
+    if scores is None:
+        return [[] for _ in queries]
+    ranked_all = [_top_ids(scores[i], ids) for i in range(len(queries))]
+    # Fetch candidate texts lazily in windows, shared across queries:
+    # the degenerate filter only walks until top_k survivors, so
+    # fetching every ranked head up front wasted most of the fetch.
+    texts: dict[str, str] = {}
+
+    def _ensure(cids: list[str]):
+        missing = [c for c in cids if c not in texts]
+        for s in range(0, len(missing), 200):
+            texts.update({c.id: c.text for c in get_chunks_by_ids(missing[s:s + 200])})
+
+    out_all = []
+    for ranked in ranked_all:
+        out: list[tuple[str, float]] = []
+        pos = 0
+        while len(out) < top_k and pos < len(ranked):
+            window = ranked[pos:pos + 120]
+            pos += len(window)
+            _ensure([cid for cid, _ in window])
+            for cid, sc in window:
+                if len(out) >= top_k:
+                    break
+                text = texts.get(cid)
+                if text is None or _degenerate_cid(cid, text):
+                    continue
+                out.append((cid, sc))
+        out_all.append(out)
+    return out_all
 
 def semantic_search(query: str, chunks: list[Chunk], top_k: int = 12) -> list[tuple[Chunk, float]]:
     by_id = {c.id: c for c in chunks}

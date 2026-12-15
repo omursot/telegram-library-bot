@@ -22,10 +22,23 @@ _FTS_DDL = "CREATE VIRTUAL TABLE chunks_fts USING fts5(norm_text, content='', de
 def _fts_path() -> str:
     return os.getenv("FTS_DB_PATH") or os.path.join(os.path.dirname(db_path()), "fts.db")
 
+import threading as _threading
+_fts_local = _threading.local()
+_fts_generation = 0
+_fts_ready_count = -1
+
 def _fts_conn() -> sqlite3.Connection | None:
+    """Per-thread cached FTS connection. Opening a fresh connection
+    (plus schema-check DDL and a commit) on every search cost several
+    milliseconds each and dominated pointer-followup time."""
+    gen = getattr(_fts_local, "gen", -1)
+    if gen == _fts_generation and getattr(_fts_local, "conn", None) is not None:
+        return _fts_local.conn
     try:
         conn = sqlite3.connect(_fts_path())
         conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA cache_size=-2000")
+        conn.execute("PRAGMA mmap_size=67108864")
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'").fetchone()
         sql = row[0] or "" if row else ""
@@ -33,24 +46,30 @@ def _fts_conn() -> sqlite3.Connection | None:
             # missing, legacy (content-storing) or interim schema -> start fresh
             conn.execute("DROP TABLE IF EXISTS chunks_fts")
             conn.execute(_FTS_DDL)
-            conn.execute("DROP TABLE IF EXISTS fts_meta")
+            conn.execute("DROP TABLE IF NOT EXISTS fts_meta")
             conn.execute("DROP TABLE IF EXISTS fts_ids")
             conn.commit()
         conn.execute("CREATE TABLE IF NOT EXISTS fts_meta(key TEXT PRIMARY KEY, value TEXT)")
         conn.execute("CREATE TABLE IF NOT EXISTS fts_ids(rowid INTEGER PRIMARY KEY, chunk_id TEXT)")
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts_vocab USING fts5vocab(chunks_fts, 'row')")
         conn.commit()
+        _fts_local.conn = conn
+        _fts_local.gen = _fts_generation
         return conn
     except Exception:
         return None
 
 def _fts_ensure() -> sqlite3.Connection | None:
+    global _fts_generation, _fts_ready_count
+    total = chunk_count()
+    if _fts_ready_count == total:
+        return _fts_conn()
     conn = _fts_conn()
     if conn is None:
         return None
     try:
         row = conn.execute("SELECT value FROM fts_meta WHERE key='chunk_count'").fetchone()
         indexed = int(row[0]) if row else -1
-        total = chunk_count()
         if indexed != total:
             conn.execute("DROP TABLE IF EXISTS chunks_fts")
             conn.execute(_FTS_DDL)
@@ -72,14 +91,39 @@ def _fts_ensure() -> sqlite3.Connection | None:
                 conn.executemany("INSERT INTO fts_ids(rowid, chunk_id) VALUES (?, ?)", ids_batch)
             conn.execute("INSERT OR REPLACE INTO fts_meta(key, value) VALUES ('chunk_count', ?)", (str(total),))
             conn.commit()
+            _fts_generation += 1  # other threads reopen against the new index
+            _fts_local.gen = _fts_generation
+        _fts_ready_count = total
         return conn
     except Exception:
         return None
 
-def _fts_search_ids(query: str, top_k: int = 50) -> list[tuple[str, float]] | None:
+_df_cache: dict[tuple[int, str], int] = {}
+_fts_result_cache: dict[tuple, list] = {}
+
+def _token_df(conn, token: str, total: int) -> int:
+    key = (total, token)
+    df = _df_cache.get(key)
+    if df is None:
+        row = conn.execute("SELECT doc FROM chunks_fts_vocab WHERE term=?", (token,)).fetchone()
+        df = int(row[0]) if row else 0
+        if len(_df_cache) >= 4096:
+            _df_cache.clear()
+        _df_cache[key] = df
+    return df
+
+def _fts_search_ids(query: str, top_k: int = 50,
+                    and_only: bool = False) -> list[tuple[str, float]] | None:
     """FTS hit ids with scores (higher is better), or None if FTS is
     unavailable. Chunks containing ALL distinctive query words get a rank
-    boost, but the bm25 order inside each group stays as FTS ranked it."""
+    boost, but the bm25 order inside each group stays as FTS ranked it.
+    and_only: topical-AND matches only (pointer book scan), falling
+    back to the full search when the AND is empty."""
+    total = chunk_count()
+    cache_key = (query, top_k, and_only, total)
+    hit = _fts_result_cache.get(cache_key)
+    if hit is not None:
+        return list(hit)
     conn = _fts_ensure()
     if conn is None:
         return None
@@ -101,8 +145,22 @@ def _fts_search_ids(query: str, top_k: int = 50) -> list[tuple[str, float]] | No
             f"SELECT rowid, chunk_id FROM fts_ids WHERE rowid IN ({','.join('?' * len(rids))})",
             rids).fetchall())
         return [(idmap[r[0]], r[1]) for r in rows if r[0] in idmap]
+    # Drop ultra-common tokens from the broad OR: bm25 must score every
+    # matching row, and a token like علی (28% of the library) or الله
+    # (18%) costs ~0.7s per query while discriminating almost nothing
+    # (the topical AND/OR below carries the precision). Keep at least
+    # the rarest token.
     try:
-        rows = _run(" OR ".join(f'"{t}"' for t in uniq), top_k)
+        dfs = {t: _token_df(conn, t, total) for t in uniq}
+        kept = [t for t in uniq if dfs[t] <= total * 0.08]
+        if kept:
+            uniq = kept
+        elif uniq:
+            uniq = [min(uniq, key=lambda t: dfs[t])]
+    except Exception:
+        pass
+    try:
+        rows = [] if and_only else _run(" OR ".join(f'"{t}"' for t in uniq), top_k)
         topical = [t for t in dict.fromkeys(topical_tokens(query)) if len(t) >= 3]
         if topical:
             # Topical-token matches first: question-form tokens (معنای،
@@ -115,20 +173,27 @@ def _fts_search_ids(query: str, top_k: int = 50) -> list[tuple[str, float]] | No
                 return f'("{t}" OR "ال{t}")' if not t.startswith("ال") else f'"{t}"'
             if len(topical) >= 2:
                 trows = _run(" AND ".join(_variants(t) for t in topical), top_k)
-                # AND of every topical token is often empty cross-lingual
-                # (a Persian question's Arabic source shares الشبهات but
-                # not شیعه/مهدوی); fall back to topical-OR so Arabic
-                # chunks matching one topical variant still enter.
-                orows = _run(" OR ".join(_variants(t) for t in topical), top_k)
-                tids = {r[0] for r in trows}
-                trows = trows + [r for r in orows if r[0] not in tids]
+                if not and_only:
+                    # AND of every topical token is often empty cross-lingual
+                    # (a Persian question's Arabic source shares الشبهات but
+                    # not شیعه/مهدوی); fall back to topical-OR so Arabic
+                    # chunks matching one topical variant still enter.
+                    orows = _run(" OR ".join(_variants(t) for t in topical), top_k)
+                    tids = {r[0] for r in trows}
+                    trows = trows + [r for r in orows if r[0] not in tids]
             else:
                 trows = _run(_variants(topical[0]), top_k)
             tids = {r[0] for r in trows}
             rows = trows + [r for r in rows if r[0] not in tids]
     except Exception:
         return None
-    return [(cid, float(-rank)) for cid, rank in rows]  # FTS5 bm25: lower (more negative) is better
+    if and_only and not rows:
+        return _fts_search_ids(query, top_k=top_k)
+    result = [(cid, float(-rank)) for cid, rank in rows]  # FTS5 bm25: lower (more negative) is better
+    if len(_fts_result_cache) >= 256:
+        _fts_result_cache.clear()
+    _fts_result_cache[cache_key] = result
+    return list(result)
 
 # --- BM25 (pure python fallback for small libraries / no FTS5) ---
 class BM25:
@@ -171,15 +236,91 @@ def _rrf(rankings: list[list[str]], k: int = 60) -> dict[str, float]:
             fused[cid] += 1.0 / (k + rank + 1)
     return fused
 
+_chunk_memo: dict[str, tuple] = {}
+
+def chunk_facts(ch) -> tuple[frozenset, frozenset, float, str]:
+    """Per-chunk derived facts (content tokens incl. ال-stripped forms,
+    raw normalized tokens, garble score, normalized text), memoized by
+    chunk id. Chunk ids are content hashes, so a chunk's facts never
+    change; the same chunk used to be re-normalized and re-scored for
+    every phrasing of every question. Bounded: the memo clears when
+    full (facts are cheap to recompute, just not free)."""
+    hit = _chunk_memo.get(ch.id)
+    if hit is not None:
+        return hit
+    from .ingest import garble_score
+    norm = normalize(ch.text)
+    ctoks = set(content_tokens(ch.text))
+    ctoks |= {t[2:] for t in ctoks if t.startswith("ال") and len(t) > 4}
+    facts = (frozenset(ctoks), frozenset(norm.split()), garble_score(ch.text), norm)
+    if len(_chunk_memo) >= 2048:
+        _chunk_memo.clear()
+    _chunk_memo[ch.id] = facts
+    return facts
+
+_title_tokens_cache: tuple[int, list] | None = None
+
+def _title_tokens() -> list[tuple[str, str, frozenset, int]]:
+    """(source_id, title, title token set incl. ال-stripped forms, is_ar)
+    for every source, built once per library version. Title-guided
+    injection used to re-tokenize all ~8k titles on every search."""
+    global _title_tokens_cache
+    total = chunk_count()
+    if _title_tokens_cache is not None and _title_tokens_cache[0] == total:
+        return _title_tokens_cache[1]
+    from .store import source_titles
+    rows = []
+    for sid, title in source_titles():
+        ttoks = set(content_tokens(title or ""))
+        ttoks |= {t[2:] for t in ttoks if t.startswith("ال") and len(t) > 4}
+        is_ar = 0 if any(c in (title or "") for c in "پچگژیک") else 1
+        rows.append((sid, title or "", frozenset(ttoks), is_ar))
+    _title_tokens_cache = (total, rows)
+    return rows
+
 def search(query: str, top_k: int = 6) -> list[tuple[Chunk, float]]:
+    return search_many([(query, top_k)])[0]
+
+def search_many(specs: list[tuple[str, int]]) -> list[list[tuple[Chunk, float]]]:
+    """search() for several phrasings at once: FTS runs in parallel
+    threads and the semantic scan makes a single pass over the
+    embedding matrix for all phrasings (it used to repeat the full
+    457k-row scan per phrasing)."""
+    if not specs:
+        return []
     total = chunk_count()
     if not total:
-        return []
-    q_tokens = content_tokens(query) or tokenize(query)
+        return [[] for _ in specs]
+    queries = [q for q, _ in specs]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(4, len(queries))) as ex:
+        fts_list = list(ex.map(lambda q: _fts_search_ids(q, top_k=80), queries))
+    try:
+        from .embeddings import semantic_search_ids_multi
+        sem_list = semantic_search_ids_multi(queries, top_k=100)
+    except Exception:
+        sem_list = [[] for _ in queries]
+    cand = [_candidate_ids(q, fts, sem, total)
+            for (q, _), fts, sem in zip(specs, fts_list, sem_list)]
+    # Fetch the union of all phrasings' candidates once: the same
+    # chunks recur across phrasings and used to be fetched (and
+    # decompressed) once per phrasing.
+    want: list[str] = []
+    seen: set[str] = set()
+    for candidate_ids, _ in cand:
+        for cid in candidate_ids[:150]:
+            if cid not in seen:
+                seen.add(cid)
+                want.append(cid)
+    fetched_all = {c.id: c for c in get_chunks_by_ids(want)} if want else {}
+    return [_gate(q, candidate_ids, cand_scores, dict(sem), fetched_all,
+                  top_k, total)
+            for (q, top_k), sem, (candidate_ids, cand_scores)
+            in zip(specs, sem_list, cand)]
 
-    fts = _fts_search_ids(query, top_k=80)
-    sem_hits = _semantic_hit_ids(query, top_k=100)
-    sem_scores = dict(sem_hits)
+def _candidate_ids(query: str, fts, sem_hits,
+                   total: int) -> tuple[list[str], dict[str, float]]:
+    q_tokens = content_tokens(query) or tokenize(query)
 
     candidate_ids: list[str] = []
     cand_scores: dict[str, float] = {}
@@ -211,11 +352,15 @@ def search(query: str, top_k: int = 6) -> list[tuple[Chunk, float]]:
         order = sorted(range(len(docs)), key=lambda i: bm_scores[i], reverse=True)
         candidate_ids = [doc_ids[i] for i in order if bm_scores[i] > 0][:50]
         cand_scores = {doc_ids[i]: float(bm_scores[i]) for i in order if bm_scores[i] > 0}
+    return candidate_ids, cand_scores
+
+def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
+          sem_scores: dict, fetched_all: dict, top_k: int,
+          total: int) -> list[tuple[Chunk, float]]:
     if not candidate_ids:
         return []
-
-    # Fetch only candidate chunks (never the whole library), then gate.
-    fetched = {c.id: c for c in get_chunks_by_ids(candidate_ids[:150])}
+    fetched = {cid: fetched_all[cid] for cid in candidate_ids[:150]
+               if cid in fetched_all}
     for cid, sc in sem_scores.items():
         if cid in fetched:
             fetched[cid]._sem = sc
@@ -232,14 +377,15 @@ def search(query: str, top_k: int = 6) -> list[tuple[Chunk, float]]:
     _qtoks = content_tokens(query)
     _bigrams = {" ".join(_qtoks[i:i + 2]) for i in range(len(_qtoks) - 1)}
     if _qset_boost or _bigrams:
+        _title_toks = {sid: ttoks for sid, _, ttoks, _ in _title_tokens()}
         def _boosted(cid: str) -> float:
             ch = fetched.get(cid)
             base = cand_scores.get(cid, 0.0)
             if ch is None:
                 return base
-            if _qset_boost & set(content_tokens(ch.title or "")):
+            if _qset_boost & _title_toks.get(ch.source_id, frozenset()):
                 base = base * 1.6 + 0.01
-            if _bigrams and any(bg in normalize(ch.text) for bg in _bigrams):
+            if _bigrams and any(bg in chunk_facts(ch)[3] for bg in _bigrams):
                 base = base * 2.5 + 0.02
             return base
         candidate_ids = sorted(candidate_ids, key=_boosted, reverse=True)
@@ -273,11 +419,9 @@ def search(query: str, top_k: int = 6) -> list[tuple[Chunk, float]]:
     conn = _fts_ensure()
     if conn is not None and qset:
         try:
-            conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts_vocab USING fts5vocab(chunks_fts, 'row')")
             for t in qset:
-                row = conn.execute("SELECT doc FROM chunks_fts_vocab WHERE term=?", (t,)).fetchone()
-                df_map[t] = int(row[0]) if row else 0
-                if row is None or row[0] == 0:
+                df_map[t] = _token_df(conn, t, total)
+                if df_map[t] == 0:
                     df0_tokens.add(t)
         except Exception:
             df0_tokens = set()
@@ -300,17 +444,18 @@ def search(query: str, top_k: int = 6) -> list[tuple[Chunk, float]]:
         ch = fetched.get(cid)
         if ch is None:
             continue
-        if garble_score(ch.text) > 0.08:
+        # Memoized per chunk id: garble + token sets (the token set
+        # includes ال-stripped forms — Arabic sources carry the
+        # definite article: الشبهات must count as matching شبهات for
+        # overlap purposes, the cross-lingual gate).
+        doc_tokens, _raw, _garble, _norm = chunk_facts(ch)
+        if _garble > 0.08:
             continue
         # Site-navigation header chunks (varesin article heads repeat
         # the whole menu: «پرش به محتوا درباره سید احمد الحسن...») match
         # many queries by menu words alone and poison the ranking.
         if "پرش به محتوا" in ch.text:
             continue
-        doc_tokens = set(content_tokens(ch.text))
-        # Arabic sources carry the definite article: الشبهات must count
-        # as matching شبهات for overlap purposes (cross-lingual gate).
-        doc_tokens |= {t[2:] for t in doc_tokens if t.startswith("ال") and len(t) > 4}
         overlap = effective_overlap(qset, compounds, doc_tokens)
         sem = getattr(ch, "_sem", 0)
         # A mid cosine plus a *rare* topical token is real evidence
@@ -365,14 +510,11 @@ def search(query: str, top_k: int = 6) -> list[tuple[Chunk, float]]:
             # dominate the keyword ranking.
             rarest = min(title_q, key=lambda t: df_map.get(t, 10 ** 9)) if df_map else None
             matches = []
-            for sid, title in source_titles():
+            for sid, title, ttoks, is_ar in _title_tokens():
                 if sid in have_sources:
                     continue
-                ttoks = set(content_tokens(title or ""))
-                ttoks |= {t[2:] for t in ttoks if t.startswith("ال") and len(t) > 4}
                 ov = title_q & ttoks
                 if ov:
-                    is_ar = 0 if any(c in (title or "") for c in "پچگژیک") else 1
                     matches.append((1 if rarest in ov else 0, is_ar,
                                     max(len(t) for t in ov), len(ov), sid))
             matches.sort(reverse=True)
@@ -388,7 +530,7 @@ def search(query: str, top_k: int = 6) -> list[tuple[Chunk, float]]:
                 if not best:
                     continue
                 for ch in get_chunks_by_ids([cid for cid, _ in best]):
-                    if garble_score(ch.text) > 0.08 or "پرش به محتوا" in ch.text:
+                    if chunk_facts(ch)[2] > 0.08 or "پرش به محتوا" in ch.text:
                         continue
                     ch._sem = sc.get(ch.id, 0.0)
                     injected.append((ch, float(sc.get(ch.id, 0.0))))
@@ -401,9 +543,7 @@ def search(query: str, top_k: int = 6) -> list[tuple[Chunk, float]]:
         def _anchor_count(ch: Chunk) -> int:
             if ch.id in gated_anchor:
                 return gated_anchor[ch.id]
-            toks = set(content_tokens(ch.text))
-            toks |= {t[2:] for t in toks if t.startswith("ال") and len(t) > 4}
-            return len(anchors & toks)
+            return len(anchors & chunk_facts(ch)[0])
         gated.sort(key=lambda x: -_anchor_count(x[0]))
     try:
         import ctypes

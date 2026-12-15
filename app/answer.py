@@ -3,7 +3,7 @@ import re
 
 from .chunking import split_sentences
 from .normalize import content_tokens
-from .retrieval import search
+from .retrieval import search, search_many
 from .store import Chunk
 
 NOT_FOUND = "در منابع موجود پاسخی برای این سؤال پیدا نشد. اگر منبع دیگری داری، آن را اضافه کن تا از روی همان جواب بدهم."
@@ -323,12 +323,25 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
         note = "\n(بخشی از پاسخ از منبع عربی آمده است؛ با فعال شدن ترجمه هوشمند، همین بخش به فارسی برگردانده می‌شود.)" if q_lang == "fa" else ""
     return "بر اساس منابع:\n" + "\n".join(out) + note, used_hits
 
+_llm_client_cache = None
+
 def _llm_client():
+    """One shared client (connection pool + TLS session reused across
+    calls; a fresh client per call paid a new TLS handshake every
+    time). Timeout is bounded and retries are off: every caller has
+    a safe fallback, and the SDK's default retry backoff could
+    triple a slow call's latency."""
+    global _llm_client_cache
+    if _llm_client_cache is not None:
+        return _llm_client_cache
     key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
     if not key:
         return None, None
     from openai import OpenAI
-    return OpenAI(api_key=key, base_url=os.getenv("LLM_BASE_URL") or None), os.getenv("LLM_MODEL", "gpt-4o-mini")
+    client = OpenAI(api_key=key, base_url=os.getenv("LLM_BASE_URL") or None,
+                    timeout=60.0, max_retries=0)
+    _llm_client_cache = (client, os.getenv("LLM_MODEL", "gpt-4o-mini"))
+    return _llm_client_cache
 
 def _llm_chat(client, model, system, user, max_tokens):
     resp = client.chat.completions.create(
@@ -425,13 +438,15 @@ def _judge_pool(query: str, understanding: dict | None,
         intent = (understanding or {}).get("intent", "")
         criteria = (understanding or {}).get("criteria", "")
         scores: dict[int, int] = {}
-        batch = 8
-        for start in range(0, len(pool), batch):
+        batch = 10
+        starts = list(range(0, len(pool), batch))
+
+        def _judge_batch(start: int) -> dict[int, int]:
             part = pool[start:start + batch]
             blocks = []
             for k, (ch, _) in enumerate(part, start=1):
                 head = ch.title + (f"، {ch.section}" if ch.section else "")
-                blocks.append(f"[{k}] {head}\n{_focused_text(ch, anchors, 700)}")
+                blocks.append(f"[{k}] {head}\n{_focused_text(ch, anchors, 600)}")
             text = _llm_chat(
                 client, model,
                 "تو داور ارتباط متن‌ها با سؤال کاربر هستی؛ سخت‌گیر باش.",
@@ -443,6 +458,7 @@ def _judge_pool(query: str, understanding: dict | None,
                 "۱ یعنی فقط اشاره گذرا یا موضوع نزدیک است ولی جواب سؤال نیست؛ ۰ یعنی نامرتبط است. "
                 "متنی که درباره موضوع دیگری حرف می‌زند، حتی اگر کلمه‌ای از سؤال در آن باشد، نمره ۰ یا ۱ می‌گیرد. "
                 'فقط JSON برگردان: [{"i":1,"s":3},{"i":2,"s":0}]', 300)
+            out: dict[int, int] = {}
             data = _parse_json(text)
             if isinstance(data, list):
                 for item in data:
@@ -452,7 +468,15 @@ def _judge_pool(query: str, understanding: dict | None,
                     except Exception:
                         continue
                     if 0 <= i < len(part):
-                        scores[start + i] = max(0, min(3, s))
+                        out[start + i] = max(0, min(3, s))
+            return out
+
+        # Batches are independent network waits; run them concurrently
+        # (judging used to cost one serial LLM round trip per batch).
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(starts))) as ex:
+            for part_scores in ex.map(_judge_batch, starts):
+                scores.update(part_scores)
         if not scores:
             return None
         kept = _select_judged(pool, scores, anchors, limit)
@@ -565,7 +589,7 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
         client, model = _llm_client()
         if client is None:
             return None
-        per_chunk = 1500 if mode == "deep" else 2500
+        per_chunk = 1500 if mode == "deep" else 1600
         anchors = anchors if anchors is not None else _anchor_tokens(query)
         intent = (understanding or {}).get("intent", "")
         criteria = (understanding or {}).get("criteria", "")
@@ -610,6 +634,30 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
 _POINTER_RE = re.compile(r"(?:پرسش|سؤال|السؤال|سوال)\s*[:：]?\s*([0-9۰-۹٠-٩]+)")
 _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
+_pointer_titles_cache: tuple[int, dict, list] | None = None
+
+def _pointer_title_maps() -> tuple[dict, list]:
+    """Normalized-title maps for pointer following, built once per
+    library version (rebuilding them re-normalized ~8k titles on
+    every question)."""
+    global _pointer_titles_cache
+    from .normalize import normalize
+    from .store import chunk_count, source_titles
+    total = chunk_count()
+    if _pointer_titles_cache is not None and _pointer_titles_cache[0] == total:
+        return _pointer_titles_cache[1], _pointer_titles_cache[2]
+    titles: dict[str, list[str]] = {}
+    norm_titles: list[tuple[str, str]] = []
+    for sid, title in source_titles():
+        t = normalize(title)
+        norm_titles.append((sid, t))
+        if len(t) >= 4:
+            titles.setdefault(t, []).append(sid)
+            if t.startswith("ال"):
+                titles.setdefault(t[2:], []).append(sid)
+    _pointer_titles_cache = (total, titles, norm_titles)
+    return titles, norm_titles
+
 def _pointer_followup(query: str, hits: list[tuple[Chunk, float]]) -> list[tuple[Chunk, float]]:
     """If a top hit only *points* to the answer in another book by question
     number (e.g. «در جلد سوم متشابهات مطرح گردید / پرسش83: معنای قبله...»),
@@ -621,13 +669,7 @@ def _pointer_followup(query: str, hits: list[tuple[Chunk, float]]) -> list[tuple
     from .normalize import content_tokens, normalize, topical_tokens
     from .store import iter_source_chunks, source_titles
 
-    titles = {}
-    for sid, title in source_titles():
-        t = normalize(title)
-        if len(t) >= 4:
-            titles.setdefault(t, []).append(sid)
-            if t.startswith("ال"):
-                titles.setdefault(t[2:], []).append(sid)
+    titles, norm_titles = _pointer_title_maps()
     # Collect every pointer candidate in the top hits and keep the one
     # whose topic is actually about the user's question. A hit chunk can
     # mention several question numbers (e.g. تفسیر p.159 cites پرسش31
@@ -675,12 +717,11 @@ def _pointer_followup(query: str, hits: list[tuple[Chunk, float]]) -> list[tuple
     #    cosine to the pointer's topic phrase — chunk-vs-question cosine
     #    is too weak a signal for a 3-word question.
     try:
-        from .embeddings import embed_texts
+        from .embeddings import _embed_query, embed_texts
         # every source whose title contains the book name (all volumes /
         # editions), not just an exact-title source
         book_sids = []
-        for sid, title in source_titles():
-            nt = normalize(title)
+        for sid, nt in norm_titles:
             if book_title in nt or (nt.startswith("ال") and book_title in nt[2:]):
                 book_sids.append(sid)
         # Arabic chunks carry the definite article (القبلة -> القبله)
@@ -700,7 +741,8 @@ def _pointer_followup(query: str, hits: list[tuple[Chunk, float]]) -> list[tuple
             for sid in dict.fromkeys(book_sids):
                 book_ids += source_chunk_ids(sid, limit=6000)
             book_id_set = set(book_ids)
-            fts_hits = _fts_search_ids(" ".join(sorted(topic_tokens)), top_k=600)
+            fts_hits = _fts_search_ids(" ".join(sorted(topic_tokens)), top_k=600,
+                                       and_only=True)
             if fts_hits:
                 cand_ids = [cid for cid, _ in fts_hits if cid in book_id_set]
                 if cand_ids:
@@ -710,16 +752,16 @@ def _pointer_followup(query: str, hits: list[tuple[Chunk, float]]) -> list[tuple
         if scan_chunks is None:
             scan_chunks = (ch for sid in dict.fromkeys(book_sids)
                            for ch in iter_source_chunks(sid))
+        from .retrieval import chunk_facts
         for ch in scan_chunks:
                 if ch.id in have:
                     continue
                 scanned += 1
                 if scanned % 1000 == 0:
                     _malloc_trim()  # keep scan transients from inflating arenas
-                # one normalize per chunk (content_tokens would re-normalize
-                # per sentence and blow the memory cap on a 5k-chunk book)
-                norm = normalize(ch.text)
-                toks = set(norm.split())
+                # memoized per chunk id (normalize + tokenize + garble
+                # used to repeat for every question scanning this book)
+                _ctoks, toks, _garble, norm = chunk_facts(ch)
                 ov = len(scan_tokens & toks)
                 if ov < 1:
                     continue
@@ -733,7 +775,7 @@ def _pointer_followup(query: str, hits: list[tuple[Chunk, float]]) -> list[tuple
                     continue  # table-of-contents / question listing, not answer text
                 if ch.text.count("#") >= 5:
                     continue  # hashtag/tag-cloud block from lesson pages
-                if garble_score(ch.text) > 0.08:
+                if _garble > 0.08:
                     continue  # extraction-damaged chunk; sentences unusable
                 in_question_section = 1 if re.search(r"پرسش\s*[0-9۰-۹٠-٩]+", ch.section) else 0
                 # keep ids only: holding every matching chunk's text
@@ -765,7 +807,7 @@ def _pointer_followup(query: str, hits: list[tuple[Chunk, float]]) -> list[tuple
             # rewards header/TOC chunks, sentence cosine finds the chunk
             # that actually discusses the topic. Small batches + periodic
             # trims keep ORT activations inside the memory cap.
-            tv = embed_texts([topic])[0]
+            tv = _embed_query(topic)
             flat: list[tuple[int, str]] = []
             for ci, c in enumerate(cands):
                 for s in split_sentences(c.text)[:6]:
@@ -936,6 +978,19 @@ def _translate_to_fa(ch: Chunk) -> str | None:
         print(f"translate failed: {e}", flush=True)
     return None
 
+def translate_many(chunks: list[Chunk]) -> dict[str, str | None]:
+    """Persian translations for the Arabic chunks among `chunks`,
+    fetched concurrently (each uncached translation is an LLM round
+    trip; serial fetching made Arabic-heavy answers wait for every
+    source one after another). Cache hits cost nothing."""
+    todo = [ch for ch in chunks if _chunk_lang(ch) == "ar"]
+    if not todo:
+        return {}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(4, len(todo))) as ex:
+        results = list(ex.map(_translate_to_fa, todo))
+    return {ch.chunk_id: tr for ch, tr in zip(todo, results)}
+
 _PUA_MAP = {"\uf050": "﴿", "\uf04f": "﴾", "\uf0b7": "•", "\uf0a7": "§"}
 
 def display_clean(text: str) -> str:
@@ -957,60 +1012,130 @@ def compose_answer_text(query: str, result: dict) -> str:
     nearby topics that may also be relevant."""
     parts = [result["answer"]]
     hits = result.get("hits") or []
+    related = result.get("related") or []
+    translations = translate_many([ch for ch, _ in hits] + [ch for ch, _ in related])
     if hits:
         parts.append("📚 منابع")
         for i, (ch, _) in enumerate(hits, start=1):
             label = _cite_label(i, ch).splitlines()[0]
             if _chunk_lang(ch) == "ar":
-                tr = _translate_to_fa(ch)
+                tr = translations.get(ch.chunk_id)
                 if tr:
                     parts.append(f"{label}\nمتن کامل منبع (ترجمه فارسی):\n{tr}")
                     continue
             parts.append(f"{label}\nمتن کامل منبع:\n{display_clean(ch.text)}")
-    related = result.get("related") or []
     if related:
         parts.append("🔗 موضوع‌های نزدیک به سؤال شما")
         for ch, _ in related:
             label = _cite_label(0, ch).splitlines()[0].lstrip("[0] ").strip()
             if _chunk_lang(ch) == "ar":
-                tr = _translate_to_fa(ch)
+                tr = translations.get(ch.chunk_id)
                 excerpt = (tr or display_clean(ch.text))[:260].replace("\n", " ")
             else:
                 excerpt = display_clean(ch.text)[:260].replace("\n", " ")
             parts.append(f"• {label}\n{excerpt}…")
     return "\n\n".join(parts)
 
+import threading as _threading
+
+# Retrieval (matrix scans, chunk fetches, pointer book scan) is the
+# memory/CPU-heavy phase; the LLM stages are network waits. One
+# retrieval at a time (measured: two concurrent retrievals pushed
+# peak anon past the 512MB cap) still lets several questions overlap
+# their LLM waits, which is where most of the time goes.
+_RETRIEVAL_SEM = _threading.Semaphore(1)
+
+def _cache_key(query: str, mode: str) -> str:
+    import hashlib
+    from .normalize import normalize
+    from .store import chunk_count, db_path
+    try:
+        version = f"{chunk_count()}:{int(os.stat(db_path()).st_mtime)}"
+    except Exception:
+        version = "?"
+    return hashlib.sha256(f"{normalize(query)}|{mode}|{version}".encode()).hexdigest()
+
+def _from_cache(query: str, mode: str) -> dict | None:
+    from .store import get_cached_answer, get_chunks_by_ids
+    payload = get_cached_answer(_cache_key(query, mode))
+    if not payload:
+        return None
+    try:
+        by_id = {c.id: c for c in get_chunks_by_ids(
+            list(payload.get("hit_ids") or []) + list(payload.get("related_ids") or []))}
+        hits = [(by_id[cid], 0.0) for cid in payload.get("hit_ids") or [] if cid in by_id]
+        related = [(by_id[cid], 0.0) for cid in payload.get("related_ids") or [] if cid in by_id]
+        if payload.get("found") and not hits:
+            return None  # library changed under the cache entry
+        return {"answer": payload["answer"], "hits": hits,
+                "related": related, "found": bool(payload.get("found"))}
+    except Exception:
+        return None
+
+def _to_cache(query: str, mode: str, result: dict):
+    from .store import put_cached_answer
+    put_cached_answer(_cache_key(query, mode), {
+        "answer": result["answer"],
+        "hit_ids": [ch.id for ch, _ in result.get("hits") or []],
+        "related_ids": [ch.id for ch, _ in result.get("related") or []],
+        "found": bool(result.get("found")),
+    })
+
 def answer_question(query: str, mode: str = "fast") -> dict:
     """Returns {"answer", "hits", "related", "found"}.
     mode='fast': top sources, one concise LLM pass.
     mode='deep': wider retrieval (query expansion + more sources) and a
-    two-pass LLM answer (evidence map, then structured composition)."""
+    two-pass LLM answer (evidence map, then structured composition).
+    Identical repeat questions replay from the answer cache."""
+    cached = _from_cache(query, mode)
+    if cached is not None:
+        print(f"answer cache hit mode={mode}", flush=True)
+        return cached
+    result = _answer_question_fresh(query, mode)
+    _to_cache(query, mode, result)
+    return result
+
+def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     deep = mode == "deep"
-    # 1) Understand the question before searching (intent, criteria,
-    #    key words fa/ar, alternative phrasings). Without an LLM this
-    #    degrades to plain keyword anchors.
-    understanding = _understand_question(query, deep)
+    # 1) Understand the question (intent, criteria, key words fa/ar,
+    #    alternative phrasings) while the base search — which needs
+    #    only the raw question — runs concurrently. Without an LLM
+    #    understanding degrades to plain keyword anchors.
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _base_search():
+        with _RETRIEVAL_SEM:
+            return search(query, 36 if deep else 24)
+
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        base_future = ex.submit(_base_search)
+        # The understand call is a network wait; it must not hold the
+        # retrieval semaphore while other questions wait to search.
+        understanding = _understand_question(query, deep)
+        hits = base_future.result()
     expansions = (understanding or {}).get("expansions") or []
     if deep and not expansions:
         expansions = _expand_queries(query)
     anchors = _anchor_tokens(query)
     for a in (understanding or {}).get("anchors") or []:
         anchors |= set(content_tokens(a))
-    # 2) Wide candidate pool: base search + expansion searches.
-    hits = search(query, top_k=36 if deep else 24)
-    seen = {ch.id for ch, _ in hits}
-    for alt in expansions:
-        try:
-            for ch, sc in search(alt, top_k=12 if deep else 10):
-                if ch.id not in seen:
-                    seen.add(ch.id)
-                    hits.append((ch, sc))
-        except Exception as e:
-            print(f"expansion search failed: {e}", flush=True)
-    _malloc_trim()
-    if not hits:
-        return {"answer": NOT_FOUND, "hits": [], "related": [], "found": False}
-    book_hits, topic_hits = _pointer_followup(query, hits)
+    # 2) Expansion searches share one semantic-matrix pass.
+    with _RETRIEVAL_SEM:
+        if expansions:
+            seen = {ch.id for ch, _ in hits}
+            try:
+                for alt_hits in search_many(
+                        [(alt, 12 if deep else 10) for alt in expansions]):
+                    for ch, sc in alt_hits:
+                        if ch.id not in seen:
+                            seen.add(ch.id)
+                            hits.append((ch, sc))
+            except Exception as e:
+                print(f"expansion search failed: {e}", flush=True)
+        _malloc_trim()
+        if not hits:
+            return {"answer": NOT_FOUND, "hits": [], "related": [], "found": False}
+        book_hits, topic_hits = _pointer_followup(query, hits)
     merged, seen = [], set()
     for ch, sc in book_hits + hits + topic_hits:
         if ch.id not in seen:
@@ -1066,6 +1191,7 @@ def answer_question(query: str, mode: str = "fast") -> dict:
     print(f"answer mode={mode} hits={len(hits)} related={len(related)}", flush=True)
     llm = _llm_answer(query, hits, mode=mode, understanding=understanding,
                       anchors=anchors)
+    _malloc_trim()
     if llm:
         return {"answer": llm, "hits": hits, "related": related, "found": True}
     text, used = _extractive_answer(query, hits, max_sentences=10 if deep else 5)

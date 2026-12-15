@@ -32,7 +32,23 @@ def _conn():
     c = sqlite3.connect(DB_PATH)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA busy_timeout=120000")
+    # Read-heavy workload: a modest page cache + mmap (file-backed,
+    # evictable under the memory cap) makes scattered chunk fetches
+    # much cheaper on slow volume storage.
+    c.execute("PRAGMA cache_size=-4000")
+    c.execute("PRAGMA mmap_size=67108864")
     return c
+
+def _db_sig() -> tuple:
+    """Cheap change signature of the DB files (main + WAL)."""
+    sig = []
+    for p in (DB_PATH, DB_PATH + "-wal"):
+        try:
+            st = os.stat(p)
+            sig.append((st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
 
 # --- schema handling -------------------------------------------------------
 # Slim schema (post deploy-fit migration): chunks(chunk_id, source_id, page,
@@ -52,7 +68,16 @@ def _chunks_columns() -> frozenset:
         _COLS_CACHE[DB_PATH] = cols
     return cols
 
+_INIT_SIG: tuple | None = None
+
 def init_db():
+    # Schema DDL used to run on every read call (chunk_count,
+    # get_chunks_by_ids, ...): hundreds of lock-taking executes per
+    # question. Run it once per DB-file incarnation instead.
+    global _INIT_SIG
+    sig = _db_sig()
+    if sig == _INIT_SIG and sig[0] is not None:
+        return
     with _conn() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS sources(
             source_id TEXT PRIMARY KEY, title TEXT, author TEXT, source_type TEXT,
@@ -68,6 +93,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, question TEXT,
             answer TEXT, chunk_ids TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
     _COLS_CACHE.pop(DB_PATH, None)
+    _INIT_SIG = _db_sig()
 
 def _compress(text: str) -> bytes:
     return zlib.compress(text.encode("utf-8"), 6)
@@ -119,6 +145,27 @@ def save_translation(chunk_id: str, fa_text: str):
             c.execute("CREATE TABLE IF NOT EXISTS translations (chunk_id TEXT PRIMARY KEY, fa_text TEXT)")
             c.execute("INSERT OR REPLACE INTO translations (chunk_id, fa_text) VALUES (?,?)",
                       (chunk_id, fa_text))
+    except Exception:
+        pass
+
+def get_cached_answer(cache_key: str) -> dict | None:
+    """Whole-answer cache: a repeated question (same wording, same
+    mode, same library version) replays its stored answer instead of
+    re-running retrieval + judging + generation."""
+    try:
+        with _conn() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS qa_cache (cache_key TEXT PRIMARY KEY, payload TEXT)")
+            row = c.execute("SELECT payload FROM qa_cache WHERE cache_key=?", (cache_key,)).fetchone()
+            return json.loads(row[0]) if row else None
+    except Exception:
+        return None
+
+def put_cached_answer(cache_key: str, payload: dict):
+    try:
+        with _conn() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS qa_cache (cache_key TEXT PRIMARY KEY, payload TEXT)")
+            c.execute("INSERT OR REPLACE INTO qa_cache (cache_key, payload) VALUES (?,?)",
+                      (cache_key, json.dumps(payload, ensure_ascii=False)))
     except Exception:
         pass
 
@@ -228,10 +275,18 @@ def delete_chunks(chunk_ids: list[str]) -> int:
             n += cur.rowcount
     return n
 
+_COUNT_CACHE: tuple[tuple, int] | None = None
+
 def chunk_count() -> int:
+    global _COUNT_CACHE
+    sig = _db_sig()
+    if _COUNT_CACHE is not None and _COUNT_CACHE[0] == sig:
+        return _COUNT_CACHE[1]
     init_db()
     with _conn() as c:
-        return c.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        n = c.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    _COUNT_CACHE = (_db_sig(), n)
+    return n
 
 def get_chunks_by_ids(ids: list[str]) -> list[Chunk]:
     """Fetch chunks by id, preserving the order of `ids`; missing ids skipped."""
