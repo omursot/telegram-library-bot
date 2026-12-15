@@ -62,6 +62,26 @@ def main():
     assert "کتاب «متشابهات (جلد 4)»" in label, label
     assert "پرسش ۱۶۰" in label, label
 
+    # one numbering style everywhere (owner rule): Persian digits, shown
+    # once — never "[1]" Latin, never a doubled "[۱] [1]"
+    import re as _re
+    label = _cite_label(1, _chunk(
+        source_id="s-mot",
+        title="پرسش ۱۶۴: آیه‌ی ﴿فَلَا أُقْسِمُ بِمَوَاقِعِ النُّجُومِ﴾ .",
+        uri="https://ahmedalhasan.com/fa/d/season/question-164", page=183))
+    assert label.startswith("[۱] "), label
+    assert not _re.search(r"\[[0-9]+\]", label), label
+    assert label.count("[") == 1, label
+    assert "صفحه ۱۸۳" in label, label
+    # related topics (i=0) carry no number prefix
+    label0 = _cite_label(0, _chunk(source_id="s-mot", title="پرسش ۱۶۴",
+                                   uri="https://ahmedalhasan.com/fa/d/season/question-164"))
+    assert not label0.startswith("["), label0
+    # inline answer citations are rewritten to Persian digits too
+    from app.answer import _check_citations
+    out = _check_citations("پاسخ [1] و [2] و [9]", 2)
+    assert out == "پاسخ [۱] و [۲] و ", out
+
     print("CITATION TESTS PASSED")
 
 

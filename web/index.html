@@ -255,7 +255,7 @@ wireToggle('relatedToggle','related');
 function renderAnswer(text){
   let h=esc(text);
   h=h.replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>');
-  h=h.replace(/\[(\d+)\]/g,(m,n)=>`<sup><a href="#src-${n}">[${faNum(n)}]</a></sup>`);
+  h=h.replace(/\[([0-9۰-۹]+)\]/g,(m,n)=>{const latin=n.replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d));return `<sup><a href="#src-${latin}">[${faNum(latin)}]</a></sup>`;});
   $('answer').innerHTML=h;
   $('answer').querySelectorAll('sup a').forEach(a=>a.addEventListener('click',()=>setSection('sourcesToggle','sources',true)));
 }
@@ -268,7 +268,7 @@ function renderCards(boxId,listId,items,numbered){
   box.style.display='block';
   items.forEach(s=>{
     const d=document.createElement('div');d.className='src';if(numbered)d.id='src-'+s.n;
-    d.innerHTML=`<div class="lbl">${numbered?'['+faNum(s.n)+'] ':''}${esc(s.label)}</div><div class="q">«${esc(s.quote)}»</div>`;
+    d.innerHTML=`<div class="lbl">${esc(s.label)}</div><div class="q">«${esc(s.quote)}»</div>`;
     const b=document.createElement('button');b.type='button';b.textContent=s.translation?'متن کامل (ترجمه فارسی)':'متن کامل این بخش';
     const f=document.createElement('div');f.className='full';
     b.onclick=async()=>{

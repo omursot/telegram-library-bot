@@ -254,7 +254,7 @@ def _cite_label(i: int, ch: Chunk) -> str:
         bits.append(ch.author)
     loc = []
     if ch.page:
-        loc.append(f"صفحه {ch.page}")
+        loc.append(f"صفحه {_fa_num(ch.page)}")
     sec = _section_display(ch.section, qb)
     if sec:
         loc.append(sec)
@@ -263,7 +263,9 @@ def _cite_label(i: int, ch: Chunk) -> str:
         label += "، " + "، ".join(loc)
     if ch.source_type == "url":
         label += f"\n{ch.uri}"
-    return f"[{i}] {label}"
+    # One numbering style everywhere (owner rule): Persian digits, shown
+    # once. i=0 (related topics) carries no number at all.
+    return f"[{_fa_num(i)}] {label}" if i > 0 else label
 
 def _evidence_quote(query: str, ch: Chunk, max_chars: int = 280) -> str:
     from .ingest import garble_score
@@ -496,13 +498,13 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
         s = _ud.normalize("NFKC", s)  # presentation-form glyphs -> standard letters
         s_lang = _sent_lang(s)
         if q_lang == "fa" and s_lang == "ar":
-            out.append(f"«{s}» (از منبع عربی) [{renum[i]}]")
+            out.append(f"«{s}» (از منبع عربی) [{_fa_num(renum[i])}]")
             has_cross = True
         elif q_lang == "ar" and s_lang == "fa":
-            out.append(f"«{s}» (من المصدر الفارسي) [{renum[i]}]")
+            out.append(f"«{s}» (من المصدر الفارسي) [{_fa_num(renum[i])}]")
             has_cross = True
         else:
-            out.append(f"{s} [{renum[i]}]")
+            out.append(f"{s} [{_fa_num(renum[i])}]")
     used_hits = [hits[i] for i in used_order]
     note = ""
     if has_cross:
@@ -537,10 +539,15 @@ def _llm_chat(client, model, system, user, max_tokens):
     return (resp.choices[0].message.content or "").strip()
 
 def _check_citations(text: str, n_hits: int) -> str | None:
-    """Drop citations that do not exist; require at least one valid citation."""
+    """Drop citations that do not exist; require at least one valid citation.
+
+    Valid citations are rewritten in Persian digits so the answer text,
+    the source list and the web UI all show one numbering style."""
     valid = {str(i) for i in range(1, n_hits + 1)}
     used = set(re.findall(r"\[(\d+)\]", text))
-    text = re.sub(r"\[(\d+)\]", lambda m: m.group(0) if m.group(1) in valid else "", text)
+    text = re.sub(r"\[(\d+)\]",
+                  lambda m: f"[{_fa_num(int(m.group(1)))}]"
+                  if m.group(1) in valid else "", text)
     return text if (used & valid) else None
 
 def _parse_json(text: str):
@@ -1213,7 +1220,7 @@ def compose_answer_text(query: str, result: dict) -> str:
     if related:
         parts.append("🔗 موضوع‌های نزدیک به سؤال شما")
         for ch, _ in related:
-            label = _cite_label(0, ch).splitlines()[0].lstrip("[0] ").strip()
+            label = _cite_label(0, ch).splitlines()[0].strip()
             if _chunk_lang(ch) == "ar":
                 tr = translations.get(ch.chunk_id)
                 excerpt = (tr or display_clean(ch.text))[:260].replace("\n", " ")

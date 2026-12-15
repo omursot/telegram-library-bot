@@ -18,7 +18,7 @@ def main():
     full = compose_answer_text("بدن انسان چند درصد آب دارد؟", r)
     print(full)
     assert hits, "no hits"
-    assert "[1]" in text and "فصل اول" in full and "📚 منابع" in full and "متن کامل منبع" in full, "citation/section missing"
+    assert "[۱]" in text and "فصل اول" in full and "📚 منابع" in full and "متن کامل منبع" in full, "citation/section missing"
     assert "شصت درصد" in text, "expected fact missing"
     r2 = answer_question("قیمت بیت‌کوین امروز چقدر است؟")
     text2 = r2["answer"]

@@ -26,12 +26,12 @@ def main():
     # fast mode (extractive fallback without an LLM key)
     r = answer_question("بدن انسان چند درصد آب دارد؟", mode="fast")
     text, hits = r["answer"], r["hits"]
-    assert hits and "[1]" in text and "شصت درصد" in text, text
+    assert hits and "[۱]" in text and "شصت درصد" in text, text
 
     # deep mode (wider retrieval; extractive fallback keeps citations)
     r_d = answer_question("بدن انسان چند درصد آب دارد؟", mode="deep")
     text_d, hits_d = r_d["answer"], r_d["hits"]
-    assert hits_d and "[1]" in text_d and "شصت درصد" in text_d, text_d
+    assert hits_d and "[۱]" in text_d and "شصت درصد" in text_d, text_d
 
     # refusal holds in both modes
     for m in ("fast", "deep"):
