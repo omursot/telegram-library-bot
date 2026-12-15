@@ -110,6 +110,29 @@ def main():
              if u.endswith("third-prefix-qibla")]
     assert qibla and "شرائع الإسلام" in idx[qibla[0]][0], idx.get(qibla[0])
 
+    # the season->book mapping ships beside the code, not under data/:
+    # on Railway /app/data is the volume mount and shadows the image's
+    # data/ dir, so a mapping file there vanishes at runtime (the
+    # 2026-12-15 live failure: «مقدمۀ سوم: قبله» cited with no book)
+    shipped = os.path.join(os.path.dirname(answer.__file__),
+                           "season_books.json")
+    assert os.path.isfile(shipped), shipped
+    assert len(idx) > 1000, len(idx)
+
+    # sources ingested with the nav title «پرش به محتوا …» cite their
+    # real book names, and the nav text never reaches a label
+    junk = [(sid, t, u) for sid, t, u in source_rows()
+            if "پرش به محتوا" in (t or "")]
+    assert junk, "expected the two BookContent nav-title sources"
+    for sid, t, u in junk:
+        label = _cite_label(1, _chunk(source_id=sid, title=t, uri=u))
+        assert "پرش به محتوا" not in label, label
+        assert "کتاب «" in label, label
+    by_uri = {u: _cite_label(1, _chunk(source_id=sid, title=t, uri=u))
+              for sid, t, u in junk}
+    assert any("عقاید اسلام" in v for v in by_uri.values()), by_uri
+    assert any("پیک صفحه" in v for v in by_uri.values()), by_uri
+
     print("CITATION TESTS PASSED")
 
 

@@ -51,6 +51,8 @@ def _clean_title(title: str) -> str:
     tatweel letters, stray leading separators); stored titles untouched."""
     t = re.sub(r"ـ{2,}", "", title or "")
     t = t.replace("ـ", "")
+    # skip-to-content link text that leaked into two crawled page titles
+    t = t.replace("پرش به محتوا", "")
     t = re.sub(r"\s+", " ", t).strip(" |")
     return t
 
@@ -224,9 +226,12 @@ def _question_book(ch: Chunk):
 
 # --- chapter (season) sources -> their book -------------------------------
 # Non-پرسش chapters (e.g. «مقدمۀ سوم: قبله») also cited by chapter title
-# alone. data/season_books.json maps every ahmedalhasan.com season slug
+# alone. app/season_books.json maps every ahmedalhasan.com season slug
 # to its book, harvested 2026-12-15 from the site's own book/ledger
-# pages and each season page's embedded _seasonsOfBook data.
+# pages and each season page's embedded _seasonsOfBook data. The file
+# lives beside this module (NOT under data/): on Railway /app/data is
+# the volume mount holding library.db, which shadows the image's data/
+# directory — a mapping file there silently vanishes at runtime.
 _VOL_WORDS = {"اول": 1, "دوم": 2, "سوّم": 3, "سوم": 3, "چهارم": 4, "پنجم": 5,
               "ششم": 6, "هفتم": 7, "الأول": 1, "الثاني": 2, "الثالث": 3,
               "الرابع": 4, "الخامس": 5, "السادس": 6, "السابع": 7}
@@ -289,17 +294,29 @@ def _chapter_book_index() -> dict:
         return _chapter_cache
     import json as _json
     from .store import source_rows
-    path = os.path.join(os.path.dirname(__file__), "..", "data",
-                        "season_books.json")
+    _here = os.path.dirname(os.path.abspath(__file__))
+    _candidates = [
+        os.path.join(_here, "season_books.json"),            # shipped
+        os.path.join(_here, "..", "data", "season_books.json"),  # legacy
+    ]
     seasons = {}
     harvested_titles = {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            _data = _json.load(f)
+    for path in _candidates:
+        try:
+            with open(path, encoding="utf-8") as f:
+                _data = _json.load(f)
             seasons = _data.get("seasons", {})
             harvested_titles = _data.get("chapter_titles", {})
-    except Exception:
-        seasons = {}
+            break
+        except Exception:
+            continue
+    if not seasons:
+        # Visible in Railway logs: without the mapping, chapter
+        # citations lose their book names (owner rule violation).
+        print("WARNING: season_books.json not loaded (tried "
+              + ", ".join(_candidates)
+              + "); chapter citations will lack book names",
+              flush=True)
     rows = source_rows()
     qindex = _question_book_index()
     out: dict[str, tuple] = {}
@@ -357,13 +374,23 @@ def _chapter_book_index() -> dict:
     # manual, from the sources' own text (ahmedalhasan.org library):
     # BookContent/485 is the introduction to the «روز حسین» set;
     # BookContent/333 «متن کتاب» is پژوهشی در شخصیت یمانی موعود ج۲
-    # (title page inside the text).
+    # (title page inside the text). BookContent/230 and /50 were
+    # ingested with the page-navigation title «پرش به محتوا …» instead
+    # of the book title; their title pages (checked on the site
+    # 2026-12-15) name them عقاید اسلام و از تو درباره روح می‌پرسند
+    # (عدد ۲۰۴) and پیک صفحه، مجموعه منتشرشده در صفحه رسمی فیسبوک
+    # سید احمد الحسن (العدد ۲۱۳).
     for sid, title, uri in rows:
         u = uri or ""
         if "/Library/BookContent/485" in u:
             out[sid] = ("روز حسین", "")
         elif "/Library/BookContent/333" in u:
             out[sid] = ("پژوهشی در شخصیت یمانی موعود (قسمت دوم)", "")
+        elif "/Library/BookContent/230" in u:
+            out[sid] = ("عقاید اسلام و از تو درباره روح می‌پرسند", "")
+        elif "/Library/BookContent/50" in u:
+            out[sid] = ("پیک صفحه (مجموعه منتشرشده در صفحه رسمی "
+                        "فیسبوک سید احمد الحسن)", "")
         elif sid not in out and ("يوم الحسين" in title
                                  or "يوم الحسین" in title) \
                 and "مقدمه" in title:
@@ -378,8 +405,11 @@ def _chapter_book(ch: Chunk):
         return None
     book, part = info
     chapter = _chapter_display(ch.title)
-    if chapter in ("متن کتاب", "نص الكتاب"):
-        chapter = ""  # the book name replaces the generic page title
+    # check the raw title too: _clean_title already stripped the
+    # «پرش به محتوا» marker, leaving a nav fragment behind
+    if chapter in ("متن کتاب", "نص الكتاب") or _is_nav_junk(chapter) \
+            or _is_nav_junk(ch.title or "") or "صفحه اصلی" in chapter:
+        chapter = ""  # the book name replaces generic/nav page titles
     label = " — ".join(x for x in (part, chapter) if x)
     return book, label
 
