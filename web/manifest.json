@@ -1,5 +1,5 @@
 {
-  "background_color": "#065f46",
+  "background_color": "#eef7ee",
   "description": "پرسش‌وپاسخ از کتاب‌ها و مقاله‌های کتابخانه، با منبع دقیق",
   "dir": "rtl",
   "display": "standalone",
@@ -26,5 +26,5 @@
   "scope": "/",
   "short_name": "کتابخانه یمانی",
   "start_url": "/",
-  "theme_color": "#065f46"
+  "theme_color": "#2e7d32"
 }

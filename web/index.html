@@ -4,81 +4,176 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>کتابخانه یمانی</title>
-<meta name="theme-color" content="#0f766e">
+<meta name="theme-color" id="themeColor" content="#eef7ee">
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" href="/icons/icon-192.png">
 <link rel="apple-touch-icon" href="/icons/icon-192.png">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css">
 <style>
 :root{
-  --bg:#f7f7f5; --card:#ffffff; --text:#1c1c1a; --muted:#6b6b66;
-  --border:#e6e4de; --accent:#0f766e; --accent-soft:#e6f4f1; --chip:#f0efe9;
-  --shadow:0 1px 2px rgba(20,20,20,.05),0 8px 24px rgba(20,20,20,.05);
+  --bg:#eef7ee; --bg2:#e0f0e1; --card:rgba(255,255,255,.94); --card-solid:#ffffff;
+  --text:#16301c; --muted:#5c7263; --border:#cfe3d2;
+  --accent:#2e7d32; --accent-deep:#1b5e20; --accent-soft:#e2f2e4; --chip:#f2f8f2;
+  --pattern:#2e7d32; --pattern-opacity:.055; --wm-opacity:.07; --wm-color:#1b5e20;
+  --shadow:0 1px 2px rgba(27,94,32,.06),0 10px 28px rgba(27,94,32,.08);
+  --shadow-lg:0 2px 4px rgba(27,94,32,.07),0 16px 40px rgba(27,94,32,.12);
 }
 html[data-theme="dark"]{
-  --bg:#141412; --card:#1e1e1c; --text:#f2f1ec; --muted:#a3a29a;
-  --border:#2e2e2a; --accent:#2dd4bf; --accent-soft:#123b36; --chip:#262622;
-  --shadow:none;
+  --bg:#0c1e11; --bg2:#102716; --card:rgba(22,40,28,.94); --card-solid:#16281c;
+  --text:#e9f4ea; --muted:#a7bfa9; --border:#274435;
+  --accent:#66bb6a; --accent-deep:#a5d6a7; --accent-soft:#1b3a24; --chip:#1a2f20;
+  --pattern:#81c784; --pattern-opacity:.07; --wm-opacity:.09; --wm-color:#a5d6a7;
+  --shadow:0 1px 2px rgba(0,0,0,.35),0 10px 28px rgba(0,0,0,.3);
+  --shadow-lg:0 2px 4px rgba(0,0,0,.4),0 16px 40px rgba(0,0,0,.35);
 }
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);
-  font-family:Vazirmatn,Tahoma,system-ui,sans-serif;line-height:1.9}
-.wrap{max-width:760px;margin:0 auto;padding:28px 16px 64px}
-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:18px}
-h1{font-size:26px;margin:0;font-weight:800}
-.sub{color:var(--muted);font-size:14px;margin-top:2px}
-.theme-btn{background:var(--card);border:1px solid var(--border);color:var(--text);
-  border-radius:999px;padding:6px 14px;cursor:pointer;font-family:inherit;font-size:13px}
-.card{background:var(--card);border:1px solid var(--border);border-radius:16px;
-  box-shadow:var(--shadow);padding:18px}
-textarea{width:100%;border:1px solid var(--border);border-radius:12px;background:transparent;
-  color:var(--text);font-family:inherit;font-size:16px;padding:12px;resize:vertical;min-height:84px}
-textarea:focus{outline:2px solid var(--accent);outline-offset:1px}
-.row{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
-.seg{display:flex;background:var(--chip);border-radius:999px;padding:3px}
+body{margin:0;color:var(--text);min-height:100vh;
+  font-family:Vazirmatn,Tahoma,system-ui,sans-serif;line-height:1.9;
+  background:
+    radial-gradient(1100px 520px at 50% -120px, var(--accent-soft), transparent 65%),
+    linear-gradient(180deg, var(--bg) 0%, var(--bg2) 100%);
+  background-attachment:fixed;
+  transition:background .35s ease,color .35s ease}
+/* ---- faint Islamic watermark layers (behind everything) ---- */
+.wm-pattern{position:fixed;inset:0;z-index:0;pointer-events:none;
+  color:var(--pattern);opacity:var(--pattern-opacity)}
+.wm-pattern svg{width:100%;height:100%;display:block}
+.wm-text{position:fixed;inset:0;z-index:0;pointer-events:none;
+  display:flex;align-items:center;justify-content:center;overflow:hidden}
+.wm-text span{font-size:clamp(90px,26vw,300px);font-weight:800;white-space:nowrap;
+  color:var(--wm-color);opacity:var(--wm-opacity);letter-spacing:.02em;
+  transform:rotate(-8deg);user-select:none}
+.wrap{position:relative;z-index:1;max-width:780px;margin:0 auto;padding:34px 16px 64px}
+/* ---- header ---- */
+header{position:relative;text-align:center;margin-bottom:22px;padding-top:6px}
+.ornament{display:flex;align-items:center;justify-content:center;gap:12px;margin-bottom:10px}
+.ornament .line{height:1px;width:min(110px,24vw);
+  background:linear-gradient(90deg,transparent,var(--accent));opacity:.55}
+.ornament .line:last-child{background:linear-gradient(90deg,var(--accent),transparent)}
+.ornament svg{color:var(--accent);flex:none}
+h1{font-size:clamp(30px,7vw,40px);margin:0;font-weight:800;color:var(--accent-deep);letter-spacing:.01em}
+.sub{color:var(--muted);font-size:14.5px;margin-top:6px}
+/* ---- sliding dark/light switch ---- */
+.theme-switch{position:absolute;top:2px;inset-inline-start:0;display:inline-flex;align-items:center;gap:7px;cursor:pointer;user-select:none}
+.theme-switch input{position:absolute;opacity:0;width:0;height:0}
+.theme-switch .track{position:relative;width:58px;height:30px;border-radius:999px;flex:none;
+  background:linear-gradient(180deg,#bfe3c4,#9fd3a6);border:1px solid var(--border);
+  box-shadow:inset 0 1px 3px rgba(27,94,32,.18);transition:background .3s ease}
+.theme-switch .thumb{position:absolute;top:3px;inset-inline-start:3px;width:22px;height:22px;border-radius:50%;
+  background:#fffdf4;box-shadow:0 1px 4px rgba(27,94,32,.35);
+  display:flex;align-items:center;justify-content:center;font-size:12px;line-height:1;
+  transition:transform .3s cubic-bezier(.4,1.4,.4,1),background .3s ease}
+.theme-switch input:checked + .track{background:linear-gradient(180deg,#1d3a26,#122a1a)}
+.theme-switch input:checked + .track .thumb{transform:translateX(-28px);background:#eaf5ea}
+html[dir="rtl"] .theme-switch input:checked + .track .thumb{transform:translateX(-28px)}
+.theme-switch input:focus-visible + .track{outline:2px solid var(--accent);outline-offset:2px}
+.theme-switch .lbl{font-size:12.5px;color:var(--muted)}
+/* ---- cards & form ---- */
+.card{background:var(--card);border:1px solid var(--border);border-radius:20px;
+  box-shadow:var(--shadow);padding:20px;backdrop-filter:blur(3px)}
+textarea{width:100%;border:1.5px solid var(--border);border-radius:14px;background:var(--card-solid);
+  color:var(--text);font-family:inherit;font-size:16px;padding:13px 14px;resize:vertical;min-height:92px;
+  transition:border-color .2s ease,box-shadow .2s ease}
+textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.row{display:flex;align-items:center;gap:10px;margin-top:14px;flex-wrap:wrap}
+.seg{display:flex;background:var(--chip);border:1px solid var(--border);border-radius:999px;padding:3px}
 .seg button{border:0;background:transparent;color:var(--muted);font-family:inherit;
-  font-size:14px;padding:6px 16px;border-radius:999px;cursor:pointer}
-.seg button.on{background:var(--card);color:var(--text);font-weight:700;box-shadow:var(--shadow)}
-.ask{margin-inline-start:auto;background:var(--accent);color:#fff;border:0;border-radius:999px;
-  padding:10px 26px;font-family:inherit;font-size:15px;font-weight:700;cursor:pointer}
+  font-size:14px;padding:8px 18px;border-radius:999px;cursor:pointer;min-height:40px;
+  transition:background .2s ease,color .2s ease}
+.seg button.on{background:linear-gradient(180deg,var(--accent),var(--accent-deep));color:#fff;font-weight:700;
+  box-shadow:0 2px 8px rgba(27,94,32,.3)}
+html[data-theme="dark"] .seg button.on{color:#0c1e11}
+.ask{margin-inline-start:auto;border:0;border-radius:999px;padding:11px 30px;min-height:46px;
+  background:linear-gradient(180deg,var(--accent),var(--accent-deep));color:#fff;
+  font-family:inherit;font-size:15.5px;font-weight:700;cursor:pointer;
+  box-shadow:0 4px 14px rgba(27,94,32,.3);transition:transform .15s ease,box-shadow .15s ease,opacity .15s ease}
+html[data-theme="dark"] .ask{color:#0c1e11}
+.ask:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 7px 20px rgba(27,94,32,.35)}
+.ask:active:not(:disabled){transform:translateY(0)}
 .ask:disabled{opacity:.55;cursor:wait}
-.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
 .chip{background:var(--chip);border:1px solid var(--border);color:var(--text);border-radius:999px;
-  padding:4px 12px;font-size:13px;cursor:pointer;font-family:inherit}
+  padding:7px 14px;font-size:13px;cursor:pointer;font-family:inherit;min-height:38px;
+  transition:background .2s ease,border-color .2s ease}
+.chip:hover{background:var(--accent-soft);border-color:var(--accent)}
 #status{display:none;margin-top:16px;color:var(--muted);font-size:14px;align-items:center;gap:10px}
-.spinner{width:18px;height:18px;border-radius:50%;border:2px solid var(--border);
+.spinner{width:20px;height:20px;border-radius:50%;border:2.5px solid var(--border);
   border-top-color:var(--accent);animation:spin .8s linear infinite;flex:none}
 @keyframes spin{to{transform:rotate(360deg)}}
-#result{display:none;margin-top:18px}
-.badge{display:inline-block;background:var(--accent-soft);color:var(--accent);
-  border-radius:999px;padding:2px 12px;font-size:13px;font-weight:700;margin-bottom:8px}
+/* ---- result ---- */
+#result{display:none;margin-top:18px;border-top:4px solid var(--accent);box-shadow:var(--shadow-lg)}
+.badge{display:inline-block;background:var(--accent-soft);color:var(--accent-deep);
+  border:1px solid var(--border);border-radius:999px;padding:2px 13px;font-size:13px;font-weight:700;margin-bottom:10px}
 .answer{font-size:16.5px;white-space:pre-wrap;word-break:break-word}
 .answer sup a{color:var(--accent);text-decoration:none;font-weight:700}
-.sources{margin-top:20px}
-.sources h2{font-size:16px;margin:0 0 10px}
-.src{border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-bottom:10px;background:var(--card)}
-.src .lbl{font-weight:700;font-size:14.5px}
-.src .q{color:var(--muted);font-size:14px;margin-top:4px}
+.sources{margin-top:22px}
+.sources h2{font-size:16.5px;margin:0 0 12px;color:var(--accent-deep);
+  display:flex;align-items:center;gap:10px}
+.sources h2::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--border),transparent)}
+.src{border:1px solid var(--border);border-radius:14px;padding:13px 15px;margin-bottom:10px;
+  background:var(--card-solid);transition:border-color .2s ease,box-shadow .2s ease}
+.src:hover{border-color:var(--accent);box-shadow:var(--shadow)}
+.src .lbl{font-weight:700;font-size:14.5px;color:var(--accent-deep)}
+.src .q{color:var(--muted);font-size:14px;margin-top:5px;
+  border-inline-start:3px solid var(--accent-soft);padding-inline-start:10px}
 .src button{background:none;border:0;color:var(--accent);font-family:inherit;font-size:13.5px;
-  cursor:pointer;padding:4px 0 0}
-.src .full{display:none;margin-top:8px;font-size:14.5px;white-space:pre-wrap;
-  border-top:1px dashed var(--border);padding-top:8px;max-height:320px;overflow:auto}
-.hist{margin-top:22px}
+  font-weight:700;cursor:pointer;padding:6px 0 0;min-height:32px}
+.src button:hover{text-decoration:underline}
+.src .full{display:none;margin-top:9px;font-size:14.5px;white-space:pre-wrap;
+  border-top:1px dashed var(--border);padding-top:9px;max-height:340px;overflow:auto;
+  background:var(--chip);border-radius:10px;padding-inline:12px}
+.hist{margin-top:24px}
 .hist h2{font-size:15px;color:var(--muted);margin:0 0 8px}
 .hist button{display:block;width:100%;text-align:right;background:none;border:0;color:var(--text);
-  font-family:inherit;font-size:14px;padding:6px 2px;cursor:pointer;border-bottom:1px solid var(--border)}
-footer{margin-top:28px;color:var(--muted);font-size:13px;text-align:center}
+  font-family:inherit;font-size:14px;padding:9px 2px;cursor:pointer;border-bottom:1px solid var(--border);min-height:40px}
+.hist button:hover{color:var(--accent-deep)}
+footer{margin-top:30px;color:var(--muted);font-size:13px;text-align:center}
+footer .ornament{margin-bottom:8px}
 .err{color:#b42318}
+@media (max-width:480px){
+  .wrap{padding:24px 12px 56px}
+  .card{padding:16px}
+  .theme-switch .lbl{display:none}
+  .ask{padding:11px 24px}
+}
 </style>
 </head>
 <body>
+<!-- faint eight-pointed-star (khatam) tessellation watermark -->
+<div class="wm-pattern" aria-hidden="true">
+  <svg>
+    <defs>
+      <pattern id="khatam" width="120" height="120" patternUnits="userSpaceOnUse">
+        <g fill="none" stroke="currentColor" stroke-width="1.4">
+          <polygon points="60,14 71.7,40.3 98,28 87.7,54.3 114,66 87.7,77.7 98,104 71.7,91.7 60,118 48.3,91.7 22,104 32.3,77.7 6,66 32.3,54.3 22,28 48.3,40.3"/>
+          <rect x="34" y="40" width="52" height="52" transform="rotate(45 60 66)"/>
+          <circle cx="60" cy="66" r="10"/>
+          <polygon points="0,0 7,7 0,14 -7,7"/>
+          <polygon points="120,0 127,7 120,14 113,7"/>
+          <polygon points="0,120 7,127 0,134 -7,127"/>
+          <polygon points="120,120 127,127 120,134 113,127"/>
+        </g>
+      </pattern>
+    </defs>
+    <rect width="100%" height="100%" fill="url(#khatam)"/>
+  </svg>
+</div>
+<div class="wm-text" aria-hidden="true"><span>البيعة لله</span></div>
+
 <div class="wrap">
   <header>
-    <div>
-      <h1>کتابخانه یمانی</h1>
-      <div class="sub">سؤالت را بپرس؛ پاسخ فقط از روی کتاب‌ها و مقاله‌های کتابخانه می‌آید، با منبع دقیق.</div>
+    <label class="theme-switch" title="حالت تیره / روشن">
+      <input type="checkbox" id="themeToggle" aria-label="حالت تیره یا روشن">
+      <span class="track"><span class="thumb" id="themeThumb">☀️</span></span>
+      <span class="lbl">تیره / روشن</span>
+    </label>
+    <div class="ornament" aria-hidden="true">
+      <span class="line"></span>
+      <svg width="26" height="26" viewBox="0 0 100 100"><g fill="none" stroke="currentColor" stroke-width="5"><polygon points="50,4 61,32 89,21 78,49 106,60 78,71 89,99 61,88 50,116 39,88 11,99 22,71 -6,60 22,49 11,21 39,32" transform="translate(0,-10) scale(.92)"/><circle cx="50" cy="50" r="11"/></g></svg>
+      <span class="line"></span>
     </div>
-    <button class="theme-btn" id="themeBtn" type="button">تیره / روشن</button>
+    <h1>کتابخانه یمانی</h1>
+    <div class="sub">سؤالت را بپرس؛ پاسخ فقط از روی کتاب‌ها و مقاله‌های کتابخانه می‌آید، با منبع دقیق.</div>
   </header>
 
   <div class="card">
@@ -116,7 +211,14 @@ footer{margin-top:28px;color:var(--muted);font-size:13px;text-align:center}
     <div id="hist"></div>
   </div>
 
-  <footer>پاسخ‌ها فقط از منابع کتابخانه‌اند و هر ادعا ارجاع دارد؛ اگر پاسخی در منابع نباشد، گفته می‌شود پیدا نشد.</footer>
+  <footer>
+    <div class="ornament" aria-hidden="true">
+      <span class="line"></span>
+      <svg width="18" height="18" viewBox="0 0 100 100"><g fill="none" stroke="currentColor" stroke-width="6"><polygon points="50,4 61,32 89,21 78,49 106,60 78,71 89,99 61,88 50,116 39,88 11,99 22,71 -6,60 22,49 11,21 39,32" transform="translate(0,-10) scale(.92)"/><circle cx="50" cy="50" r="11"/></g></svg>
+      <span class="line"></span>
+    </div>
+    پاسخ‌ها فقط از منابع کتابخانه‌اند و هر ادعا ارجاع دارد؛ اگر پاسخی در منابع نباشد، گفته می‌شود پیدا نشد.
+  </footer>
 </div>
 
 <script>
@@ -128,8 +230,14 @@ $('mFast').onclick=()=>setMode('fast');
 $('mDeep').onclick=()=>setMode('deep');
 document.querySelectorAll('.chip').forEach(c=>c.onclick=()=>{$('q').value=c.textContent.trim();ask();});
 const root=document.documentElement;
-if(localStorage.getItem('theme')==='dark')root.dataset.theme='dark';
-$('themeBtn').onclick=()=>{const d=root.dataset.theme==='dark';root.dataset.theme=d?'':'dark';localStorage.setItem('theme',d?'light':'dark');};
+function applyTheme(dark){
+  root.dataset.theme=dark?'dark':'';
+  $('themeToggle').checked=dark;
+  $('themeThumb').textContent=dark?'🌙':'☀️';
+  $('themeColor').content=dark?'#0c1e11':'#eef7ee';
+}
+applyTheme(localStorage.getItem('theme')==='dark');
+$('themeToggle').onchange=()=>{const dark=$('themeToggle').checked;applyTheme(dark);localStorage.setItem('theme',dark?'dark':'light');};
 function esc(s){return s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function renderAnswer(text){
   let h=esc(text);
