@@ -50,28 +50,47 @@ def ensure_library_db():
     import urllib.request
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".download"
-    urllib.request.urlretrieve(url, tmp)
-    # Preserve runtime tables (user modes, Q&A log, cached translations)
-    # from the previous library file across a library upgrade.
+    # The volume (500MB on Railway) cannot hold the old library AND the
+    # new download side by side. Preserve the small runtime tables in
+    # memory, delete the old library (and any partial download left by a
+    # crashed boot) to free space, then download.
+    saved = {}
     if os.path.exists(path) and os.path.getsize(path) > 0:
         try:
             import sqlite3
             old = sqlite3.connect(path)
-            new = sqlite3.connect(tmp)
             for table in ("user_modes", "qa_log", "translations"):
                 try:
                     cols = [r[1] for r in old.execute(f"PRAGMA table_info({table})")]
-                    if not cols:
-                        continue
+                    if cols:
+                        saved[table] = (cols, old.execute(f"SELECT * FROM {table}").fetchall())
+                except Exception:
+                    pass
+            old.close()
+        except Exception:
+            pass
+    for stale in (tmp, path, path + "-wal", path + "-shm", path + "-journal"):
+        try:
+            os.remove(stale)
+        except Exception:
+            pass
+    with urllib.request.urlopen(url) as resp, open(tmp, "wb") as fh:
+        import shutil
+        shutil.copyfileobj(resp, fh, length=1024 * 1024)
+    if saved:
+        try:
+            import sqlite3
+            new = sqlite3.connect(tmp)
+            for table, (cols, rows) in saved.items():
+                try:
                     new.execute(f"CREATE TABLE IF NOT EXISTS {table} ({','.join(cols)})")
-                    rows = old.execute(f"SELECT * FROM {table}").fetchall()
                     if rows:
                         ph = ",".join("?" * len(cols))
                         new.executemany(f"INSERT OR IGNORE INTO {table} VALUES ({ph})", rows)
                 except Exception:
                     pass
             new.commit()
-            old.close(); new.close()
+            new.close()
         except Exception:
             pass
     os.replace(tmp, path)
@@ -114,7 +133,24 @@ def ensure_semantic_assets():
         try:
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             tmp = dest + ".download"
-            urllib.request.urlretrieve(url, tmp)
+            # Free space first: a stale partial download or the previous
+            # index must not sit beside the new one on a small disk.
+            for stale in (tmp, dest):
+                try:
+                    os.remove(stale)
+                except Exception:
+                    pass
+            if dest.endswith(".npz"):
+                base = dest[:-4]
+                for stale in (base + ".q.npy", base + ".scales.npy",
+                              base + ".ids.json"):
+                    try:
+                        os.remove(stale)
+                    except Exception:
+                        pass
+            with urllib.request.urlopen(url) as resp, open(tmp, "wb") as fh:
+                import shutil
+                shutil.copyfileobj(resp, fh, length=1024 * 1024)
             os.replace(tmp, dest)
             try:
                 open(marker, "w").write(url)
@@ -329,7 +365,8 @@ def _start_web():
     from app.web import app as web_app
     threading.Thread(
         target=uvicorn.run, args=(web_app,),
-        kwargs={"host": "0.0.0.0", "port": int(port), "log_level": "warning"},
+        kwargs={"host": "0.0.0.0", "port": int(port), "log_level": "warning",
+                "timeout_keep_alive": 30},
         daemon=True).start()
     print(f"Web app listening on port {port}", flush=True)
 
