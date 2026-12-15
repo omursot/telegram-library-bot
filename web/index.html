@@ -14,7 +14,7 @@
   --bg:#eef7ee; --bg2:#e0f0e1; --card:rgba(255,255,255,.94); --card-solid:#ffffff;
   --text:#16301c; --muted:#5c7263; --border:#cfe3d2;
   --accent:#2e7d32; --accent-deep:#1b5e20; --accent-soft:#e2f2e4; --chip:#f2f8f2;
-  --pattern:#2e7d32; --pattern-opacity:.055; --wm-opacity:.07; --wm-color:#1b5e20;
+  --medallion-opacity:.08; --wm-opacity:.11; --wm-color:#1b5e20;
   --shadow:0 1px 2px rgba(27,94,32,.06),0 10px 28px rgba(27,94,32,.08);
   --shadow-lg:0 2px 4px rgba(27,94,32,.07),0 16px 40px rgba(27,94,32,.12);
 }
@@ -22,7 +22,7 @@ html[data-theme="dark"]{
   --bg:#0c1e11; --bg2:#102716; --card:rgba(22,40,28,.94); --card-solid:#16281c;
   --text:#e9f4ea; --muted:#a7bfa9; --border:#274435;
   --accent:#66bb6a; --accent-deep:#a5d6a7; --accent-soft:#1b3a24; --chip:#1a2f20;
-  --pattern:#81c784; --pattern-opacity:.07; --wm-opacity:.09; --wm-color:#a5d6a7;
+  --medallion-opacity:.11; --wm-opacity:.14; --wm-color:#a5d6a7;
   --shadow:0 1px 2px rgba(0,0,0,.35),0 10px 28px rgba(0,0,0,.3);
   --shadow-lg:0 2px 4px rgba(0,0,0,.4),0 16px 40px rgba(0,0,0,.35);
 }
@@ -34,15 +34,16 @@ body{margin:0;color:var(--text);min-height:100vh;
     linear-gradient(180deg, var(--bg) 0%, var(--bg2) 100%);
   background-attachment:fixed;
   transition:background .35s ease,color .35s ease}
-/* ---- faint Islamic watermark layers (behind everything) ---- */
-.wm-pattern{position:fixed;inset:0;z-index:0;pointer-events:none;
-  color:var(--pattern);opacity:var(--pattern-opacity)}
-.wm-pattern svg{width:100%;height:100%;display:block}
-.wm-text{position:fixed;inset:0;z-index:0;pointer-events:none;
-  display:flex;align-items:center;justify-content:center;overflow:hidden}
-.wm-text span{font-size:clamp(90px,26vw,300px);font-weight:800;white-space:nowrap;
-  color:var(--wm-color);opacity:var(--wm-opacity);letter-spacing:.02em;
-  transform:rotate(-8deg);user-select:none}
+/* ---- faint star-medallion watermark layers (behind everything) ---- */
+.wm-medallion{position:fixed;left:50%;top:52%;z-index:0;pointer-events:none;
+  transform:translate(-50%,-50%)}
+.wm-medallion img{display:block;width:min(92vw,580px);height:auto;
+  opacity:var(--medallion-opacity)}
+html[data-theme="dark"] .wm-medallion img{filter:brightness(1.18) saturate(1.05)}
+.wm-text{position:fixed;left:50%;top:64%;z-index:0;pointer-events:none;
+  transform:translate(-50%,-50%) rotate(-6deg)}
+.wm-text span{font-size:clamp(80px,24vw,260px);font-weight:800;white-space:nowrap;
+  color:var(--wm-color);opacity:var(--wm-opacity);letter-spacing:.02em;user-select:none}
 .wrap{position:relative;z-index:1;max-width:780px;margin:0 auto;padding:34px 16px 64px}
 /* ---- header ---- */
 header{position:relative;text-align:center;margin-bottom:22px;padding-top:6px}
@@ -50,7 +51,10 @@ header{position:relative;text-align:center;margin-bottom:22px;padding-top:6px}
 .ornament .line{height:1px;width:min(110px,24vw);
   background:linear-gradient(90deg,transparent,var(--accent));opacity:.55}
 .ornament .line:last-child{background:linear-gradient(90deg,var(--accent),transparent)}
-.ornament svg{color:var(--accent);flex:none}
+.ornament img.medallion{width:78px;height:78px;flex:none;
+  filter:drop-shadow(0 3px 8px rgba(27,94,32,.28))}
+html[data-theme="dark"] .ornament img.medallion{filter:drop-shadow(0 3px 10px rgba(0,0,0,.55)) brightness(1.08)}
+footer .ornament img.medallion{width:42px;height:42px}
 h1{font-size:clamp(30px,7vw,40px);margin:0;font-weight:800;color:var(--accent-deep);letter-spacing:.01em}
 .sub{color:var(--muted);font-size:14.5px;margin-top:6px}
 /* ---- sliding dark/light switch ---- */
@@ -142,26 +146,8 @@ footer .ornament{margin-bottom:8px}
 </style>
 </head>
 <body>
-<!-- faint six-pointed-star tessellation watermark -->
-<div class="wm-pattern" aria-hidden="true">
-  <svg>
-    <defs>
-      <pattern id="star6" width="120" height="120" patternUnits="userSpaceOnUse">
-        <g fill="none" stroke="currentColor" stroke-width="1.4">
-          <polygon points="60,18 101.6,90 18.4,90"/>
-          <polygon points="60,114 18.4,42 101.6,42"/>
-          <polygon points="87.7,66 73.9,90 46.1,90 32.3,66 46.1,42 73.9,42"/>
-          <circle cx="60" cy="66" r="9"/>
-          <polygon points="0,0 7,7 0,14 -7,7"/>
-          <polygon points="120,0 127,7 120,14 113,7"/>
-          <polygon points="0,120 7,127 0,134 -7,127"/>
-          <polygon points="120,120 127,127 120,134 113,127"/>
-        </g>
-      </pattern>
-    </defs>
-    <rect width="100%" height="100%" fill="url(#star6)"/>
-  </svg>
-</div>
+<!-- faint star-medallion watermark -->
+<div class="wm-medallion" aria-hidden="true"><img src="/icons/star-medallion.png" alt=""></div>
 <div class="wm-text" aria-hidden="true"><span>البيعة لله</span></div>
 
 <div class="wrap">
@@ -173,7 +159,7 @@ footer .ornament{margin-bottom:8px}
     </label>
     <div class="ornament" aria-hidden="true">
       <span class="line"></span>
-      <svg width="26" height="26" viewBox="0 0 100 100"><g fill="none" stroke="currentColor" stroke-width="5"><polygon points="50,6 88.1,72 11.9,72"/><polygon points="50,94 11.9,28 88.1,28"/><circle cx="50" cy="50" r="11"/></g></svg>
+      <img class="medallion" src="/icons/star-medallion.png" alt="" aria-hidden="true">
       <span class="line"></span>
     </div>
     <h1>کتابخانه یمانی</h1>
@@ -217,7 +203,7 @@ footer .ornament{margin-bottom:8px}
   <footer>
     <div class="ornament" aria-hidden="true">
       <span class="line"></span>
-      <svg width="18" height="18" viewBox="0 0 100 100"><g fill="none" stroke="currentColor" stroke-width="6"><polygon points="50,6 88.1,72 11.9,72"/><polygon points="50,94 11.9,28 88.1,28"/><circle cx="50" cy="50" r="11"/></g></svg>
+      <img class="medallion" src="/icons/star-medallion.png" alt="" aria-hidden="true">
       <span class="line"></span>
     </div>
     پاسخ‌ها فقط از منابع کتابخانه‌اند و هر ادعا ارجاع دارد؛ اگر پاسخی در منابع نباشد، گفته می‌شود پیدا نشد.
