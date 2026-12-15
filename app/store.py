@@ -31,7 +31,7 @@ def _conn():
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     c = sqlite3.connect(DB_PATH)
     c.row_factory = sqlite3.Row
-    c.execute("PRAGMA busy_timeout=10000")
+    c.execute("PRAGMA busy_timeout=120000")
     return c
 
 # --- schema handling -------------------------------------------------------
@@ -163,6 +163,7 @@ def add_source(title: str, author: str, source_type: str, uri: str, pages: list[
     idx = 0
     for page, section, text in pages:
         for piece in chunk_text(text):
+            piece = piece.encode("utf-8", "ignore").decode("utf-8")  # drop lone surrogates from broken PDF fonts
             if len([c for c in piece if c.isalpha()]) < 30:
                 continue  # junk fragment (cover marks, stray glyphs) - not evidence
             cid = hashlib.sha256(f"{sid}|{idx}|{piece[:80]}".encode()).hexdigest()[:16]
