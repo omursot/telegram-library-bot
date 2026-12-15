@@ -91,11 +91,6 @@ html[data-theme="dark"] .ask{color:#0c1e11}
 .ask:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 7px 20px rgba(27,94,32,.35)}
 .ask:active:not(:disabled){transform:translateY(0)}
 .ask:disabled{opacity:.55;cursor:wait}
-.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
-.chip{background:var(--chip);border:1px solid var(--border);color:var(--text);border-radius:999px;
-  padding:7px 14px;font-size:13px;cursor:pointer;font-family:inherit;min-height:38px;
-  transition:background .2s ease,border-color .2s ease}
-.chip:hover{background:var(--accent-soft);border-color:var(--accent)}
 #status{display:none;margin-top:16px;color:var(--muted);font-size:14px;align-items:center;gap:10px}
 .spinner{width:20px;height:20px;border-radius:50%;border:2.5px solid var(--border);
   border-top-color:var(--accent);animation:spin .8s linear infinite;flex:none}
@@ -106,10 +101,18 @@ html[data-theme="dark"] .ask{color:#0c1e11}
   border:1px solid var(--border);border-radius:999px;padding:2px 13px;font-size:13px;font-weight:700;margin-bottom:10px}
 .answer{font-size:16.5px;white-space:pre-wrap;word-break:break-word}
 .answer sup a{color:var(--accent);text-decoration:none;font-weight:700}
-.sources{margin-top:22px}
-.sources h2{font-size:16.5px;margin:0 0 12px;color:var(--accent-deep);
-  display:flex;align-items:center;gap:10px}
-.sources h2::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--border),transparent)}
+.sources{margin-top:16px}
+.sec-toggle{display:flex;align-items:center;gap:10px;width:100%;text-align:right;
+  background:var(--accent-soft);border:1px solid var(--border);border-radius:14px;
+  color:var(--accent-deep);font-family:inherit;font-size:16px;font-weight:700;
+  padding:12px 16px;min-height:50px;cursor:pointer;
+  transition:background .2s ease,border-color .2s ease,box-shadow .2s ease}
+.sec-toggle:hover{border-color:var(--accent);box-shadow:var(--shadow)}
+.sec-toggle:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.sec-toggle .chev{margin-inline-start:auto;font-size:15px;line-height:1;
+  transition:transform .25s ease}
+.sec-toggle[aria-expanded="true"] .chev{transform:rotate(180deg)}
+.sec-body{margin-top:12px}
 .src{border:1px solid var(--border);border-radius:14px;padding:13px 15px;margin-bottom:10px;
   background:var(--card-solid);transition:border-color .2s ease,box-shadow .2s ease}
 .src:hover{border-color:var(--accent);box-shadow:var(--shadow)}
@@ -139,15 +142,16 @@ footer .ornament{margin-bottom:8px}
 </style>
 </head>
 <body>
-<!-- faint eight-pointed-star (khatam) tessellation watermark -->
+<!-- faint six-pointed-star tessellation watermark -->
 <div class="wm-pattern" aria-hidden="true">
   <svg>
     <defs>
-      <pattern id="khatam" width="120" height="120" patternUnits="userSpaceOnUse">
+      <pattern id="star6" width="120" height="120" patternUnits="userSpaceOnUse">
         <g fill="none" stroke="currentColor" stroke-width="1.4">
-          <polygon points="60,14 71.7,40.3 98,28 87.7,54.3 114,66 87.7,77.7 98,104 71.7,91.7 60,118 48.3,91.7 22,104 32.3,77.7 6,66 32.3,54.3 22,28 48.3,40.3"/>
-          <rect x="34" y="40" width="52" height="52" transform="rotate(45 60 66)"/>
-          <circle cx="60" cy="66" r="10"/>
+          <polygon points="60,18 101.6,90 18.4,90"/>
+          <polygon points="60,114 18.4,42 101.6,42"/>
+          <polygon points="87.7,66 73.9,90 46.1,90 32.3,66 46.1,42 73.9,42"/>
+          <circle cx="60" cy="66" r="9"/>
           <polygon points="0,0 7,7 0,14 -7,7"/>
           <polygon points="120,0 127,7 120,14 113,7"/>
           <polygon points="0,120 7,127 0,134 -7,127"/>
@@ -155,7 +159,7 @@ footer .ornament{margin-bottom:8px}
         </g>
       </pattern>
     </defs>
-    <rect width="100%" height="100%" fill="url(#khatam)"/>
+    <rect width="100%" height="100%" fill="url(#star6)"/>
   </svg>
 </div>
 <div class="wm-text" aria-hidden="true"><span>البيعة لله</span></div>
@@ -169,11 +173,11 @@ footer .ornament{margin-bottom:8px}
     </label>
     <div class="ornament" aria-hidden="true">
       <span class="line"></span>
-      <svg width="26" height="26" viewBox="0 0 100 100"><g fill="none" stroke="currentColor" stroke-width="5"><polygon points="50,4 61,32 89,21 78,49 106,60 78,71 89,99 61,88 50,116 39,88 11,99 22,71 -6,60 22,49 11,21 39,32" transform="translate(0,-10) scale(.92)"/><circle cx="50" cy="50" r="11"/></g></svg>
+      <svg width="26" height="26" viewBox="0 0 100 100"><g fill="none" stroke="currentColor" stroke-width="5"><polygon points="50,6 88.1,72 11.9,72"/><polygon points="50,94 11.9,28 88.1,28"/><circle cx="50" cy="50" r="11"/></g></svg>
       <span class="line"></span>
     </div>
     <h1>کتابخانه یمانی</h1>
-    <div class="sub">سؤالت را بپرس؛ پاسخ فقط از روی کتاب‌ها و مقاله‌های کتابخانه می‌آید، با منبع دقیق.</div>
+    <div class="sub">هر سوالی داری اینجا بنویس تا جوابشو از کتاب‌ها و مقالات و هر منبع رسمی دیگری در دعوت یمانی علیه‌السلام پیدا کنم.</div>
   </header>
 
   <div class="card">
@@ -185,11 +189,6 @@ footer .ornament{margin-bottom:8px}
       </div>
       <button class="ask" id="askBtn" type="button">بپرس</button>
     </div>
-    <div class="chips">
-      <button class="chip" type="button">سرگردانی چهل سال یعنی چه؟</button>
-      <button class="chip" type="button">معنای قبله و حقیقت آن چیست؟</button>
-      <button class="chip" type="button">حکم روزه در سفر چیست؟</button>
-    </div>
     <div id="status"><div class="spinner"></div><span id="statusText">در حال جست‌وجو در کتابخانه…</span></div>
   </div>
 
@@ -197,12 +196,16 @@ footer .ornament{margin-bottom:8px}
     <span class="badge" id="modeBadge"></span>
     <div class="answer" id="answer"></div>
     <div class="sources" id="sourcesBox" style="display:none">
-      <h2>📚 منابع</h2>
-      <div id="sources"></div>
+      <button type="button" class="sec-toggle" id="sourcesToggle" aria-expanded="false" aria-controls="sources">
+        <span>📚 منابع</span><span class="chev" aria-hidden="true">▾</span>
+      </button>
+      <div id="sources" class="sec-body" hidden></div>
     </div>
     <div class="sources" id="relatedBox" style="display:none">
-      <h2>🔗 موضوع‌های نزدیک به سؤال شما</h2>
-      <div id="related"></div>
+      <button type="button" class="sec-toggle" id="relatedToggle" aria-expanded="false" aria-controls="related">
+        <span>🔗 موضوع‌های نزدیک به سؤال شما</span><span class="chev" aria-hidden="true">▾</span>
+      </button>
+      <div id="related" class="sec-body" hidden></div>
     </div>
   </div>
 
@@ -214,7 +217,7 @@ footer .ornament{margin-bottom:8px}
   <footer>
     <div class="ornament" aria-hidden="true">
       <span class="line"></span>
-      <svg width="18" height="18" viewBox="0 0 100 100"><g fill="none" stroke="currentColor" stroke-width="6"><polygon points="50,4 61,32 89,21 78,49 106,60 78,71 89,99 61,88 50,116 39,88 11,99 22,71 -6,60 22,49 11,21 39,32" transform="translate(0,-10) scale(.92)"/><circle cx="50" cy="50" r="11"/></g></svg>
+      <svg width="18" height="18" viewBox="0 0 100 100"><g fill="none" stroke="currentColor" stroke-width="6"><polygon points="50,6 88.1,72 11.9,72"/><polygon points="50,94 11.9,28 88.1,28"/><circle cx="50" cy="50" r="11"/></g></svg>
       <span class="line"></span>
     </div>
     پاسخ‌ها فقط از منابع کتابخانه‌اند و هر ادعا ارجاع دارد؛ اگر پاسخی در منابع نباشد، گفته می‌شود پیدا نشد.
@@ -228,7 +231,6 @@ const faNum=n=>String(n).replace(/\d/g,d=>'۰۱۲۳۴۵۶۷۸۹'[d]);
 function setMode(m){mode=m;$('mFast').classList.toggle('on',m==='fast');$('mDeep').classList.toggle('on',m==='deep');}
 $('mFast').onclick=()=>setMode('fast');
 $('mDeep').onclick=()=>setMode('deep');
-document.querySelectorAll('.chip').forEach(c=>c.onclick=()=>{$('q').value=c.textContent.trim();ask();});
 const root=document.documentElement;
 function applyTheme(dark){
   root.dataset.theme=dark?'dark':'';
@@ -239,14 +241,29 @@ function applyTheme(dark){
 applyTheme(localStorage.getItem('theme')==='dark');
 $('themeToggle').onchange=()=>{const dark=$('themeToggle').checked;applyTheme(dark);localStorage.setItem('theme',dark?'dark':'light');};
 function esc(s){return s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function setSection(btnId,bodyId,open){
+  const b=$(btnId),body=$(bodyId);if(!b||!body)return;
+  b.setAttribute('aria-expanded',open?'true':'false');
+  body.hidden=!open;
+}
+function wireToggle(btnId,bodyId){
+  const b=$(btnId);if(!b)return;
+  b.onclick=()=>setSection(btnId,bodyId,b.getAttribute('aria-expanded')!=='true');
+}
+wireToggle('sourcesToggle','sources');
+wireToggle('relatedToggle','related');
 function renderAnswer(text){
   let h=esc(text);
   h=h.replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>');
   h=h.replace(/\[(\d+)\]/g,(m,n)=>`<sup><a href="#src-${n}">[${faNum(n)}]</a></sup>`);
   $('answer').innerHTML=h;
+  $('answer').querySelectorAll('sup a').forEach(a=>a.addEventListener('click',()=>setSection('sourcesToggle','sources',true)));
 }
 function renderCards(boxId,listId,items,numbered){
   const box=$(boxId),list=$(listId);list.innerHTML='';
+  const btn=box.querySelector('.sec-toggle');
+  if(btn)btn.setAttribute('aria-expanded','false');
+  list.hidden=true;
   if(!items||!items.length){box.style.display='none';return;}
   box.style.display='block';
   items.forEach(s=>{
