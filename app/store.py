@@ -377,5 +377,27 @@ def source_titles() -> list[tuple[str, str]]:
         rows = c.execute("SELECT source_id, title FROM sources").fetchall()
     return [(r["source_id"], r["title"] or "") for r in rows]
 
+def source_rows() -> list[tuple[str, str, str]]:
+    """(source_id, title, uri) for every source (citation book mapping)."""
+    init_db()
+    with _conn() as c:
+        rows = c.execute("SELECT source_id, title, uri FROM sources").fetchall()
+    return [(r["source_id"], r["title"] or "", r["uri"] or "") for r in rows]
+
+def question_sections() -> list[tuple[str, str]]:
+    """(book title, section) for پرسش sections of the متشابهات and
+    پاسخ‌های روشنگرانه book editions — used to map bare «پرسش N»
+    chapter sources back to their book."""
+    init_db()
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT DISTINCT s.title AS bt, c.section AS sec FROM chunks c "
+            "JOIN sources s ON s.source_id = c.source_id "
+            "WHERE (c.section LIKE 'پرسش%' OR c.section LIKE 'السؤال%') "
+            "AND (s.title LIKE '%متشابهات%' OR s.title LIKE '%پاسخ‌های روشنگرانه%' "
+            "OR s.title LIKE '%الجواب المنير%' OR s.title LIKE '%المتشابهات%')"
+        ).fetchall()
+    return [(r["bt"] or "", r["sec"] or "") for r in rows]
+
 def all_chunks() -> list[Chunk]:
     return list(iter_chunks())

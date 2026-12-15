@@ -1,0 +1,69 @@
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from app import answer
+from app.answer import _cite_label, _classify_question_uri
+from app.store import Chunk
+
+
+def _chunk(**kw):
+    base = dict(chunk_id="c1", source_id="s1", title="", author="",
+                source_type="url", uri="", page=None, section="",
+                chunk_index=0, text="متن")
+    base.update(kw)
+    return Chunk(**base)
+
+
+def main():
+    # URL classification: متشابهات vs پاسخ‌های روشنگرانه, with volumes
+    assert _classify_question_uri(
+        "https://ahmedalhasan.com/fa/d/season/question-164") == ("MOT", 4, 164)
+    assert _classify_question_uri(
+        "https://ahmedalhasan.com/fa/d/season/question-155") == ("MOT", 4, 155)
+    assert _classify_question_uri(
+        "https://ahmedalhasan.com/fa/d/season/question-155-jm") == ("CLR", 2, 155)
+    assert _classify_question_uri(
+        "https://ahmedalhasan.com/fa/d/question/question-669") == ("CLR", 7, 669)
+    assert _classify_question_uri(
+        "https://ahmedalhasan.com/fa/d/question/clear-answers-7-649") == ("CLR", 7, 649)
+    assert _classify_question_uri("https://example.com/x") is None
+
+    # citation labels must name the book, never a bare «پرسش N»
+    answer._qbook_cache = {
+        "s-mot": ("MOT", 4, 164),
+        "s-clr": ("CLR", 7, 669),
+    }
+    label = _cite_label(1, _chunk(
+        source_id="s-mot",
+        title="پرسش ۱۶۴: آیه‌ی ﴿فَلَا أُقْسِمُ بِمَوَاقِعِ النُّجُومِ﴾ .",
+        uri="https://ahmedalhasan.com/fa/d/season/question-164",
+        section="أما مواقع النجوم في السماء ففيها آية من آيات الله سبحانه "
+                "وتعالى، فالنجوم السبعة الدالة على نجمة الجدي في السماء "
+                "يمثلون آل محمد (علیهم السلام)"))
+    assert "کتاب «متشابهات (جلد چهارم)»" in label, label
+    assert "پرسش ۱۶۴" in label, label
+    assert "أما مواقع النجوم" not in label, label  # junk section dropped
+
+    label = _cite_label(2, _chunk(
+        source_id="s-clr",
+        title="پرسش ۶۶۹ ستاره‌ی مشرقی که مجوس را به عیسی هدایت کرد چه بود",
+        uri="https://ahmedalhasan.com/fa/d/question/clear-answers-7-669"))
+    assert "کتاب «پاسخ‌های روشنگرانه (جلد هفتم)»" in label, label
+    assert "پرسش ۶۶۹" in label, label
+
+    # a book chunk keeps its book title and shows its پرسش heading
+    label = _cite_label(3, _chunk(
+        source_id="s-book", title="متشابهات (جلد 4)", source_type="url",
+        uri="https://ahmedalhasan.org/fa/Library/BookContent/38",
+        section="پرسش 160: آیه‌ی «إِنَّا عَرَضْنَا الْأَمَانَةَ عَلَى "
+                "السَّمَاوَاتِ وَالْأَرْضِ وَالْجِبَالِ»"))
+    assert "کتاب «متشابهات (جلد 4)»" in label, label
+    assert "پرسش ۱۶۰" in label, label
+
+    print("CITATION TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()

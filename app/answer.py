@@ -62,16 +62,202 @@ def _is_book(ch: Chunk) -> bool:
     uri = ch.uri or ""
     return "/Library/" in uri or "/d/ledger/" in uri
 
+# --- پرسش chapter sources -> their book -----------------------------------
+# Thousands of sources are single chapters of two Q&A books and carry
+# only «پرسش N: ...» titles, so citations showed a bare «پرسش N» with
+# no book name. Owner rule: every citation must name the book. The
+# volume ranges below come from the books' own texts in the library
+# (متشابهات ج۱–۴ and پاسخ‌های روشنگرانه / الجواب المنير عبر الأثير ج۱–۷).
+_MOT_RANGES = [(1, 24, 1), (25, 68, 2), (69, 121, 3), (122, 182, 4)]
+_CLR_RANGES = [(1, 51, 1), (52, 214, 2), (215, 303, 3), (304, 402, 4),
+               (403, 521, 5), (522, 648, 6), (649, 853, 7)]
+_VOL_FA = {1: "اول", 2: "دوم", 3: "سوم", 4: "چهارم", 5: "پنجم",
+           6: "ششم", 7: "هفتم"}
+_Q_TITLE_RE = re.compile(
+    r"^\s*(?:پرسش|السؤال|سؤال|سوال)\s*[:：]?\s*([0-9۰-۹٠-٩]+)\s*[:：]?\s*(.*)$")
+_FA_DIGITS = "۰۱۲۳۴۵۶۷۸۹"
+_AR_DIGITS = "٠١٢٣٤٥٦٧٨٩"
+
+def _to_int(s: str) -> int:
+    for i, d in enumerate(_FA_DIGITS):
+        s = s.replace(d, str(i))
+    for i, d in enumerate(_AR_DIGITS):
+        s = s.replace(d, str(i))
+    return int(s)
+
+def _fa_num(n: int) -> str:
+    return "".join(_FA_DIGITS[int(d)] for d in str(n))
+
+def _vol_of(ranges, n: int):
+    for a, b, v in ranges:
+        if a <= n <= b:
+            return v
+    return None
+
+def _book_label(book: str, vol) -> str:
+    if book == "MOT":
+        return f"متشابهات (جلد {_VOL_FA[vol]})" if vol else "متشابهات"
+    return f"پاسخ‌های روشنگرانه (جلد {_VOL_FA[vol]})" if vol else "پاسخ‌های روشنگرانه"
+
+def _classify_question_uri(uri: str):
+    """(book, volume, qnum) from URL patterns, or None."""
+    u = uri or ""
+    m = re.search(r"clear[-_]answers[-_](\d+)[-_](\d+)", u)
+    if m and int(m.group(1)) <= 7:
+        return ("CLR", int(m.group(1)), int(m.group(2)))
+    m = re.search(r"/d/season/question-(\d+)-jm", u)
+    if m:
+        n = int(m.group(1))
+        return ("CLR", _vol_of(_CLR_RANGES, n), n)
+    m = re.search(r"/d/question/question-(\d+)", u)
+    if m:
+        n = int(m.group(1))
+        return ("CLR", _vol_of(_CLR_RANGES, n), n)
+    m = re.search(r"/d/season/question-(\d+)", u)
+    if m:
+        n = int(m.group(1))
+        if n <= 182:
+            return ("MOT", _vol_of(_MOT_RANGES, n), n)
+    return None
+
+def _q_tokens(s: str) -> frozenset:
+    return frozenset(re.findall(r"[\w\u0600-\u06FF]+", (s or "").lower()))
+
+_qbook_cache: dict | None = None
+
+def _question_book_index() -> dict:
+    """source_id -> (book, volume, qnum) for پرسش chapter sources.
+
+    Built once from the sources table: URL patterns first, then title
+    rules, then question-text matching against classified sources and
+    the پرسش section titles of the two books' editions."""
+    global _qbook_cache
+    if _qbook_cache is not None:
+        return _qbook_cache
+    from .store import question_sections, source_rows
+    rows = source_rows()
+    index: dict[int, list] = {}
+    out: dict[str, tuple] = {}
+
+    def add_index(book, vol, qnum, text):
+        index.setdefault(qnum, []).append((book, vol, _q_tokens(text)))
+
+    for sid, title, uri in rows:
+        c = _classify_question_uri(uri)
+        if c:
+            out[sid] = c
+            m = _Q_TITLE_RE.match(title)
+            add_index(c[0], c[1], c[2], m.group(2) if m else title)
+    for sid, title, uri in rows:
+        if sid in out:
+            continue
+        m = re.search(r"سوال\s*(\d+)\s*متشابهات", title)
+        if m:
+            n = int(m.group(1))
+            out[sid] = ("MOT", _vol_of(_MOT_RANGES, n), n)
+            add_index("MOT", out[sid][1], n, title)
+            continue
+        m = _Q_TITLE_RE.match(title)
+        if not m:
+            continue
+        n = _to_int(m.group(1))
+        if "پاسخ‌های روشنگرانه" in title or "پاسخ هاي روشنگرانه" in title \
+                or "الجواب المنير" in title or "الجواب المنیر" in title:
+            out[sid] = ("CLR", _vol_of(_CLR_RANGES, n), n)
+        elif "متشابهات" in title or "المتشابهات" in title:
+            out[sid] = ("MOT", _vol_of(_MOT_RANGES, n), n)
+        elif "/d/season/" in uri:
+            out[sid] = ("MOT", _vol_of(_MOT_RANGES, n), n) if n <= 182 \
+                else ("CLR", _vol_of(_CLR_RANGES, n), n)
+        if sid in out:
+            add_index(out[sid][0], out[sid][1], n, m.group(2))
+    # پرسش section titles from the books' own editions
+    for book_title, sec in question_sections():
+        m = _Q_TITLE_RE.match(sec)
+        if not m:
+            continue
+        n = _to_int(m.group(1))
+        if "متشابهات" in book_title or "المتشابهات" in book_title:
+            add_index("MOT", _vol_of(_MOT_RANGES, n), n, m.group(2))
+        else:
+            add_index("CLR", _vol_of(_CLR_RANGES, n), n, m.group(2))
+    for sid, title, uri in rows:
+        if sid in out:
+            continue
+        m = _Q_TITLE_RE.match(title)
+        if not m:
+            continue
+        n = _to_int(m.group(1))
+        qt = _q_tokens(m.group(2))
+        best = None
+        for book, vol, tk in index.get(n, []):
+            if not qt or not tk:
+                continue
+            j = len(qt & tk) / len(qt | tk)
+            if best is None or j > best[0]:
+                best = (j, book, vol)
+        if best and best[0] >= 0.35:
+            out[sid] = (best[1], best[2], n)
+        elif n > 182:
+            out[sid] = ("CLR", _vol_of(_CLR_RANGES, n), n)
+        else:
+            out[sid] = ("MOT", _vol_of(_MOT_RANGES, n), n)
+    _qbook_cache = out
+    return out
+
+def _question_book(ch: Chunk):
+    """(book label, qnum, question text) if ch is a پرسش chapter."""
+    info = _question_book_index().get(ch.source_id)
+    if not info:
+        return None
+    book, vol, n = info
+    m = _Q_TITLE_RE.match(_clean_title(ch.title))
+    qtext = (m.group(2).strip() if m else "")
+    if not qtext:
+        # web Q&A items carry the question itself as the title
+        qtext = _clean_title(ch.title)
+        qtext = re.sub(r"\|\s*سوال\s*\d+\s*متشابهات\s*$", "", qtext).strip()
+    if len(qtext) > 110:
+        qtext = qtext[:110].rstrip() + "…"
+    return (_book_label(book, vol), n, qtext)
+
+def _section_display(section: str, qb) -> str:
+    """Sections are shown only when they look like headings; some
+    crawled pages stored whole sentences as the section."""
+    s = re.sub(r"\s+", " ", (section or "")).strip()
+    if not s:
+        return ""
+    m = _Q_TITLE_RE.match(s)
+    if m:
+        if qb:
+            return ""  # already in the label as «پرسش N: ...»
+        n = _to_int(m.group(1))
+        text = m.group(2).strip()
+        if len(text) > 60:
+            text = text[:60].rstrip() + "…"
+        return f"پرسش {_fa_num(n)}: {text}" if text else f"پرسش {_fa_num(n)}"
+    if len(s) > 90:
+        return ""
+    return s
+
 def _cite_label(i: int, ch: Chunk) -> str:
-    title = _clean_title(ch.title)
-    bits = [f"کتاب «{title}»" if _is_book(ch) else title]
+    qb = _question_book(ch)
+    if qb:
+        book_label, qnum, qtext = qb
+        bits = [f"کتاب «{book_label}» — پرسش {_fa_num(qnum)}"]
+        if qtext:
+            bits[0] += f": {qtext}"
+    else:
+        title = _clean_title(ch.title)
+        bits = [f"کتاب «{title}»" if _is_book(ch) else title]
     if ch.author:
         bits.append(ch.author)
     loc = []
     if ch.page:
         loc.append(f"صفحه {ch.page}")
-    if ch.section:
-        loc.append(ch.section)
+    sec = _section_display(ch.section, qb)
+    if sec:
+        loc.append(sec)
     label = " — ".join(bits)
     if loc:
         label += "، " + "، ".join(loc)
