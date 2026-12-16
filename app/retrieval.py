@@ -42,6 +42,50 @@ def _is_nav_chunk(text: str) -> bool:
         return True
     return False
 
+def _is_title_toc_chunk(ch) -> bool:
+    """Book title/imprint and table-of-contents chunks of PDF books.
+
+    Title pages («إصدارات أنصار… شرائع الإسلام الجزء الأول») and TOC
+    listings (dot-leader lines, «كتاب الطهارة • كتاب الصلاة • …»)
+    match content questions by the book's title words alone, carry
+    the title boost, and were even judged as answering «حکم نماز
+    مسافر» on 2026-12-16 — the answer then quoted reversed TOC
+    text. They are not evidence for content questions. Detection is
+    feature-based (imprint markers on early pages, dot-leader
+    density, bullet listings), not page-number-only: end-of-book
+    indexes are caught by the dot-leader features too. Measured on
+    the library: ~6.5k of 284k paged chunks."""
+    page = getattr(ch, "page", None)
+    if page is None:
+        return False
+    t = ch.text or ""
+    alpha = len([c for c in t if c.isalpha()])
+    imprint = ("إصدارات" in t or "انتشارات" in t or "الطبعة" in t
+               or "www." in t or "almahdyoon" in t)
+    if page <= 3 and alpha < 300 and imprint:
+        return True
+    # a near-empty opening page is title material («فهرست 1 دستور ما
+    # قرآن … گردآوری: حسین طاهر», 49 alpha chars); content chunks
+    # run to ~1000 chars
+    if page <= 2 and alpha < 120:
+        return True
+    if page <= 3 and alpha < 260 and ("فهرست" in t or "المحتويات" in t
+                                      or "محتويات" in t):
+        return True
+    dot_ratio = t.count(".") / max(len(t), 1)
+    if dot_ratio > 0.28:
+        return True
+    lines = [l for l in t.splitlines() if l.strip()]
+    dot_lines = sum(1 for l in lines if "...." in l)
+    if dot_lines >= 2 and dot_lines / max(len(lines), 1) >= 0.5:
+        return True
+    if page <= 8 and alpha < 220 and t.count("•") >= 2:
+        return True
+    if page <= 6 and alpha < 170 and ("الجزء" in t or "جلد" in t) \
+            and ("كتاب" in t or "کتاب" in t):
+        return True
+    return False
+
 # --- FTS5 keyword search (primary; fast and light enough for Railway Free) ---
 # The FTS index lives in its own file (FTS_DB_PATH). On Railway set it to
 # /tmp/fts.db so the 0.5GB volume only holds library.db + embeddings; the
@@ -230,6 +274,30 @@ def _fts_search_ids(query: str, top_k: int = 50,
                 return f'("{t}" OR "ال{t}")' if not t.startswith("ال") else f'"{t}"'
             if len(topical) >= 2:
                 trows = _run(" AND ".join(_variants(t) for t in topical), top_k)
+                # AND of every topical token is too strict when the
+                # question names a book («حکم نماز مسافر در شرائع
+                # الإسلام»): the chapter's own chunks contain نماز+مسافر
+                # but not شرائع/الاسلام, so the full AND is empty and
+                # the OR ranking floods with chunks merely citing the
+                # book. Pair the rarest topical token with each other
+                # topical token (مسافر+نماز surfaces the chapter) and
+                # merge those pair-AND hits right after the full AND.
+                try:
+                    _dfs = {t: _token_df(conn, t, total) for t in topical}
+                    _rarest = min(topical, key=lambda t: _dfs[t])
+                    _pairs = sorted(
+                        (t for t in topical if t != _rarest),
+                        key=lambda t: _dfs[_rarest] + _dfs[t])
+                    _seen = {r[0] for r in trows}
+                    for _pt in _pairs:
+                        for r in _run(
+                                f"{_variants(_rarest)} AND {_variants(_pt)}",
+                                top_k):
+                            if r[0] not in _seen:
+                                _seen.add(r[0])
+                                trows.append(r)
+                except Exception:
+                    pass
                 if not and_only:
                     # AND of every topical token is often empty cross-lingual
                     # (a Persian question's Arabic source shares الشبهات but
@@ -495,11 +563,20 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
                if t not in _QUESTION_WORDS and 0 < df_map.get(t, 0) <= rare_cap}
     gated: list[tuple[Chunk, float]] = []
     gated_anchor: dict[str, int] = {}
+    toc_fallback: list[tuple[Chunk, float]] = []
     for cid in candidate_ids:
         if len(gated) >= top_k * 4:
             break
         ch = fetched.get(cid)
         if ch is None:
+            continue
+        # Title/TOC pages are not evidence for content questions
+        # (they match by the book's title words and once outranked
+        # the نماز مسافر chapter itself). Hold them aside; they are
+        # used only when nothing else passes the gate (a question
+        # about the book itself may legitimately need them).
+        if _is_title_toc_chunk(ch):
+            toc_fallback.append((ch, float(cand_scores.get(cid, 0.0))))
             continue
         # Memoized per chunk id: garble + token sets (the token set
         # includes ال-stripped forms — Arabic sources carry the
@@ -541,6 +618,8 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
     if anchors:
         # Anchored chunks first (stable within each group), then cut.
         gated.sort(key=lambda x: -gated_anchor.get(x[0].id, 0))
+    if not gated and toc_fallback:
+        gated = toc_fallback
     gated = gated[:top_k]
     # Title-guided injection: a book whose title names the topic
     # (شبهات وردود for a شبهات question) can hold the answer even when
@@ -560,37 +639,53 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
         compound_blocked = bool(compounds) and not any(
             parts <= set(content_tokens(ch.text)) for ch, _ in gated for parts in compounds)
         if title_q and not df0_tokens and not compound_blocked:
-            # Rank title matches by rarest-token match first (شبهات, not
-            # دعوت), then Arabic-titled sources before Persian ones for
-            # a Persian question — the cross-lingual requirement wants
-            # Arabic books searched, and Persian شبهات articles already
-            # dominate the keyword ranking.
-            rarest = min(title_q, key=lambda t: df_map.get(t, 10 ** 9)) if df_map else None
+            # Rank title matches by rarity-weighted overlap (a chapter
+            # titled «فصل پنجم: نماز مسافر» must beat books that merely
+            # share the common token نماز), then Arabic-titled sources
+            # before Persian ones for a Persian question — the
+            # cross-lingual requirement wants Arabic books searched,
+            # and Persian articles already dominate keyword ranking.
+            import math as _math
             matches = []
             for sid, title, ttoks, is_ar in _title_tokens():
                 if sid in have_sources:
                     continue
                 ov = title_q & ttoks
                 if ov:
-                    matches.append((1 if rarest in ov else 0, is_ar,
-                                    max(len(t) for t in ov), len(ov), sid))
+                    w = sum(_math.log(total / max(df_map.get(t, total), 1))
+                            for t in ov)
+                    matches.append((w, is_ar, len(ov), sid))
             matches.sort(reverse=True)
-            matches = [(m[2], m[3], m[4]) for m in matches]
             injected: list[tuple[Chunk, float]] = []
-            for _, _, sid in matches[:4]:
+            for _, _, _, sid in matches[:4]:
                 ids = source_chunk_ids(sid, limit=2500)
                 if not ids:
                     continue
                 sc = scores_for_ids(query, ids)
-                best = sorted(sc.items(), key=lambda kv: kv[1], reverse=True)[:3]
-                best = [(cid, s) for cid, s in best if s >= 0.45]
-                if not best:
+                ranked = [(cid, s) for cid, s in sorted(
+                    sc.items(), key=lambda kv: kv[1], reverse=True)
+                    if s >= 0.45][:12]
+                if not ranked:
                     continue
-                for ch in get_chunks_by_ids([cid for cid, _ in best]):
-                    if chunk_facts(ch)[2] > 0.08 or _is_nav_chunk(ch.text):
+                by_id = {c.id: c for c in get_chunks_by_ids(
+                    [cid for cid, _ in ranked])}
+                picked_here = 0
+                for cid, s in ranked:
+                    if picked_here >= 3:
+                        break
+                    ch = by_id.get(cid)
+                    if ch is None:
                         continue
-                    ch._sem = sc.get(ch.id, 0.0)
-                    injected.append((ch, float(sc.get(ch.id, 0.0))))
+                    # never inject title/TOC pages as a book's best
+                    # evidence (بيان الأحكام's title page once rode in
+                    # this way); the book's content chunks follow in
+                    # the same ranking when the title page is skipped
+                    if chunk_facts(ch)[2] > 0.08 or _is_nav_chunk(ch.text) \
+                            or _is_title_toc_chunk(ch):
+                        continue
+                    ch._sem = s
+                    injected.append((ch, float(s)))
+                    picked_here += 1
             if injected:
                 gated = gated[:1] + injected + gated[1:]
                 gated = gated[:top_k + len(injected)]

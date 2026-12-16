@@ -480,6 +480,30 @@ def _cite_label(i: int, ch: Chunk) -> str:
     # once. i=0 (related topics) carries no number at all.
     return f"[{_fa_num(i)}] {label}" if i > 0 else label
 
+# Visual-order PDF extraction reverses word-internal letter order in
+# Arabic («الإسلام» -> «اإلسالم», «المسافر» -> «املسافر», «الله» ->
+# «هللا»); garble_score does not catch it (the شرائع TOC page scored
+# 0.05). Two or more reversed markers mark a sentence as unreadable.
+_REVERSED_STEMS = ("املسا", "املسج", "املهد", "املنك", "املؤم",
+                   "امللك", "املاء", "املعر", "املصل", "املسل",
+                   "املشر", "املق", "املح", "املد", "املو")
+
+def _is_reversed_text(s: str) -> bool:
+    import unicodedata as _ud
+    marks = 0
+    for raw in (s or "").split():
+        t = _ud.normalize("NFKC", raw).strip("،.:؛؟()«»•|").replace("ـ", "")
+        if not t:
+            continue
+        if t == "هللا" or t.startswith(("اإ", "اأ")):
+            marks += 1
+        elif t.startswith(_REVERSED_STEMS) or (
+                len(t) > 1 and t[1:].startswith(_REVERSED_STEMS)):
+            marks += 1
+        if marks >= 2:
+            return True
+    return False
+
 def _evidence_quote(query: str, ch: Chunk, max_chars: int = 280) -> str:
     from .ingest import garble_score
     q = set(content_tokens(query))
@@ -497,6 +521,8 @@ def _evidence_quote(query: str, ch: Chunk, max_chars: int = 280) -> str:
     for s in split_sentences(ch.text):
         if _is_nav_junk(s):
             continue  # site-menu boilerplate is never evidence
+        if _is_reversed_text(s):
+            continue  # word-reversed extraction is never evidence
         sc = len(q & set(content_tokens(s)))
         if sc > fallback_score:
             fallback, fallback_score = s, sc
@@ -506,10 +532,19 @@ def _evidence_quote(query: str, ch: Chunk, max_chars: int = 280) -> str:
             continue
         if sc > best_score:
             best, best_score = s, sc
-    # never fall back to raw nav boilerplate as "evidence": a chunk
-    # whose every sentence is menu junk quotes as empty instead
-    q_text = best or fallback or ("" if _is_nav_junk(ch.text)
-                                  else ch.text[:max_chars])
+    # never fall back to raw nav boilerplate or garbled/reversed text
+    # as "evidence": a chunk with no readable sentence quotes as
+    # empty instead (the شرائع TOC page once quoted its reversed
+    # listing verbatim through this fallback)
+    if best:
+        q_text = best
+    elif fallback and garble_score(fallback) <= 0.08:
+        q_text = fallback
+    elif _is_nav_junk(ch.text) or _is_reversed_text(ch.text) \
+            or garble_score(ch.text) > 0.08:
+        q_text = ""
+    else:
+        q_text = ch.text[:max_chars]
     # Fold presentation-form glyphs to standard letters for display
     # (faithful text, readable script).
     import unicodedata as _ud
@@ -603,6 +638,8 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
             return False
         if _is_nav_junk(s):
             return False
+        if _is_reversed_text(s):
+            return False  # word-reversed extraction (اإلسالم، املسافر…)
         # visual-order (word-reversed) sentences: end with a
         # preposition/conjunction or start with a finite verb
         import unicodedata as _ud2
@@ -896,6 +933,7 @@ def _judge_pool(query: str, understanding: dict | None,
                 "برای هر متن نمره بده: ۳ یعنی مستقیم جواب همین سؤال است؛ ۲ یعنی بخش مهمی از جواب را دارد؛ "
                 "۱ یعنی فقط اشاره گذرا یا موضوع نزدیک است ولی جواب سؤال نیست؛ ۰ یعنی نامرتبط است. "
                 "متنی که درباره موضوع دیگری حرف می‌زند، حتی اگر کلمه‌ای از سؤال در آن باشد، نمره ۰ یا ۱ می‌گیرد. "
+                "صفحه عنوان، مشخصات چاپ یا فهرست مطالب یک کتاب پاسخ هیچ سؤال محتوایی نیست و نمره ۰ یا ۱ می‌گیرد، حتی اگر نام کتاب با سؤال یکی باشد. "
                 'فقط JSON برگردان: [{"i":1,"s":3},{"i":2,"s":0}]', 300,
                 timeout=18.0, retries=1)
             out: dict[int, int] = {}
@@ -1498,7 +1536,10 @@ _RETRIEVAL_SEM = _threading.Semaphore(1)
 # v3: Persian ahmedalhasan.com header/download chunks («پرونده ای
 # برای پخش موجود نیست», «دانلود PDF ... فهرست مطالب») filtered
 # from selection and evidence, 2026-12-16.
-_ANSWER_LOGIC_VERSION = 3
+# v4: book title/TOC chunks excluded from evidence (شرائع title
+# pages once answered «حکم نماز مسافر» with reversed TOC text),
+# anchor-pair FTS retrieval, reversed-text quote guard, 2026-12-16.
+_ANSWER_LOGIC_VERSION = 4
 
 def _cache_key(query: str, mode: str) -> str:
     import hashlib
@@ -1634,6 +1675,14 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
             merged.append((ch, sc))
     pool = _diversify(merged, limit=32 if deep else 20,
                       per_source=3 if deep else 2, pinned=len(book_hits))
+    # Title/TOC pages must not reach the judge when real content is
+    # in the pool: judged on their book title alone they once beat
+    # the نماز مسافر chapter itself (2026-12-16). Retrieval already
+    # holds them back; this is the second line of defence.
+    from .retrieval import _is_title_toc_chunk
+    _non_toc = [(ch, sc) for ch, sc in pool if not _is_title_toc_chunk(ch)]
+    if len(_non_toc) >= 3:
+        pool = _non_toc
     # 3) Read the candidates and keep only the ones that actually answer
     #    this question. Judging unavailable -> retrieval order with the
     #    asked topic's anchor words leading.
@@ -1648,7 +1697,12 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
             return _done({"answer": NOT_FOUND, "hits": [], "related": related,
                           "found": False})
     else:
-        hits = pool[:24 if deep else 8]
+        # Wider than the judged top-8: without judge scores the
+        # anchor weighting and the extractive picker rank chunks and
+        # sentences themselves, and pointer-topic chunks carrying
+        # foreign-query semantic scores can push the answering
+        # chapter below rank 8 (نماز مسافر chapter, 2026-12-16).
+        hits = pool[:24 if deep else 12]
         if anchors:
             # Weight anchors by rarity inside the pool: قرآن appears in
             # nearly every candidate and must not outweigh زیتون, the

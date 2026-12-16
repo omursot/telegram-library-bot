@@ -196,6 +196,43 @@ def main():
     q = _evidence_quote("مدة حكم السفياني", ar_nav)
     assert "انتقل" not in q and "الصفحة الرئيسية" not in q, q
 
+    # Book title/TOC pages are not evidence for content questions:
+    # on 2026-12-16 «حکم نماز مسافر در شرائع الإسلام چیست؟» was
+    # answered from شرائع ج1 p.1 and ج2 p.5 (title/TOC), quoting
+    # reversed TOC text («اإلسالم شرائع…»), while the نماز مسافر
+    # chapter itself never surfaced.
+    from app.retrieval import _is_title_toc_chunk, search
+    from app.answer import _is_reversed_text
+    for cid in ("6cfdfc1b6bbd88bf",   # شرائع ج1 p.1 imprint/title
+                "15f73e3c4c83bcd9",   # شرائع ج1 p.5 TOC bullets
+                "8705af00cee09d10",   # شرائع ج2 p.5 reversed TOC
+                "847d15034e0b8421",   # شرايع فارسی p.5 dot-leader TOC
+                "c16bebf0ec7ebcfa",   # شرايع فارسی p.10 TOC
+                "1edd5edfd3ccc111"):  # دستور ما قرآن p.1 title
+        c = get_chunk(cid)
+        assert c is not None and _is_title_toc_chunk(c), cid
+    for cid in ("d29ccf64d4357086",   # شرايع فارسی p.177 ruling text
+                "12255d36e755d6e9",   # شرائع ج1 p.73 ruling text
+                "578c2b19a3461ce6"):  # p.3 intro prose
+        c = get_chunk(cid)
+        assert c is not None and not _is_title_toc_chunk(c), cid
+    toc = get_chunk("8705af00cee09d10")
+    assert _is_reversed_text(toc.text)
+    assert not _is_reversed_text(
+        "قال الإمام المهدي عليه السلام إن الصلاة عمود الدين")
+    assert not _is_reversed_text("نماز را کامل بخواند و عامل به آن باشد")
+    q = _evidence_quote("حکم نماز مسافر در شرائع الإسلام چیست؟", toc)
+    assert q == "", q  # reversed TOC text is never quoted
+    # the نماز مسافر ruling chapter surfaces in retrieval and no
+    # title/TOC chunk rides along in the results
+    hits = search("حکم نماز مسافر در شرائع الإسلام چیست؟", 24)
+    hit_ids = [c.id for c, _ in hits]
+    assert "d29ccf64d4357086" in hit_ids, hit_ids
+    assert not any(_is_title_toc_chunk(c) for c, _ in hits), hit_ids
+    q = _evidence_quote("حکم نماز مسافر در شرائع الإسلام چیست؟",
+                        get_chunk("d29ccf64d4357086"))
+    assert "مسافر" in q and "نماز" in q, q
+
     print("CITATION TESTS PASSED")
 
 

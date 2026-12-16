@@ -348,9 +348,13 @@ def _ranked_ids(query: str) -> list[tuple[str, float]]:
 
 def _degenerate(text: str) -> bool:
     # near-empty or extraction-damaged chunks can score spuriously high;
-    # they are never usable evidence
+    # they are never usable evidence. The garble bound matches the
+    # retrieval gate (0.08): at 0.05 this filter silently dropped
+    # bilingual chapter chunks (Arabic section + Persian body, garble
+    # 0.05-0.07) from semantic candidates — the نماز مسافر chapter's
+    # شرط چهارم chunk (semantic rank 35) never reached the gate.
     from .ingest import garble_score
-    return len([c for c in text if c.isalpha()]) < 30 or garble_score(text) > 0.05
+    return len([c for c in text if c.isalpha()]) < 30 or garble_score(text) > 0.08
 
 _degenerate_memo: dict[str, bool] = {}
 
