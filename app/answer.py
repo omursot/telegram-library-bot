@@ -4,7 +4,7 @@ from urllib.parse import unquote as _unquote
 
 from .chunking import split_sentences
 from .normalize import content_tokens
-from .retrieval import search, search_many
+from .retrieval import _is_nav_chunk, _is_title_toc_chunk, search, search_many
 from .store import Chunk
 
 NOT_FOUND = "در منابع موجود پاسخی برای این سؤال پیدا نشد. اگر منبع دیگری داری، آن را اضافه کن تا از روی همان جواب بدهم."
@@ -442,7 +442,10 @@ def _section_display(section: str, qb) -> str:
         return ""
     return s
 
-def _cite_label(i: int, ch: Chunk) -> str:
+def _cite_label(i: int, ch: Chunk, pages: tuple[int, int] | None = None) -> str:
+    # `pages` = (first, last) page covered by a merged multi-chunk
+    # passage; the citation then names the whole range so it stays
+    # exact for the fuller text actually shown.
     qb = _question_book(ch)
     cb = None if qb else _chapter_book(ch)
     if qb:
@@ -464,7 +467,9 @@ def _cite_label(i: int, ch: Chunk) -> str:
     if ch.author:
         bits.append(ch.author)
     loc = []
-    if ch.page:
+    if pages and pages[0] and pages[1] and pages[1] > pages[0]:
+        loc.append(f"صفحه {_fa_num(pages[0])} تا {_fa_num(pages[1])}")
+    elif ch.page:
         loc.append(f"صفحه {_fa_num(ch.page)}")
     sec = _section_display(ch.section, qb)
     if sec and cb and sec in cb[1]:
@@ -1528,6 +1533,296 @@ def display_clean(text: str) -> str:
             out.append(ch)
     return re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
 
+# --- fuller source passages -------------------------------------------------
+# A stored chunk is at most ~950 chars and never crosses a page, so a
+# source shown as one chunk reads as a fragment: it starts mid-argument
+# (the chunker's 160-char overlap tail) and stops at the page edge.
+# The owner asked for fuller source texts (2026-12-17): each cited
+# source now shows the cited chunk merged with its reading-order
+# neighbors into one continuous passage, trimmed at sentence
+# boundaries, with the cited sentence marked.
+_PASSAGE_CAP = 5200        # chars per source passage
+_PASSAGE_NEIGHBORS = 6     # chunks considered on each side
+_PASSAGE_CACHE: dict[str, dict] = {}
+
+
+def _is_furniture_sentence(s: str) -> bool:
+    """Running heads / dot-leader lines / imprint lines that PDF page
+    chunks carry at their edges («178 ......... انتشارات انصار امام
+    مهدی», «کتاب نماز ............»). Not passage text."""
+    t = (s or "").strip()
+    if not t:
+        return True
+    dots = t.count(".") + t.count("…") + t.count("·")
+    if dots / max(len(t), 1) > 0.30:
+        return True
+    if re.match(r"^\d{1,4}\s*[.…·]{2,}", t):
+        return True
+    if len(t) < 140 and ("انتشارات انصار" in t or "إصدارات أنصار" in t
+                         or "اصدارات انصار" in t):
+        return True
+    return False
+
+
+_IMPRINT_RE = re.compile(
+    r"(انتشارات انصار(?: امام مهدی)?|إصدارات أنصار(?: الإمام المهدي)?"
+    r"|اصدارات انصار(?: الامام المهدي)?|إصدارات انصار(?: الامام المهدي)?)")
+
+def _strip_imprint_prefix(s: str) -> str:
+    """Cut a running-head imprint («… انتشارات انصار امام مهدی ـ …»)
+    glued onto the front of a real sentence, keeping the sentence."""
+    m = _IMPRINT_RE.search(s)
+    if not m or m.start() > 40:
+        return s
+    rest = s[m.end():].lstrip(" ـ-–—:،.")
+    return rest if len([c for c in rest if c.isalpha()]) >= 25 else ""
+
+def _passage_sentences(ch: Chunk) -> list[str]:
+    """A chunk's display sentences with page furniture and TOC tails
+    removed (the cited chunk's own sentences are never dropped by the
+    nav/TOC chunk gates — those gates apply to neighbors only)."""
+    text = _strip_toc_tail(display_clean(ch.text))
+    out = []
+    for s in split_sentences(text):
+        s = _strip_imprint_prefix(s)
+        if s and not _is_furniture_sentence(s):
+            out.append(s)
+    return out
+
+
+def _is_fragment_head(s: str) -> bool:
+    """A sentence that is really the tail of the previous page's last
+    sentence: it opens with a one-letter fragment («ی که…», «ر دهند…»)."""
+    toks = (s or "").split()
+    if not toks:
+        return True
+    return len(toks[0].strip("،.:؛؟!«»()ـ")) <= 1
+
+
+def _sent_key(s: str) -> str:
+    from .normalize import normalize
+    return re.sub(r"\s+", " ", normalize(s)).strip(" .،؛:؟!«»()")
+
+
+def _join_sentence_lists(base: list[str], extra: list[str],
+                         extra_first: bool) -> list[str]:
+    """Merge two consecutive chunks' sentence lists, dropping the
+    chunker's overlap: the next chunk repeats the previous chunk's
+    last ~160 chars (whole sentences and/or a mid-word fragment)."""
+    if not extra:
+        return base
+    if not base:
+        return list(extra)
+    head, tail = (extra, base) if extra_first else (base, extra)
+    # drop tail sentences already present at the end of head
+    drop = 0
+    for k in range(min(3, len(head), len(tail)), 0, -1):
+        hk = [_sent_key(s) for s in head[-k:]]
+        tk = [_sent_key(s) for s in tail[:k]]
+        if all(a == b or a in b or b in a for a, b in zip(hk, tk)):
+            # a fuller tail sentence replaces its truncated head twin
+            for j in range(k):
+                if len(tail[j]) > len(head[-k + j]):
+                    head[-k + j] = tail[j]
+            drop = k
+            break
+    if not drop and tail:
+        # a lone overlap fragment: the next chunk's first "sentence"
+        # is the tail end of the previous chunk's last sentence
+        fk = _sent_key(tail[0])
+        if fk and fk in _sent_key(head[-1]):
+            drop = 1
+        elif _sent_key(head[-1]) and _sent_key(head[-1]) in fk:
+            head[-1] = tail[0]
+            drop = 1
+    return head + tail[drop:]
+
+
+def _merged_sentences(ch: Chunk) -> dict:
+    """Cited chunk + reading-order neighbors as one sentence list.
+
+    Neighbors that are site-navigation headers or book title/TOC
+    chunks are skipped (they are not passage text); expansion
+    alternates next/previous until the cap is reached. Cached per
+    chunk: the library is immutable within a process."""
+    cached = _PASSAGE_CACHE.get(ch.chunk_id)
+    if cached is not None:
+        return cached
+    from .store import get_chunks_range
+    lo = ch.chunk_index - _PASSAGE_NEIGHBORS
+    hi = ch.chunk_index + _PASSAGE_NEIGHBORS
+    try:
+        window = get_chunks_range(ch.source_id, lo, hi)
+    except Exception:
+        window = [ch]
+    by_idx = {c.chunk_index: c for c in window}
+    by_idx.setdefault(ch.chunk_index, ch)
+
+    def _usable(c: Chunk) -> bool:
+        return c.chunk_id == ch.chunk_id or not (
+            _is_nav_chunk(c.text) or _is_title_toc_chunk(c))
+
+    sents = _passage_sentences(ch)
+    cited = (0, len(sents))  # sentence range of the cited chunk
+    pages = [ch.page] if ch.page else []
+    lo_i = hi_i = ch.chunk_index
+    total = sum(len(s) + 1 for s in sents)
+    step = 1
+    while total < _PASSAGE_CAP and step <= _PASSAGE_NEIGHBORS:
+        grew = False
+        for idx, first in ((ch.chunk_index + step, False),
+                           (ch.chunk_index - step, True)):
+            c = by_idx.get(idx)
+            if c is None or not _usable(c):
+                continue
+            cs = _passage_sentences(c)
+            if not cs:
+                continue
+            before = len(sents)
+            sents = _join_sentence_lists(sents, cs, first)
+            added = len(sents) - before
+            if first:
+                cited = (cited[0] + added, cited[1] + added)
+                lo_i = idx
+            else:
+                hi_i = idx
+            if c.page:
+                pages.append(c.page)
+            total = sum(len(s) + 1 for s in sents)
+            grew = True
+            if total >= _PASSAGE_CAP:
+                break
+        if not grew and step > 1:
+            break
+        step += 1
+    # a passage must not open with the tail of a sentence whose
+    # beginning lies outside the window («ی که آنجاست نمازش تمام
+    # است…»): drop leading fragment sentences (never cited ones)
+    while cited[0] > 0 and sents and _is_fragment_head(sents[0]):
+        sents.pop(0)
+        cited = (cited[0] - 1, cited[1] - 1)
+    # trim to the cap at sentence boundaries, farthest from the
+    # cited chunk first; cited sentences are never dropped
+    while sents and sum(len(s) + 1 for s in sents) > _PASSAGE_CAP:
+        head_room = cited[0]
+        tail_room = len(sents) - cited[1]
+        if tail_room >= head_room and tail_room > 0:
+            sents.pop()
+        elif head_room > 0:
+            sents.pop(0)
+            cited = (cited[0] - 1, cited[1] - 1)
+        else:
+            break
+    while cited[0] > 0 and sents and _is_fragment_head(sents[0]):
+        sents.pop(0)
+        cited = (cited[0] - 1, cited[1] - 1)
+    out = {
+        "sentences": sents,
+        "cited": cited,
+        "pages": (min(pages), max(pages)) if pages else None,
+        "lo_idx": lo_i,
+        "hi_idx": hi_i,
+    }
+    if len(_PASSAGE_CACHE) > 512:
+        _PASSAGE_CACHE.clear()
+    _PASSAGE_CACHE[ch.chunk_id] = out
+    return out
+
+
+def merged_passage(ch: Chunk, quote: str = "") -> dict:
+    """The fuller source passage for display: merged text, page range,
+    and the evidence sentence's span (for highlighting) when found."""
+    m = _merged_sentences(ch)
+    sents = m["sentences"] or _passage_sentences(ch) or [display_clean(ch.text)]
+    text = " ".join(sents)
+    mark = None
+    mark_text = ""
+    if quote:
+        qk = _sent_key(quote)
+        if qk:
+            pos = 0
+            for s in sents:
+                sk = _sent_key(s)
+                if sk and (sk == qk or qk in sk or sk in qk):
+                    mark = (pos, pos + len(s))
+                    mark_text = s
+                    break
+                pos += len(s) + 1
+    return {"text": text, "pages": m["pages"], "mark": mark,
+            "mark_text": mark_text, "lo_idx": m["lo_idx"],
+            "hi_idx": m["hi_idx"]}
+
+
+def _wrap_mark(text: str, mark) -> str:
+    """Plain-text highlight (Telegram): the cited sentence in «»."""
+    if not mark:
+        return text
+    s, e = mark
+    if 0 <= s < e <= len(text):
+        return text[:s] + "«" + text[s:e] + "»" + text[e:]
+    return text
+
+
+def _sentence_excerpt(text: str, cap: int = 300) -> str:
+    """Opening sentences of a text up to `cap` chars — never cut
+    mid-sentence (the old [:260] excerpts ended mid-word)."""
+    out = []
+    total = 0
+    for s in split_sentences(text):
+        if out and total + len(s) + 1 > cap:
+            break
+        out.append(s)
+        total += len(s) + 1
+    return " ".join(out) if out else (text or "")[:cap]
+
+
+def _passage_translation_key(ch: Chunk, passage: dict) -> str:
+    import hashlib
+    digest = hashlib.sha256(passage["text"].encode()).hexdigest()[:16]
+    return (f"passage:{ch.source_id}:{passage['lo_idx']}-{passage['hi_idx']}"
+            f":{digest}")
+
+
+def _translate_passage(ch: Chunk, passage: dict) -> str | None:
+    """Fluent Persian translation of a merged Arabic passage, cached
+    by passage identity+content (a logic change that alters the
+    merge re-translates instead of replaying a stale text)."""
+    from .store import get_translation_by_key, save_translation_by_key
+    key = _passage_translation_key(ch, passage)
+    cached = get_translation_by_key(key)
+    if cached:
+        return cached
+    try:
+        client, model = _llm_client()
+        if client is None:
+            return None
+        text = _llm_chat(
+            client, model,
+            "تو مترجم عربی به فارسی هستی.",
+            "این متن عربی را به فارسی سلیس و روان ترجمه کن؛ ترجمه طبیعی و روان باشد، "
+            "نه کلمه‌به‌کلمه و خشک، ولی معنا دقیقاً حفظ شود و چیزی اضافه یا کم نشود. "
+            "فقط ترجمه را بنویس:\n\n" + passage["text"][:6000], 3200,
+            timeout=30.0, retries=1, retry_timeouts=False)
+        if text:
+            save_translation_by_key(key, text)
+            return text
+    except Exception as e:
+        print(f"passage translate failed: {e}", flush=True)
+    return None
+
+
+def translate_passages(items: list[tuple[Chunk, dict]]) -> dict[str, str | None]:
+    """Merged-passage translations for the Arabic sources among
+    `items`, fetched concurrently like translate_many."""
+    todo = [(ch, p) for ch, p in items if _chunk_lang(ch) == "ar"]
+    if not todo:
+        return {}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(8, len(todo))) as ex:
+        results = list(ex.map(lambda cp: _translate_passage(*cp), todo))
+    return {ch.chunk_id: tr for (ch, _), tr in zip(todo, results)}
+
+
 def compose_answer_text(query: str, result: dict) -> str:
     """Full plain-text rendering: the complete answer first, then a
     separate sources section with each source's full text, then
@@ -1537,27 +1832,32 @@ def compose_answer_text(query: str, result: dict) -> str:
     related = result.get("related") or []
     import time as _time
     _tt0 = _time.perf_counter()
-    translations = translate_many([ch for ch, _ in hits] + [ch for ch, _ in related])
+    passages = {ch.chunk_id: merged_passage(ch, _evidence_quote(query, ch))
+                for ch, _ in hits}
+    translations = translate_passages(
+        [(ch, passages[ch.chunk_id]) for ch, _ in hits])
+    rel_translations = translate_many([ch for ch, _ in related])
     print(f"timing compose translate={_time.perf_counter() - _tt0:.2f}s", flush=True)
     if hits:
         parts.append("📚 منابع")
         for i, (ch, _) in enumerate(hits, start=1):
-            label = _cite_label(i, ch).splitlines()[0]
-            if _chunk_lang(ch) == "ar":
-                tr = translations.get(ch.chunk_id)
-                if tr:
-                    parts.append(f"{label}\nمتن کامل منبع (ترجمه فارسی):\n{tr}")
-                    continue
-            parts.append(f"{label}\nمتن کامل منبع:\n{display_clean(ch.text)}")
+            p = passages[ch.chunk_id]
+            label = _cite_label(i, ch, pages=p["pages"]).splitlines()[0]
+            tr = translations.get(ch.chunk_id) if _chunk_lang(ch) == "ar" else None
+            if tr:
+                parts.append(f"{label}\nمتن کامل منبع (ترجمه فارسی):\n{tr}")
+            else:
+                body = _wrap_mark(p["text"], p["mark"])
+                parts.append(f"{label}\nمتن کامل منبع:\n{body}")
     if related:
         parts.append("🔗 موضوع‌های نزدیک به سؤال شما")
         for ch, _ in related:
             label = _cite_label(0, ch).splitlines()[0].strip()
             if _chunk_lang(ch) == "ar":
-                tr = translations.get(ch.chunk_id)
-                excerpt = (tr or display_clean(ch.text))[:260].replace("\n", " ")
+                tr = rel_translations.get(ch.chunk_id)
+                excerpt = _sentence_excerpt(tr or display_clean(ch.text))
             else:
-                excerpt = display_clean(ch.text)[:260].replace("\n", " ")
+                excerpt = _sentence_excerpt(display_clean(ch.text))
             parts.append(f"• {label}\n{excerpt}…")
     return "\n\n".join(parts)
 
@@ -1584,7 +1884,13 @@ _RETRIEVAL_SEM = _threading.Semaphore(1)
 # extractive cited answer (never a refusal); judge prompt scores
 # ruling chapters on their content sentences, TOC tails stripped
 # from focused text (نماز مسافر refusal, 2026-12-16).
-_ANSWER_LOGIC_VERSION = 5
+# v6: sources show fuller merged passages (cited chunk + reading-
+# order neighbors, sentence-boundary trimmed, page-range citations,
+# cited sentence marked) instead of a single ~950-char chunk,
+# 2026-12-17. Cached answers store only chunk ids and passages are
+# rebuilt at render time, but the bump also drops answers composed
+# under the old source selection.
+_ANSWER_LOGIC_VERSION = 6
 
 def _cache_key(query: str, mode: str) -> str:
     import hashlib

@@ -19,7 +19,8 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .answer import (NOT_FOUND, _chunk_lang, _cite_label, _evidence_quote,
-                     answer_question, display_clean, translate_many)
+                     answer_question, display_clean, merged_passage,
+                     translate_passages)
 from .store import get_chunk, log_qa
 
 app = FastAPI(title="Library Q&A", docs_url=None, redoc_url=None)
@@ -81,18 +82,27 @@ def _run_job(job_id: str, question: str, mode: str):
         body = result["answer"]
         related_hits = result.get("related") or []
         _tt0 = _time.perf_counter()
-        translations = translate_many(
-            [ch for ch, _ in hits] + [ch for ch, _ in related_hits])
+        passages = {ch.chunk_id: merged_passage(ch, _evidence_quote(question, ch))
+                    for ch, _ in hits + related_hits}
+        translations = translate_passages(
+            [(ch, passages[ch.chunk_id]) for ch, _ in hits + related_hits])
         print(f"timing job={job_id[:8]} mode={mode} answer={_t_ans:.2f}s "
               f"translate={_time.perf_counter() - _tt0:.2f}s "
               f"total={_time.perf_counter() - _tj0:.2f}s", flush=True)
         def _src(i, ch):
+            p = passages[ch.chunk_id]
             d = {
                 "n": i,
-                "label": _cite_label(i, ch).split("\n")[0],
+                "label": _cite_label(i, ch, pages=p["pages"]).split("\n")[0],
                 "quote": display_clean(_evidence_quote(question, ch)),
                 "chunk_id": ch.chunk_id,
                 "lang": _chunk_lang(ch),
+                # fuller source text: cited chunk merged with its
+                # reading-order neighbors, sentence-boundary trimmed;
+                # mark locates the cited sentence inside it
+                "text": p["text"],
+                "mark": list(p["mark"]) if p["mark"] else None,
+                "mark_text": p["mark_text"],
             }
             if d["lang"] == "ar":
                 tr = translations.get(ch.chunk_id)
@@ -213,4 +223,6 @@ def chunk(chunk_id: str):
     ch = get_chunk(chunk_id)
     if not ch:
         raise HTTPException(status_code=404, detail="یافت نشد.")
-    return {"label": _cite_label(0, ch).split("\n")[0], "text": display_clean(ch.text)}
+    p = merged_passage(ch)
+    return {"label": _cite_label(0, ch, pages=p["pages"]).split("\n")[0],
+            "text": p["text"]}

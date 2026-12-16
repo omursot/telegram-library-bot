@@ -131,20 +131,30 @@ def _to_chunk(row: sqlite3.Row) -> Chunk:
     )
 
 def get_translation(chunk_id: str) -> str | None:
+    return get_translation_by_key(chunk_id)
+
+def save_translation(chunk_id: str, fa_text: str):
+    save_translation_by_key(chunk_id, fa_text)
+
+def get_translation_by_key(key: str) -> str | None:
+    """Translation cache by arbitrary key: a chunk_id for single-chunk
+    translations, or a synthetic "passage:..." key for merged
+    multi-chunk passages (the table's key column is TEXT, so both
+    live side by side)."""
     try:
         with _conn() as c:
             c.execute("CREATE TABLE IF NOT EXISTS translations (chunk_id TEXT PRIMARY KEY, fa_text TEXT)")
-            row = c.execute("SELECT fa_text FROM translations WHERE chunk_id=?", (chunk_id,)).fetchone()
+            row = c.execute("SELECT fa_text FROM translations WHERE chunk_id=?", (key,)).fetchone()
             return row[0] if row else None
     except Exception:
         return None
 
-def save_translation(chunk_id: str, fa_text: str):
+def save_translation_by_key(key: str, fa_text: str):
     try:
         with _conn() as c:
             c.execute("CREATE TABLE IF NOT EXISTS translations (chunk_id TEXT PRIMARY KEY, fa_text TEXT)")
             c.execute("INSERT OR REPLACE INTO translations (chunk_id, fa_text) VALUES (?,?)",
-                      (chunk_id, fa_text))
+                      (key, fa_text))
     except Exception:
         pass
 
@@ -386,6 +396,18 @@ def source_chunks(source_id: str, limit: int | None = None) -> list[Chunk]:
     order = "ORDER BY c.chunk_index" + (f" LIMIT {int(limit)}" if limit else "")
     with _conn() as c:
         rows = c.execute(_select_sql("WHERE c.source_id=?", order), (source_id,)).fetchall()
+    return [_to_chunk(r) for r in rows]
+
+def get_chunks_range(source_id: str, lo_idx: int, hi_idx: int) -> list[Chunk]:
+    """Chunks of one source with lo_idx <= chunk_index <= hi_idx, in
+    reading order — the neighbor window a merged source passage is
+    built from."""
+    init_db()
+    with _conn() as c:
+        rows = c.execute(
+            _select_sql("WHERE c.source_id=? AND c.chunk_index BETWEEN ? AND ?",
+                        "ORDER BY c.chunk_index"),
+            (source_id, int(lo_idx), int(hi_idx))).fetchall()
     return [_to_chunk(r) for r in rows]
 
 def iter_source_chunks(source_id: str, batch: int = 500):

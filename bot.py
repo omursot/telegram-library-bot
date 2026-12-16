@@ -22,7 +22,8 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 from app import access
-from app.answer import answer_question, compose_answer_text
+from app.answer import (_cite_label, _evidence_quote, _wrap_mark,
+                        answer_question, compose_answer_text, merged_passage)
 from app.ingest import ingest_file, ingest_url
 from app.store import get_chunk, get_mode, list_sources, log_qa, recent_qa, set_mode
 
@@ -312,8 +313,8 @@ async def _answer_and_send(message, uid: int, q: str, mode: str):
         callback_data=f"re:{other}")])
     keyboard = InlineKeyboardMarkup(rows)
     text = f"{MODE_LABEL[mode]}\n" + text
-    for i in range(0, len(text), 4000):
-        await message.reply_text(text[i:i + 4000], reply_markup=keyboard if i == 0 else None)
+    for i, part in enumerate(_split_message(text)):
+        await message.reply_text(part, reply_markup=keyboard if i == 0 else None)
 
 async def handle_question(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if _chat_type(update) != "private":
@@ -336,6 +337,26 @@ async def reanswer(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.message.reply_text(f"{MODE_LABEL[mode]} فعال شد؛ سؤالت را بپرس."); return
     await _answer_and_send(q.message, q.from_user.id, last, mode)
 
+def _split_message(text: str, limit: int = 4000) -> list[str]:
+    """Split a long message at paragraph/sentence boundaries instead
+    of cutting mid-word every 4000 chars (Telegram's cap)."""
+    parts = []
+    rest = text
+    while len(rest) > limit:
+        cut = rest.rfind("\n\n", 0, limit)
+        if cut < limit // 2:
+            cut = rest.rfind(". ", 0, limit)
+        if cut < limit // 2:
+            cut = rest.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        parts.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    if rest:
+        parts.append(rest)
+    return parts
+
+
 async def full_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
@@ -348,8 +369,12 @@ async def full_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ch = get_chunk(ids[idx])
     if not ch:
         await q.message.reply_text("پیدا نشد."); return
-    head = f"{ch.title}" + (f"، صفحه {ch.page}" if ch.page else "") + (f"، {ch.section}" if ch.section else "")
-    await q.message.reply_text(head + "\n\n" + ch.text[:3800])
+    last_q = LAST_Q.get(q.from_user.id, "")
+    p = merged_passage(ch, _evidence_quote(last_q, ch) if last_q else "")
+    head = _cite_label(idx + 1, ch, pages=p["pages"]).splitlines()[0]
+    body = _wrap_mark(p["text"], p["mark"])
+    for part in _split_message(head + "\n\n" + body):
+        await q.message.reply_text(part)
 
 def _start_web():
     """Serve the public Q&A web app in the same process when the host

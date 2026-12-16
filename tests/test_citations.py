@@ -233,6 +233,87 @@ def main():
                         get_chunk("d29ccf64d4357086"))
     assert "مسافر" in q and "نماز" in q, q
 
+    # --- fuller merged source passages (2026-12-17) -------------------
+    from app import store as _store
+    from app.answer import _sentence_excerpt, merged_passage
+    from app.store import get_chunk
+
+    def _mk(cid, idx, page, text):
+        return Chunk(chunk_id=cid, source_id="s-pass", title="کتاب تست",
+                     author="", source_type="pdf", uri="", page=page,
+                     section="", chunk_index=idx, text=text)
+
+    s_a = "نماز مسافر در سفر شکسته است. شرط اول قصد سفر است."
+    s_b = "شرط دوم پیمودن مسافت شرعی است. شرط سوم آن است که سفر برای کار حرام نباشد."
+    s_c = ("اگر مسافر به طور اتفاقی نماز را شکسته بخواند نمازش صحیح است. "
+           "در حائر نیز حق انتخاب دارد.")
+    s_d = "مسئله بعدی درباره نماز در وطن است. وطن جایی است که انسان در آن سکونت دارد."
+    s_e = "پایان فصل نماز مسافر است. فصل بعدی درباره روزه است."
+    pchunks = [
+        _mk("p0", 0, 10, "پرونده ای برای پخش موجود نیست. 00:00 کتاب تست | جوانان احمد الحسن خانه سخنرانی ها"),
+        _mk("p1", 1, 10, s_a + " " + s_b),
+        # chunker overlap: repeats the previous chunk's tail sentences
+        _mk("p2", 2, 10, "مسافت شرعی است. شرط سوم آن است که سفر برای کار حرام نباشد. " + s_c),
+        _mk("p3", 3, 11, "11 ......... انتشارات انصار امام مهدی ـ کتاب تست " + s_d),
+        _mk("p4", 4, 11, s_e),
+    ]
+    _orig_range = _store.get_chunks_range
+    _store.get_chunks_range = lambda sid, lo, hi: [
+        c for c in pchunks if lo <= c.chunk_index <= hi]
+    try:
+        p = merged_passage(
+            pchunks[2],
+            "اگر مسافر به طور اتفاقی نماز را شکسته بخواند نمازش صحیح است.")
+    finally:
+        _store.get_chunks_range = _orig_range
+    assert "پرونده ای برای پخش" not in p["text"], p["text"][:200]  # nav neighbor skipped
+    assert "انتشارات انصار" not in p["text"]  # page furniture stripped
+    assert "مسئله بعدی درباره نماز در وطن است" in p["text"]  # its sentence kept
+    assert p["text"].count("شرط سوم آن است") == 1, p["text"]  # overlap deduped
+    assert p["text"].startswith("نماز مسافر در سفر شکسته است"), p["text"][:80]
+    assert p["text"].rstrip().endswith("فصل بعدی درباره روزه است.")
+    assert p["pages"] == (10, 11), p["pages"]
+    assert p["mark"] and p["text"][p["mark"][0]:p["mark"][1]] == p["mark_text"]
+    assert "شکسته بخواند" in p["mark_text"]
+    lbl = _cite_label(1, pchunks[2], pages=p["pages"])
+    assert "صفحه ۱۰ تا ۱۱" in lbl, lbl
+    assert "صفحه ۱۰ تا ۱۱" not in _cite_label(1, pchunks[2])  # single-page form unchanged
+
+    # cap trimming keeps the cited sentences and ends at a boundary
+    long_chunks = [
+        _mk(f"L{i}", i, 20, " ".join(
+            f"جمله شماره {i}-{j} درباره نماز مسافر و احکام سفر است."
+            for j in range(30)))
+        for i in range(6)]
+    long_chunks[3] = _mk("L3", 3, 20,
+                         "جمله شاهد درباره نماز مسافر است. " + long_chunks[3].text)
+    _store.get_chunks_range = lambda sid, lo, hi: [
+        c for c in long_chunks if lo <= c.chunk_index <= hi]
+    try:
+        p2 = merged_passage(long_chunks[3], "جمله شاهد درباره نماز مسافر است.")
+    finally:
+        _store.get_chunks_range = _orig_range
+    assert len(p2["text"]) <= 5400, len(p2["text"])
+    assert "جمله شاهد درباره نماز مسافر است." in p2["text"]
+    assert p2["text"].rstrip().endswith(".")
+    assert p2["mark"] and p2["text"][p2["mark"][0]:p2["mark"][1]] == p2["mark_text"]
+
+    # excerpts never cut mid-sentence
+    ex = _sentence_excerpt(
+        "جمله اول کامل است. جمله دوم هم کامل و طولانی است و ادامه دارد. جمله سوم.",
+        cap=70)
+    assert ex == "جمله اول کامل است. جمله دوم هم کامل و طولانی است و ادامه دارد.", ex
+
+    # real library: شرايع p.177 passage spans its neighboring pages, clean
+    c177 = get_chunk("d29ccf64d4357086")
+    p3 = merged_passage(
+        c177, _evidence_quote("حکم نماز مسافر در شرائع الإسلام چیست؟", c177))
+    assert p3["pages"] == (176, 181), p3["pages"]
+    assert "پرونده ای برای پخش" not in p3["text"]
+    assert len(p3["text"]) > len(c177.text), (len(p3["text"]), len(c177.text))
+    assert p3["mark"] and "مسافر" in p3["mark_text"], p3["mark_text"]
+    assert "صفحه ۱۷۶ تا ۱۸۱" in _cite_label(1, c177, pages=p3["pages"])
+
     print("CITATION TESTS PASSED")
 
 
