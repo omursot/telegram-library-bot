@@ -1483,6 +1483,12 @@ import threading as _threading
 # their LLM waits, which is where most of the time goes.
 _RETRIEVAL_SEM = _threading.Semaphore(1)
 
+# Bump when answer/selection logic changes in a way that must not
+# replay answers computed by the old logic (the library content hash
+# alone would keep serving them). v2: English nav-header chunks
+# ("Skip to content") filtered from evidence, 2026-12-16.
+_ANSWER_LOGIC_VERSION = 2
+
 def _cache_key(query: str, mode: str) -> str:
     import hashlib
     from .normalize import normalize
@@ -1492,7 +1498,8 @@ def _cache_key(query: str, mode: str) -> str:
     # cache, so identical repeat questions kept re-running the full
     # pipeline.
     return hashlib.sha256(
-        f"{normalize(query)}|{mode}|{library_version()}".encode()).hexdigest()
+        f"{normalize(query)}|{mode}|{library_version()}"
+        f"|logic{_ANSWER_LOGIC_VERSION}".encode()).hexdigest()
 
 def _from_cache(query: str, mode: str) -> dict | None:
     from .store import get_cached_answer, get_chunks_by_ids
