@@ -570,7 +570,8 @@ def _sent_lang(s: str) -> str:
     ar_score = len(toks & ar_words) + (2 if "ي" in s or "ك" in s else 0)
     return "fa" if fa_score >= ar_score else "ar"
 
-def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentences: int = 5) -> tuple[str, list[tuple[Chunk, float]]]:
+def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentences: int = 5,
+                       judged: bool = False) -> tuple[str, list[tuple[Chunk, float]]]:
     """No-LLM mode: answer = the most relevant sentences, each cited.
     Nothing is invented; every sentence comes verbatim from a source.
     Cross-lingual hits (fa question, ar source) pick sentences by semantic
@@ -700,13 +701,21 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
             mode = "book"
         elif getattr(ch, "_sem", 0) >= 0.45:
             mode = "sem"
+        elif judged:
+            # The judge already read this chunk and scored it as
+            # answering the question; its ruling sentences may carry
+            # only one query word («در سفر، نماز را تمام بخواند» for
+            # «حکم نماز مسافر»), so the strict two-word gate must not
+            # silence a judged hit (2026-12-16 نماز مسافر refusal).
+            mode = "judged"
         else:
             mode = "strict"
         # never quote extraction-damaged sentences when cleaner ones exist
-        sents = [s for s in split_sentences(ch.text) if _usable(s, mode)]
+        sents = [s for s in split_sentences(ch.text)
+                 if _usable(s, "sem" if mode == "judged" else mode)]
         if not sents:
             continue
-        if mode in ("book", "sem"):
+        if mode in ("book", "sem", "judged"):
             from .embeddings import sentence_scores
             sims = sentence_scores(query, sents)
             order = sorted(range(len(sents)), key=lambda j: sims[j], reverse=True)
@@ -720,6 +729,9 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                     # question topic word (e.g. قبله)
                     ok = sims[j] >= 0.25 and effective_overlap(
                         q, compounds, set(content_tokens(sents[j]))) >= 1
+                elif mode == "judged":
+                    ov = effective_overlap(q, compounds, _dtoks(sents[j]))
+                    ok = ov >= 2 or (ov >= 1 and sims[j] >= 0.30)
                 else:
                     ok = sims[j] >= 0.35
                 if ok:
@@ -934,6 +946,8 @@ def _judge_pool(query: str, understanding: dict | None,
                 "۱ یعنی فقط اشاره گذرا یا موضوع نزدیک است ولی جواب سؤال نیست؛ ۰ یعنی نامرتبط است. "
                 "متنی که درباره موضوع دیگری حرف می‌زند، حتی اگر کلمه‌ای از سؤال در آن باشد، نمره ۰ یا ۱ می‌گیرد. "
                 "صفحه عنوان، مشخصات چاپ یا فهرست مطالب یک کتاب پاسخ هیچ سؤال محتوایی نیست و نمره ۰ یا ۱ می‌گیرد، حتی اگر نام کتاب با سؤال یکی باشد. "
+                "اما اگر متنی تیتر فصل یا فهرست دارد ولی جمله‌های محتوایی و احکام واقعی هم دارد، نمره را بر اساس همان جمله‌های محتوایی بده؛ فقط متنی که هیچ جمله محتوایی ندارد و صرفاً عنوان یا فهرست است ۰ یا ۱ می‌گیرد. "
+                "متن‌های فقهی که به صورت مسئله و حکم پشت سر هم آمده‌اند محتوای واقعی‌اند و اگر حکم سؤال را بیان کنند نمره ۲ یا ۳ می‌گیرند. "
                 'فقط JSON برگردان: [{"i":1,"s":3},{"i":2,"s":0}]', 300,
                 timeout=18.0, retries=1)
             out: dict[int, int] = {}
@@ -1043,12 +1057,27 @@ def _anchor_score(ch: Chunk, anchors: set) -> float:
     score += 3 * len(anchors & head_toks)
     return float(score)
 
+_TOC_TAIL_MARKERS = ("سر فصل ها", "فهرست موضوعات کتاب", "فهرست کتاب",
+                     "فهرست مطالب", "جدول المحتويات", "فهرس المحتويات")
+
+def _strip_toc_tail(text: str) -> str:
+    """Chapter web chunks often append the book's chapter listing after
+    the ruling text («…نمازش را تمام می‌خواند. سر فصل ها فهرست
+    موضوعات کتاب…»). The listing tail made the judge read real ruling
+    chapters as TOC pages; cut it when real content precedes it."""
+    cut = None
+    for m in _TOC_TAIL_MARKERS:
+        i = text.find(m)
+        if i > 60 and (cut is None or i < cut):
+            cut = i
+    return text[:cut].rstrip() if cut is not None else text
+
 def _focused_text(ch: Chunk, anchors: set, cap: int) -> str:
     """Context for the LLM: the chunk's sentences that discuss the asked
     topic (anchor tokens, ±1 neighbour), not the whole tangential chunk.
     Falls back to the chunk head when no anchor sentence exists."""
     if not anchors:
-        return ch.text[:cap]
+        return _strip_toc_tail(ch.text[:cap])
     sents = split_sentences(ch.text)
     keep = set()
     for i, s in enumerate(sents):
@@ -1057,9 +1086,9 @@ def _focused_text(ch: Chunk, anchors: set, cap: int) -> str:
         if anchors & toks:
             keep.update({i - 1, i, i + 1})
     if not keep:
-        return ch.text[:min(cap, 700)]
+        return _strip_toc_tail(ch.text[:min(cap, 700)])
     picked = [sents[i] for i in sorted(keep) if 0 <= i < len(sents)]
-    return " ".join(picked)[:cap]
+    return _strip_toc_tail(" ".join(picked)[:cap])
 
 def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
                 understanding: dict | None = None, anchors: set | None = None) -> str | None:
@@ -1102,11 +1131,23 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
                 client, model,
                 _BASE_RULES + " کوتاه، روان و دقیق جواب بده؛ مثل یک دستیار هوش مصنوعی توضیح بده اما فقط از روی همین متن‌ها.",
                 f"{q_block}\nمتن منابع:\n{context}", 700, timeout=30.0)
-        text = _check_citations(text, len(hits))
-        if text is None:
+        checked = _check_citations(text, len(hits))
+        if checked is None and hits:
+            # One retry with an explicit citation demand: a rejected
+            # answer must not turn into a refusal when the judge kept
+            # answering hits (نماز مسافر, 2026-12-16).
+            print("LLM answer rejected: no valid citation; retrying", flush=True)
+            retry = _llm_chat(
+                client, model,
+                _BASE_RULES + " پاسخ قبلی به دلیل نداشتن ارجاع معتبر رد شد. این بار حتماً برای هر ادعا ارجاع [شماره] بگذار و فقط از شماره‌های موجود در متن منابع استفاده کن.",
+                f"{q_block}\nمتن منابع:\n{context}\n\n"
+                "پاسخ را دوباره بنویس؛ هر جمله‌ای که ادعایی دارد باید ارجاع [شماره] داشته باشد.", 700,
+                timeout=30.0)
+            checked = _check_citations(retry, len(hits))
+        if checked is None:
             print("LLM answer rejected: no valid citation", flush=True)
             return None  # uncited answer -> fall back to extractive (safe)
-        return text
+        return checked
     except Exception as e:
         print(f"LLM answer failed: {e}", flush=True)
         return None
@@ -1539,7 +1580,11 @@ _RETRIEVAL_SEM = _threading.Semaphore(1)
 # v4: book title/TOC chunks excluded from evidence (شرائع title
 # pages once answered «حکم نماز مسافر» with reversed TOC text),
 # anchor-pair FTS retrieval, reversed-text quote guard, 2026-12-16.
-_ANSWER_LOGIC_VERSION = 4
+# v5: a rejected LLM answer over judge-kept hits falls back to the
+# extractive cited answer (never a refusal); judge prompt scores
+# ruling chapters on their content sentences, TOC tails stripped
+# from focused text (نماز مسافر refusal, 2026-12-16).
+_ANSWER_LOGIC_VERSION = 5
 
 def _cache_key(query: str, mode: str) -> str:
     import hashlib
@@ -1743,7 +1788,26 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     _malloc_trim()
     if llm:
         return _done({"answer": llm, "hits": hits, "related": related, "found": True})
-    text, used = _extractive_answer(query, hits, max_sentences=10 if deep else 5)
+    # The LLM answer was rejected (or unavailable). When the judge
+    # kept answering hits, that must never become a refusal: fall
+    # back to the extractive cited answer over the kept hits, then
+    # widen to the judge's related chunks, then quote the best
+    # readable evidence sentence. Refusal is only for kept=0 above.
+    _ms = 10 if deep else 5
+    text, used = _extractive_answer(query, hits, max_sentences=_ms,
+                                    judged=judged is not None)
+    if not used and related:
+        _seen_ids = {ch.id for ch, _ in hits}
+        _wider = hits + [(ch, sc) for ch, sc in related if ch.id not in _seen_ids]
+        text, used = _extractive_answer(query, _wider, max_sentences=_ms,
+                                        judged=True)
+    if not used:
+        for ch, sc in hits + related:
+            _quote = _evidence_quote(query, ch)
+            if _quote:
+                return _done({"answer": f"بر اساس منابع:\n«{_quote}» [{_fa_num(1)}]",
+                              "hits": [(ch, sc)], "related": related,
+                              "found": True})
     if not used:
         return _done({"answer": text, "hits": [], "related": related, "found": False})
     return _done({"answer": text, "hits": used, "related": related, "found": True})

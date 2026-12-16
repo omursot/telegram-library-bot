@@ -4,7 +4,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.answer import _parse_json, _select_judged
+from app import answer as _ans
+from app.answer import (_check_citations, _extractive_answer, _parse_json,
+                        _select_judged, _strip_toc_tail)
 from app.store import Chunk
 
 
@@ -49,3 +51,64 @@ def test_select_judged_orders_by_score_then_pool_order():
             (_ch("3", "زیتون ج"), 0.7)]
     kept = _select_judged(pool, {0: 2, 1: 3, 2: 3}, {"زیتون"}, limit=8)
     assert [c.id for c, _ in kept] == ["2", "3", "1"]
+
+
+# --- 2026-12-16 نماز مسافر refusal regression -----------------------
+
+_RULING = ("در کتاب شرایع بیان داشتم که هر کس که مدت سفرش بیش از حضور "
+           "در وطنش باشد، باید در سفر، نماز را تمام بخواند و روزه بگیرد، "
+           "چه سفر او برای کار باشد و یا برای غیر آن.")
+
+
+def test_extractive_judged_hit_answers_instead_of_refusing():
+    # The ruling sentence carries only نماز of the query words; the
+    # strict two-word gate silenced it, so a judge-kept hit became a
+    # refusal. Judged mode must surface it.
+    q = "حکم نماز مسافر در شرائع الإسلام چیست؟"
+    hit = (_ch("r1", _RULING), 0.5)
+    text, used = _extractive_answer(q, [hit], judged=True)
+    assert used and "تمام بخواند" in text
+
+
+def test_extractive_judged_still_refuses_unrelated():
+    q = "بیت‌کوین چیست؟"
+    hit = (_ch("r2", "متن درباره باغ و درخت و میوه و آب و خاک و باد است."), 0.5)
+    _, used = _extractive_answer(q, [hit], judged=True)
+    assert used == []
+
+
+def test_llm_answer_retries_once_for_citations(monkeypatch=None):
+    # First LLM reply has no citation -> rejected; the retry cites.
+    replies = iter(["پاسخ بدون ارجاع درباره نماز مسافر.",
+                    "شکستن نماز در سفر واجب است [1]."])
+    orig_client, orig_chat = _ans._llm_client, _ans._llm_chat
+    _ans._llm_client = lambda: (object(), "mock")
+    _ans._llm_chat = lambda *a, **k: next(replies)
+    try:
+        out = _ans._llm_answer("حکم نماز مسافر چیست؟",
+                               [(_ch("r3", _RULING), 0.5)], mode="fast",
+                               anchors={"نماز", "مسافر"})
+    finally:
+        _ans._llm_client, _ans._llm_chat = orig_client, orig_chat
+    assert out is not None and "[۱]" in out
+
+
+def test_llm_answer_double_rejection_returns_none():
+    orig_client, orig_chat = _ans._llm_client, _ans._llm_chat
+    _ans._llm_client = lambda: (object(), "mock")
+    _ans._llm_chat = lambda *a, **k: "پاسخ بدون ارجاع."
+    try:
+        out = _ans._llm_answer("حکم نماز مسافر چیست؟",
+                               [(_ch("r4", _RULING), 0.5)], mode="fast",
+                               anchors={"نماز", "مسافر"})
+    finally:
+        _ans._llm_client, _ans._llm_chat = orig_client, orig_chat
+    assert out is None  # caller falls back to extractive, not refusal
+
+
+def test_strip_toc_tail_keeps_ruling_text():
+    t = ("اگر کسی قصد اقامت ده روز کند نمازش را تمام می‌خواند. "
+         "سر فصل ها فهرست موضوعات کتاب فصل پنجم: نماز مسافر 29 01 فهرست کتاب نماز")
+    out = _strip_toc_tail(t)
+    assert "تمام می‌خواند" in out and "فهرست موضوعات" not in out
+    assert _strip_toc_tail("متن کوتاه بدون فهرست") == "متن کوتاه بدون فهرست"
