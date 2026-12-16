@@ -133,6 +133,34 @@ def main():
     assert any("عقاید اسلام" in v for v in by_uri.values()), by_uri
     assert any("پیک صفحه" in v for v in by_uri.values()), by_uri
 
+    # English nav-header chunks (ahmedalhasan.org/en: title + "Skip to
+    # content ... Home Quran Library Topics ...", no body) must never
+    # be selected or quoted as evidence — one was cited on 2026-12-16
+    from app.answer import _is_nav_junk, _evidence_quote
+    from app.retrieval import _is_nav_chunk
+    nav_text = ("شواهد على كتابة الوصية ليلة وفاة النبي تقرير الامام علي "
+                "عن كتابة الوصية لطلحة ووجود شهود عليها - Ahmed Al-Hassan "
+                "Skip to content Ahmed Al-Hassan Home Quran Library "
+                "Topics All topics Savior of Mankind About العربية "
+                "English فارسی")
+    assert _is_nav_chunk(nav_text)
+    assert _is_nav_junk(nav_text)
+    assert _is_nav_chunk("پرش به محتوا درباره سید احمد الحسن")
+    # a body chunk that only mentions the phrase later stays eligible
+    body = ("متن اصلی مقاله درباره وصیت پیامبر است و در ادامه بحث "
+            "می‌شود. " * 12) + "skip to content"
+    assert not _is_nav_chunk(body)
+    assert not _is_nav_chunk("وصیت پیامبر در شب وفاتش نوشته شد")
+    # the real nav chunk from the library is filtered, its sibling
+    # body chunk from the same article is not
+    from app.store import get_chunk
+    nav = get_chunk("1037adad096af5f9")
+    sib = get_chunk("ec8973f93b7f3306")
+    assert nav is not None and _is_nav_chunk(nav.text), nav
+    assert sib is not None and not _is_nav_chunk(sib.text), sib
+    q = _evidence_quote("وصیت پیامبر در شب وفاتش", nav)
+    assert "Skip to" not in q, q
+
     print("CITATION TESTS PASSED")
 
 

@@ -6,6 +6,21 @@ from collections import Counter, defaultdict
 from .normalize import content_tokens, normalize, tokenize
 from .store import Chunk, chunk_count, db_path, get_chunks_by_ids, iter_id_text
 
+
+def _is_nav_chunk(text: str) -> bool:
+    """Site-navigation header chunks (page title + menu, no body) match
+    queries by their title/menu words alone and poison the ranking.
+    The Persian marker is «پرش به محتوا»; ahmedalhasan.org English
+    pages carry the same header as "Skip to content ... Home Quran
+    Library Topics ..." — 230 such chunks (all chunk 0, title+menu
+    only) slipped past the Persian-only check and one was cited as
+    evidence on 2026-12-16. The English marker sits right after the
+    page title, so only the head of the chunk is checked: a body
+    chunk that merely mentions the phrase later stays eligible."""
+    if "پرش به محتوا" in text:
+        return True
+    return "skip to content" in text[:250].lower()
+
 # --- FTS5 keyword search (primary; fast and light enough for Railway Free) ---
 # The FTS index lives in its own file (FTS_DB_PATH). On Railway set it to
 # /tmp/fts.db so the 0.5GB volume only holds library.db + embeddings; the
@@ -475,7 +490,7 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
         # Site-navigation header chunks (varesin article heads repeat
         # the whole menu: «پرش به محتوا درباره سید احمد الحسن...») match
         # many queries by menu words alone and poison the ranking.
-        if "پرش به محتوا" in ch.text:
+        if _is_nav_chunk(ch.text):
             continue
         overlap = effective_overlap(qset, compounds, doc_tokens)
         sem = getattr(ch, "_sem", 0)
@@ -551,7 +566,7 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
                 if not best:
                     continue
                 for ch in get_chunks_by_ids([cid for cid, _ in best]):
-                    if chunk_facts(ch)[2] > 0.08 or "پرش به محتوا" in ch.text:
+                    if chunk_facts(ch)[2] > 0.08 or _is_nav_chunk(ch.text):
                         continue
                     ch._sem = sc.get(ch.id, 0.0)
                     injected.append((ch, float(sc.get(ch.id, 0.0))))

@@ -29,6 +29,8 @@ def _is_nav_junk(s: str) -> bool:
         return True  # hashtag/keyword tag blocks from lesson pages
     if "تماس با ما" in s or "پرش به محتوا" in s or s.count("»") >= 2:
         return True  # breadcrumb/menu lines («خانه » دلایل دعوت یمانی » ...»)
+    if "skip to content" in s.lower():
+        return True  # English nav header (ahmedalhasan.org/en pages)
     pipes = s.count("|")
     if pipes >= 3:
         return True
@@ -496,7 +498,10 @@ def _evidence_quote(query: str, ch: Chunk, max_chars: int = 280) -> str:
             continue
         if sc > best_score:
             best, best_score = s, sc
-    q_text = best or fallback or ch.text[:max_chars]
+    # never fall back to raw nav boilerplate as "evidence": a chunk
+    # whose every sentence is menu junk quotes as empty instead
+    q_text = best or fallback or ("" if _is_nav_junk(ch.text)
+                                  else ch.text[:max_chars])
     # Fold presentation-form glyphs to standard letters for display
     # (faithful text, readable script).
     import unicodedata as _ud
