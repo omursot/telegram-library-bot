@@ -31,6 +31,14 @@ def _is_nav_junk(s: str) -> bool:
         return True  # breadcrumb/menu lines («خانه » دلایل دعوت یمانی » ...»)
     if "skip to content" in s.lower():
         return True  # English nav header (ahmedalhasan.org/en pages)
+    if "انتقل إلى المحتوى" in s or "انتقل الى المحتوى" in s:
+        return True  # Arabic "skip to content" header (ahmedalhasan.org/ar)
+    if "پرونده ای برای پخش" in s or "پرونده‌ای برای پخش" in s:
+        return True  # ahmedalhasan.com audio-player/site-menu header
+    if "دانلود" in s and "فهرست مطالب" in s:
+        return True  # ahmedalhasan.com download-links line
+    if "جوانان احمد الحسن" in s and "خانه" in s and "سخنرانی" in s:
+        return True  # ahmedalhasan.com site-menu line
     pipes = s.count("|")
     if pipes >= 3:
         return True
@@ -1487,7 +1495,10 @@ _RETRIEVAL_SEM = _threading.Semaphore(1)
 # replay answers computed by the old logic (the library content hash
 # alone would keep serving them). v2: English nav-header chunks
 # ("Skip to content") filtered from evidence, 2026-12-16.
-_ANSWER_LOGIC_VERSION = 2
+# v3: Persian ahmedalhasan.com header/download chunks («پرونده ای
+# برای پخش موجود نیست», «دانلود PDF ... فهرست مطالب») filtered
+# from selection and evidence, 2026-12-16.
+_ANSWER_LOGIC_VERSION = 3
 
 def _cache_key(query: str, mode: str) -> str:
     import hashlib

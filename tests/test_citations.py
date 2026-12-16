@@ -161,6 +161,41 @@ def main():
     q = _evidence_quote("وصیت پیامبر در شب وفاتش", nav)
     assert "Skip to" not in q, q
 
+    # Persian ahmedalhasan.com header chunks (audio-player line +
+    # site menu, then a download-links line; no body) ranked first
+    # for «حکم نماز مسافر» on 2026-12-16 and their header text was
+    # quoted as an answer line — 3,432 such chunks in the library
+    fa_nav = ("پرونده ای برای پخش موجود نیست. 00:00 فصل پنجم: نماز "
+              "مسافر | جوانان احمد الحسن جوانان احمد الحسن خانه "
+              "سخنرانی ها دیدار ها انصار امام مهدی بیشتر FA "
+              "شرائع الإسلام جلد اول کتاب نماز ·")
+    assert _is_nav_chunk(fa_nav)
+    assert _is_nav_junk(fa_nav)
+    assert _is_nav_chunk("دانلود PDF دانلود صوتی فهرست مطالب "
+                         "جوانان احمد الحسن 2026")
+    assert _is_nav_junk("دانلود PDF دانلود صوتی فهرست مطالب "
+                        "جوانان احمد الحسن 2026")
+    # the real header chunk of «فصل پنجم: نماز مسافر» is filtered;
+    # its body sibling (the actual fiqh text) is not
+    fa_nav_chunk = get_chunk("52a351e7559e8060")
+    fa_body = get_chunk("cb3cd310421fdf43")
+    assert fa_nav_chunk is not None and _is_nav_chunk(fa_nav_chunk.text)
+    assert fa_body is not None and not _is_nav_chunk(fa_body.text)
+    q = _evidence_quote("حکم نماز مسافر در شرائع الإسلام چیست؟",
+                        fa_nav_chunk)
+    assert "پرونده" not in q and "جوانان احمد الحسن" not in q, q
+
+    # Arabic "skip to content" header chunks (ahmedalhasan.org/ar:
+    # title + «انتقل إلى المحتوى ... الصفحة الرئيسية القرآن المكتبة
+    # المواضيع ...», no body; 171 in the library) — same defect class
+    ar_nav = get_chunk("2e1c1ca2b2f0931f")   # مدة حكم السفياني, chunk 0
+    ar_body = get_chunk("6c5a012a763a263a")  # its body sibling
+    assert ar_nav is not None and _is_nav_chunk(ar_nav.text)
+    assert ar_nav is not None and _is_nav_junk(ar_nav.text)
+    assert ar_body is not None and not _is_nav_chunk(ar_body.text)
+    q = _evidence_quote("مدة حكم السفياني", ar_nav)
+    assert "انتقل" not in q and "الصفحة الرئيسية" not in q, q
+
     print("CITATION TESTS PASSED")
 
 

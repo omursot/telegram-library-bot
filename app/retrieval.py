@@ -19,7 +19,28 @@ def _is_nav_chunk(text: str) -> bool:
     chunk that merely mentions the phrase later stays eligible."""
     if "پرش به محتوا" in text:
         return True
-    return "skip to content" in text[:250].lower()
+    if "skip to content" in text[:250].lower():
+        return True
+    # ahmedalhasan.com chapter/Q&A pages open with an audio-player and
+    # site-menu header chunk («پرونده ای برای پخش موجود نیست. 00:00
+    # <title> | جوانان احمد الحسن ... خانه سخنرانی ها ...»), followed
+    # by a download-links chunk («دانلود PDF دانلود صوتی فهرست مطالب
+    # ...»). 3,432 such header chunks (all chunk 0/1, no body) ranked
+    # first for «حکم نماز مسافر» on 2026-12-16 because their title
+    # words match the query; the real text sits in later chunks of
+    # the same source. The markers sit at the very head, so only the
+    # head is checked and body chunks stay eligible.
+    head = text[:250]
+    if "انتقل إلى المحتوى" in head or "انتقل الى المحتوى" in head:
+        return True  # Arabic "skip to content" header (171 chunks)
+    if "پرونده ای برای پخش" in head or "پرونده‌ای برای پخش" in head:
+        return True
+    if "دانلود" in head and "فهرست مطالب" in head:
+        return True
+    if len(text) < 300 and "جوانان احمد الحسن" in text \
+            and "خانه" in text and "سخنرانی" in text:
+        return True
+    return False
 
 # --- FTS5 keyword search (primary; fast and light enough for Railway Free) ---
 # The FTS index lives in its own file (FTS_DB_PATH). On Railway set it to
