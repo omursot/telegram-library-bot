@@ -563,6 +563,22 @@ def _evidence_quote(query: str, ch: Chunk, max_chars: int = 400) -> str:
         total += len(sents[j]) + 1
         j += 1
     q_text = " ".join(picked).strip()
+    # validate as the reader's splitter joins the picked
+    # sentences: repair or drop defective pieces
+    _qp = []
+    for _p in split_sentences(q_text):
+        _p = _p.strip()
+        if not _p:
+            continue
+        if _display_pieces_clean(_p):
+            _qp.append(_p)
+            continue
+        _fixed, _ = _clean_display_pieces(_p)
+        if _fixed and _display_pieces_clean(_fixed):
+            _qp.append(_fixed)
+    while len(_qp) > 1 and _is_fragment_head(_qp[0]):
+        _qp.pop(0)
+    q_text = " ".join(_qp).strip()
     if q_text and not _TERMINAL_PUNCT_RE.search(q_text):
         q_text += "."
     return q_text
@@ -1610,6 +1626,30 @@ def _is_furniture_sentence(s: str) -> bool:
     if len(t) < 140 and ("انتشارات انصار" in t or "إصدارات أنصار" in t
                          or "اصدارات انصار" in t):
         return True
+    # a verbless citation-only fragment («پاسخ‌های فقهی سید
+    # احمدالحسن، مسائل متفرقه، ج1.»): a footnote reference tail
+    # split from its «مراجعه کنید به:» head, never passage prose
+    _toks = [x for x in (_clean_tok(w) for w in t.split()) if x]
+    if 2 <= len(_toks) <= 14 \
+            and re.search(r"(^|\s)(ج|ص|جلد|صفحه)\s*[0-9۰-۹٠-٩]", t) \
+            and not any(_is_verbish(x) for x in _toks):
+        return True
+    # a verbless running head naming the book and its volume
+    # («بین السائل و المجیب جزء دوم صلاة.», «پاسخهای روشنگر بر
+    # بستر امواج (جلد پنجم) 112»): page furniture that PDF
+    # extraction left inside the text stream. A running head
+    # glued to real content («…جلد دوم کوفه، حائر حسینی؛» —
+    # the four-places tail) carries several content words
+    # after the volume marker and is rescued by title-strip
+    # instead, so furniture requires at most one word after
+    # the volume ordinal
+    if 3 <= len(_toks) <= 12 \
+            and not any(_is_verbish(x) or _ar_verb_shape(x)
+                        for x in _toks):
+        for _i, _x in enumerate(_toks):
+            if _x in ("جلد", "جزء", "جزئ") \
+                    and len(_toks) - _i - 2 <= 1:
+                return True
     return False
 
 
@@ -1690,6 +1730,1051 @@ def _ar_verb_shape(t: str) -> bool:
 _VERB_START_WORDS = {"است", "بود", "شد", "می‌شود", "شود", "کند", "دارد",
                      "باشد", "نیست", "خواهد"}
 
+# Round-2 seams (2026-12-17 live re-measurement): clause-order
+# scrambles and glyph damage that the first sweep's gates let
+# through («بیان بداند نمازش شروع از پیش مکلف است شایسته که را…»,
+# «اگر نمی ساعت از زوال…», «أن أو الجمعة…»). Persian is verb-final:
+# a finite verb followed by a fresh noun phrase with no conjunction,
+# comma or conditional boundary is a column-interleave seam.
+_FA_FINITE_VERBS = {
+    "است", "بود", "شد", "شود", "باشد", "نیست", "خواهد", "نخواهد",
+    "دارد", "دارند", "کند", "کنند", "دهد", "دهند", "گیرد", "گیرند",
+    "رسد", "رسند", "آید", "آیند", "گردد", "گردند", "خورد", "خورند",
+    "برد", "برند", "زند", "زنند", "گوید", "گویند", "بیند", "بینند",
+    "شنود", "شنوند", "خواند", "خوانند", "نویسد", "نویسند", "داند",
+    "دانند", "بشکند", "بخواند", "بگیرد", "بدهد", "بداند", "بکند",
+    "بشود", "تواند", "توانند", "پذیرد", "پذیرند", "گذارد", "گذارند",
+    "نماید", "نمایند", "فرماید", "فرمایند", "یابد", "یابند",
+    "نشیند", "نشینند", "ایستد", "ایستند", "افتد", "افتند",
+    "آورد", "آورند", "خوابد", "خوابند", "گفت", "کرد", "داد",
+    "گرفت", "آمد", "رفت", "نوشت", "خواست", "گذاشت", "نشست",
+    "ایستاد", "خوابید", "افتاد", "ماند", "بگیر", "بخوان", "بدان",
+    "بگو", "بیا", "برو", "بده", "بزن", "بخور", "ببین", "بشنو",
+    "بنویس", "بکن", "بشکن", "باشد", "باشند", "شود", "شوند",
+}
+_FA_VERB_STEMS = {
+    "تواند", "توانم", "توانی", "توانند", "توانیم", "توانید", "شود",
+    "شوند", "کند", "کنند", "خواند", "خوانند", "گوید", "گویند",
+    "دهد", "دهند", "گیرد", "گیرند", "رسد", "رسند", "آید", "آیند",
+    "گردد", "گردند", "خورد", "خورند", "برد", "برند", "زند", "زنند",
+    "بیند", "بینند", "شنود", "شنوند", "نویسد", "نویسند", "داند",
+    "دانند", "خواهد", "خواهند", "بشکند", "بخواند", "بگیرد", "بدهد",
+    "پذیرد", "پذیرند", "گذارد", "گذارند", "نماید", "نمایند",
+    "فرماید", "فرمایند", "باشد", "باشند", "دارد", "دارند",
+    "یابد", "یابند", "یابم", "یابی", "یابیم", "یابید",
+    "نشیند", "نشینند", "ایستد", "ایستند", "افتد", "افتند",
+    "آورد", "آورند", "ماند", "مانند", "خوابد", "خوابند",
+}
+_PREDICATE_ADJ = {
+    "شایسته", "لازم", "واجب", "ممکن", "جایز", "صحیح", "باطل", "درست",
+    "حرام", "حلال", "مکروه", "مستحب", "تمام", "شکسته", "کامل",
+    "ناقص", "ممنوع", "مجاز", "مشروع", "ثابت", "روشن", "معلوم",
+    "مجهول", "کافی", "ضروری", "قطعی", "حتمی", "مستحکم",
+}
+_CONDITIONAL_WORDS = {"اگر", "چون", "وقتی", "هرگاه", "زمانی", "هرچند",
+                      "چنانچه", "هرکس", "هرگاه"}
+_CLAUSE_LINK_WORDS = {
+    "که", "و", "اگر", "چون", "اما", "ولی", "زیرا", "بلکه", "پس",
+    "تا", "یا", "هم", "نیز", "را", "به", "از", "در", "با", "بر",
+    "برای", "آیا", "چه", "چرا", "چگونه", "این", "آن", "هرچند",
+    "اگرچه", "چنانچه", "وقتی", "هرگاه", "زمانی", "بااینکه",
+}
+_AR_SUFFIX_TOKENS = {"ه", "ها", "هم", "هن", "ك", "كم", "كن", "ي",
+                     "نا", "ني"}
+
+
+def _is_verbish(t: str) -> bool:
+    if t in _FA_FINITE_VERBS:
+        return True
+    tz = (t or "").replace("\u200c", "")
+    # ن-negation of a finite verb («ندارد», «نباشد», «نکند»)
+    if len(tz) >= 4 and tz.startswith("ن") \
+            and tz[1:] in _FA_FINITE_VERBS:
+        return True
+    # past-tense person forms («کردند», «گفتیم», «خواندید»):
+    # past stem + person ending
+    for _suf in ("ند", "یم", "ید", "م", "ی"):
+        if tz.endswith(_suf) and tz[:-len(_suf)] in (
+                "کرد", "خواند", "گفت", "داد", "گرفت", "آمد",
+                "رفت", "نوشت", "خواست", "گذاشت", "شد", "بود",
+                "ماند", "نشست", "ایستاد", "خوابید", "افتاد",
+                "آورد", "برد", "خورد", "زد", "دید", "شنید",
+                "دانست", "توانست", "پذیرفت", "گذارد", "نمود"):
+            return True
+    # می/نمی compounds with or without ZWNJ («میشنود» in these
+    # books is «می‌شنود»): the stem must be a verb stem
+    for _pfx in ("نمی", "می"):
+        if tz.startswith(_pfx) and len(tz) > len(_pfx) + 1:
+            stem = tz[len(_pfx):]
+            if stem in _FA_VERB_STEMS or re.fullmatch(
+                    r".+(د|ند|یم|ید|م|ی)", stem):
+                return True
+    if len(t or "") >= 4 and re.fullmatch(r"ب.+(د|ند|یم|ید)", t or ""):
+        return True
+    return False
+
+
+@lru_cache(maxsize=8192)
+def _seam_hard_count(s: str) -> int:
+    """Round-2 hard seams: word sequences impossible in logical
+    Persian/Arabic prose. Strong seams (weight 2) alone condemn a
+    sentence; weak seams (weight 1) condemn in pairs or with other
+    damage. Returns the weighted count."""
+    raw = (s or "").split()
+    pairs = [(r, _clean_tok(r)) for r in raw]
+    alpha = [(r, t) for r, t in pairs
+             if t and t.replace("\u200c", "").isalpha()]
+    _alpha_bounds = set()
+    _ai = -1
+    for r, t in pairs:
+        if t and t.replace("\u200c", "").isalpha():
+            _ai += 1
+        elif _ai >= 0 and r.rstrip().rstrip("»\"'’)]").endswith(
+                (".", "؟", "!", "…")):
+            _alpha_bounds.add(_ai)  # standalone punct («بیم . آنچه»)
+    toks = [t for _, t in alpha]
+    if len(toks) < 3:
+        return 0
+    sig = 0
+    arabic = _arabic_dominant(s)
+    toks_z = [t.replace("\u200c", "") for t in toks]
+    _aux_z = {"اند", "ایم", "اید", "ام", "میشود", "نمیشود", "است",
+              "بود", "شد", "شود", "نیست", "باشد"}
+    _past_stems = {"کرد", "خواند", "گفت", "داد", "گرفت", "آمد",
+                   "رفت", "نوشت", "خواست", "گذاشت", "شد", "بود",
+                   "ماند", "نشست", "ایستاد", "خوابید", "افتاد",
+                   "آورد", "برد", "خورد", "زد", "دید", "شنید",
+                   "دانست", "توانست", "پذیرفت", "گذارد", "نمود"}
+    _ordinals = {"اول", "دوم", "سوم", "چهارم", "پنجم", "ششم",
+                 "هفتم", "هشتم", "نهم", "دهم", "یازدهم", "دوازدهم",
+                 "یکم", "نخست"}
+    _measure = {"رکعت", "روز", "شب", "سال", "ماه", "نفر", "بار",
+                "مرتبه", "درجه", "ساعت", "دقیقه", "ثانیه", "متر",
+                "کیلومتر", "گرم", "کیلو", "تومان", "ریال", "دینار",
+                "درهم", "عدد", "دانه", "هفته"}
+    _numerals = {"یک", "دو", "سه", "چهار", "پنج", "شش", "هفت",
+                 "هشت", "نه", "ده", "یازده", "دوازده", "سیزده",
+                 "چهارده", "پانزده", "شانزده", "هفده", "هجده",
+                 "نوزده", "بیست", "سی", "چهل", "پنجاه", "شصت",
+                 "هفتاد", "هشتاد", "نود", "صد", "دویست", "سیصد",
+                 "چهارصد", "پانصد", "ششصد", "هفتصد", "هشتصد",
+                 "نهصد", "هزار"}
+    for i, (a, b) in enumerate(zip(toks, toks[1:])):
+        if alpha[i][0].rstrip().rstrip("»\"'’)]").endswith(
+                (".", "؟", "!", "…")) \
+                or i in _alpha_bounds:
+            continue  # a and b sit in different sentences: no seam
+        if a == "که" and b == "را":
+            sig += 2  # را needs a noun phrase before it, never که
+        if a in ("نمی", "می") and b not in _FA_VERB_STEMS \
+                and not _is_verbish(b):
+            if b in _ordinals or b in _numerals or b in _measure:
+                sig += 2  # «تقسیم می: چهارم»: می prefixes verbs only
+            else:
+                _pf = _phrase_df(a + " " + b)
+                _pr = _phrase_df(b + " " + a)
+                if _pf < 20 or (_pr >= 100
+                                and _pr >= 3 * max(_pf, 1)):
+                    sig += 2  # «نمی ساعت»/«می آغاز»
+        if a in _SEAM_PREP_WORDS and toks_z[i + 1] in _aux_z:
+            sig += 1  # «از اند», «نماز از میشود»: prep + bare aux
+        if toks_z[i] in ("اند", "ایم", "اید") \
+                and b not in _CLAUSE_LINK_WORDS \
+                and not (len(b) >= 3 and b.endswith(("ه", "ی"))):
+            sig += 1  # «اند عبارت»: aux + noun
+        if a == "را" and (b in _ordinals
+                          or re.fullmatch(r"[0-9۰-۹٠-٩]+", b)):
+            sig += 1  # «را سوم روز»: را + ordinal (reversed NP)
+        if toks_z[i] in ("است", "بود", "شد", "نیست", "باشد") \
+                and (b in _PREDICATE_ADJ
+                     or (len(b) >= 3 and b.endswith("ه"))) \
+                and i + 2 < len(toks) and _is_verbish(toks[i + 2]):
+            sig += 1  # «است مستحب بروند»: copula + adj + verb
+        if a in ("خواهم", "خواهی", "خواهد", "خواهیم", "خواهید",
+                 "خواهند", "نخواهم", "نخواهد", "نخواهیم") \
+                and _is_verbish(b) and b not in _past_stems:
+            sig += 1  # «خواهیم کنیم»: future aux + subjunctive
+        if a in ("اله", "إله") and b == "لا":
+            sig += 1  # reversed «لا اله الا الله»
+        if toks_z[i] in ("است", "بود", "شد", "نیست", "باشد") \
+                and toks_z[i + 1] in ("میشود", "نمیشود", "شود",
+                                      "باشد", "است", "بود", "شد"):
+            sig += 2  # «هزار رکعت است میشود»: copula + aux stack
+        if a in ("أن", "إن") and b in ("أو", "و"):
+            sig += 2  # conjunction stacking
+        if a in ("اگر", "چون", "وقتی", "هرگاه", "زیرا", "بلکه",
+                 "اما", "ولی") and b == "و":
+            sig += 2  # «اگر و ازدواج…»: conjunction stacking
+        if a == "و" and b in ("است", "بود", "شد", "باشد") \
+                and i + 2 < len(toks) \
+                and toks[i + 2] not in _CLAUSE_LINK_WORDS \
+                and not _is_verbish(toks[i + 2]):
+            sig += 2  # «خداوند و است و متعال»: copula misplaced
+            # between «و» and its coordinated noun/adjective
+        if b == "آیا" and _is_verbish(a) \
+                and not any(w in _CONDITIONAL_WORDS
+                            for w in toks[:i]):
+            sig += 1  # interrogative glued after a finite verb
+            # (after an اگر-clause, آیا legitimately opens the
+            # main question: «اگر … بخواند آیا باید…»)
+        if a in ("کسانی", "افرادی", "اشخاصی", "مردمانی") \
+                and b in ("آنان", "آنها", "ایشان", "او", "وی"):
+            sig += 1  # «کسانی آنان»: pronoun apposition scramble
+        if a == "را" and len(b) >= 4 and b.endswith("ی") \
+                and i + 2 < len(toks) \
+                and not _is_verbish(toks[i + 2]) \
+                and toks[i + 2] not in _CLAUSE_LINK_WORDS:
+            sig += 1  # «را مقدماتی نماز»: را + adjective + noun
+        if a in ("است", "بود", "شد", "نیست", "باشد") \
+                and (b in _PREDICATE_ADJ
+                     or (len(b) >= 3 and b.endswith("ه"))) \
+                and i + 2 < len(toks) and toks[i + 2] == "که":
+            sig += 1  # «است شایسته که» = reversed «شایسته است که»
+        if a == "را" and not _is_verbish(b) \
+                and b not in ("به", "از", "در", "با", "بر", "برای",
+                              "تا", "هم", "نیز", "یا", "و", "که",
+                              "اگر", "چون", "اما", "ولی", "پس",
+                              "آیا", "چه", "چرا", "چگونه") \
+                and (i + 2 >= len(toks)
+                     or not _is_verbish(toks[i + 2])):
+            # «را (دوباره) دریافت کند»: adverb + compound verb
+            # (noun + کند) is legitimate word order
+            _compound = i + 3 < len(toks) \
+                and _is_verbish(toks[i + 3]) \
+                and _phrase_df(toks[i + 2] + " " + toks[i + 3]) >= 10
+            if not _compound:
+                sig += 1  # «را نمازش آیا»: را + noun (reversed NP);
+                # «را کامل بخواند» (adverb + verb) stays legitimate
+        if not arabic and _is_verbish(a) \
+                and a not in ("است", "بود", "شد", "نیست", "باشد",
+                              "خواهد", "دارد", "باید", "نباید",
+                              "تواند", "می‌تواند", "نمی‌تواند",
+                              "توانند", "نخواهد", "شود", "می‌شود",
+                              "نمیشود", "گردد", "می‌گردد") \
+                and b not in _CLAUSE_LINK_WORDS \
+                and not _is_verbish(b):
+            raw_a = alpha[i][0]
+            # a conditional legitimizes verb+subject only inside
+            # its own clause («اگر … کند نمازش…»); an اگر two
+            # clauses earlier does not («…دهد؟ کامل را نمازش آیا
+            # بگیرد سبقت…»)
+            _clause_start = 0
+            for _j in range(i - 1, -1, -1):
+                if alpha[_j][0].rstrip().endswith(
+                        ("،", "؛", ":", "：", "؟", "!", ".")):
+                    _clause_start = _j + 1
+                    break
+            if not raw_a.rstrip().endswith(("،", "؛", ":", "：")) \
+                    and not any(w in _CONDITIONAL_WORDS
+                                for w in toks[_clause_start:i]) \
+                    and len(toks) - i >= 4:
+                sig += 1  # finite verb, then a fresh noun phrase
+    # detached Arabic suffix pronouns («تناول ه»): Arabic spellings
+    # (ه/ي/ك/ني) never stand alone in Persian either; ها/هم need an
+    # Arabic context (they are ordinary Persian words)
+    _ar_ctx = arabic or any(
+        t in ("في", "على", "إلى", "عن", "أن", "إن", "الذي", "التي",
+              "كان", "يكون", "قد", "لم", "لن") for t in toks)
+    for i, t in enumerate(toks):
+        if i == 0:
+            continue
+        if t in ("ه", "ي", "ك", "ني", "نا", "كم", "كن", "هن") \
+                or (_ar_ctx and t in ("ها", "هم")):
+            sig += 2
+            break
+    # a verbless pre-colon segment opening with از and carrying an
+    # ordinal («از بعد دو آن دوم: اگر زن…») is a reversed heading
+    # fragment glued to the sentence it introduces
+    for i, r in enumerate(raw[:7]):
+        if ":" in r or "：" in r:
+            head = toks[:i + 1]
+            if "از" in head and any(t in _ordinals for t in head) \
+                    and not any(_is_verbish(t) for t in head):
+                sig += 1
+            break
+    # measure noun + numeral («رکعت 400», «روز بیست», «رکعت
+    # دوازده»): Persian numerals precede the noun; the reversed
+    # order is extraction word-order damage (label+numeral like
+    # «صفحه 400» stays legitimate and is not in the measure set)
+    _raw_clean = [_clean_tok(r) for r in raw]
+    for a, b in zip(_raw_clean, _raw_clean[1:]):
+        if a in _measure and (b in _numerals
+                              or re.fullmatch(r"[0-9۰-۹٠-٩]+", b or "")):
+            sig += 1
+    # extraction debris inside tokens: bracket glyphs glued into a
+    # word («می]طلب[») and digit-flipped numbers («001» for 100)
+    if any(re.search(r"[A-Za-z\u0600-\u06FF][\[\]][A-Za-z\u0600-\u06FF]",
+                     r) for r in raw):
+        sig += 1
+    if any(re.fullmatch(r"[0-9۰-۹٠-٩]{3,}", _clean_tok(r))
+           and _clean_tok(r)[0] in "0۰٠"
+           and int(re.sub(r"\D", "", _clean_tok(r)) or 0) > 0
+           for r in raw if _clean_tok(r)):
+        sig += 1
+    # footnote gloss glued into the main sentence («و به زمین
+    # (1) منظور، اذان دومِ…»): a bare footnote marker followed
+    # by gloss text is page-bottom debris, not prose
+    for _i, _r in enumerate(raw[:-1]):
+        if re.fullmatch(r"\([0-9۰-۹٠-٩]+\)", _r.strip("،؛")) \
+                and _clean_tok(raw[_i + 1]) in (
+                    "منظور", "یعنی", "مراد", "توضیح", "پاورقی"):
+            sig += 2
+            break
+    # Round-3 seams (2026-12-17 evening re-measurement): Q&A
+    # label interleaves and word-reversal seams the round-2
+    # rules let through («جایز نیست حتی پرسش: در بازگشت…»,
+    # «اگر پرسش 134:…», «خواندن یا است بهتر وقتش…»,
+    # «این است که شکستن نماز پیش از این حد.»)
+    _labels = ("پرسش", "پاسخ", "سؤال", "سوال", "جواب")
+
+    def _labelled(idx: int) -> bool:
+        # a Q&A label carries its colon («پرسش:», «پرسش 136 :»);
+        # the book-title phrase «پرسش و پاسخ» has none and is
+        # not a label seam
+        if idx >= len(alpha):
+            return False
+        _r = alpha[idx][0]
+        if ":" in _r or "：" in _r:
+            return True
+        if idx + 1 < len(alpha):
+            _n = alpha[idx + 1][0]
+            if _n.startswith((":", "：")):
+                return True
+            if re.fullmatch(r"[0-9۰-۹٠-٩]+", _clean_tok(_n)) \
+                    and idx + 2 < len(alpha) \
+                    and alpha[idx + 2][0].startswith((":", "：")):
+                return True
+        return False
+
+    for i, (a, b) in enumerate(zip(toks, toks[1:])):
+        if i in _alpha_bounds:
+            continue
+        if a in ("اگر", "چون", "وقتی", "هرگاه", "حتی", "اما",
+                 "ولی", "زیرا", "بلکه", "پس", "و", "که") \
+                and b in _labels and _labelled(i + 1):
+            sig += 2  # conjunction glued to a Q&A label: two
+            # interleaved Q&A streams, never logical prose
+        if a == "یا" and b in ("است", "بود", "شد", "نیست",
+                               "باشد", "شود"):
+            sig += 1  # «خواندن یا است»: یا needs its second
+            # alternative before the copula
+        if a in ("خواهم", "خواهی", "خواهد", "خواهیم", "خواهید",
+                 "خواهند", "نخواهم", "نخواهد", "نخواهیم") \
+                and not _is_verbish(b) \
+                and b not in _CLAUSE_LINK_WORDS \
+                and b not in ("که", "و", "اما", "ولی", "اگر"):
+            sig += 1  # «خواهیم رمضان»: the future auxiliary
+            # takes a past stem, never a bare noun
+        if a in ("است", "بود", "شد", "نیست", "باشد") \
+                and (b in _PREDICATE_ADJ
+                     or (len(b) >= 3 and b.endswith("ه"))) \
+                and i + 2 < len(toks) \
+                and toks[i + 2] not in _CLAUSE_LINK_WORDS \
+                and not _is_verbish(toks[i + 2]) \
+                and toks[i + 2] not in ("که",):
+            sig += 1  # «است بهتر وقتش»: copula + adjective +
+            # noun is the reversed «بهتر است» predicate
+    # a Q&A label deep inside a piece with no sentence boundary
+    # before it («…حد. اگر نیت… پاسخ:» pieces are split by the
+    # reader, but «…نیست حتی پرسش:» is one piece)
+    for i, t in enumerate(toks):
+        if i >= 4 and t in _labels and (i - 1) not in _alpha_bounds \
+                and _labelled(i):
+            _prev_raw = alpha[i - 1][0] if i - 1 < len(alpha) else ""
+            if not _prev_raw.rstrip().rstrip("»\"'’)]").endswith(
+                    (".", "؟", "!", "…", ":", "：")):
+                sig += 1
+            break
+    # verbless که-clause closing a piece («این است که شکستن
+    # نماز پیش از این حد.»): که introduces a clause that must
+    # carry its own verb
+    for i, t in enumerate(toks):
+        if t == "که" and len(toks) - i >= 4:
+            _tail = toks[i + 1:]
+            if not any(_is_verbish(x) or x in _COPULA_EXTRA
+                       for x in _tail):
+                sig += 2
+            break
+    # colon + verbless tail («…وقت معینی دارند: با پرداخت.»):
+    # a clause fragment glued after the colon (the segment
+    # between the first colon and the next full stop)
+    _cm = re.search(r"[:：]([^.؟!…]*)", s or "")
+    if _cm:
+        _tt = [t for t in (_clean_tok(x) for x in _cm.group(1).split())
+               if t and t.replace("\u200c", "").isalpha()]
+        if 1 <= len(_tt) <= 3 and len(toks) >= 5 \
+                and not any(_is_verbish(x) for x in _tt):
+            sig += 1
+    # preposition + word fragment («دوباره از تدا به عنوان
+    # مثال»): a fragment noun after a preposition is the tail
+    # of a longer word («ابتدا»)
+    if any(a in ("از", "به", "در", "با", "بر", "برای")
+           and _is_split_fragment(b)
+           for a, b in zip(toks, toks[1:])):
+        sig += 1
+    # preposition + finite verb («یکی از ندارد»): a Persian
+    # preposition takes a noun phrase, never a finite verb;
+    # predicate adjective + conditional («ازدواج باطل اگر»)
+    # is the reversed «اگر … باطل»
+    if not arabic:
+        def _strong_finite(b: str) -> bool:
+            bz = b.replace("\u200c", "")
+            if b in _FRAG_COPULA:
+                return True
+            # می/نمی compounds only with a verb stem («می‌شود»):
+            # nouns that merely begin with می («میقات», «میدان»,
+            # «میوه») are not verbs («از میقات احرام ببندد» is
+            # clean prose, شرائع الإسلام حج تمتع)
+            for _pfx in ("نمی", "می"):
+                if bz.startswith(_pfx) and len(bz) > len(_pfx) + 1:
+                    _stem = bz[len(_pfx):]
+                    if _stem in _FA_VERB_STEMS or re.fullmatch(
+                            r".+(د|ند|یم|ید|م|ی)", _stem):
+                        return True
+            if b in ("دارد", "ندارد", "خواهد", "خواهند", "تواند",
+                     "می‌تواند", "نمی‌تواند", "باید", "شاید"):
+                return True
+            return any(bz.endswith(_suf) and bz[:-len(_suf)] in (
+                "کرد", "خواند", "گفت", "داد", "گرفت", "آمد",
+                "رفت", "نوشت", "خواست", "گذاشت", "شد", "بود",
+                "ماند", "نشست", "ایستاد", "خوابید", "افتاد",
+                "آورد", "برد", "خورد", "زد", "دید", "شنید",
+                "دانست", "توانست", "پذیرفت", "گذارد", "نمود")
+                for _suf in ("ند", "یم", "ید"))
+        if any(a in ("از", "به", "در", "با", "بر", "برای", "تا")
+               and _strong_finite(b)
+               for a, b in zip(toks, toks[1:])):
+            sig += 2  # «به سوی خداوند در کردند»: a preposition
+            # never governs an unambiguously finite verb
+        elif any(a in ("از", "به", "در", "با", "بر", "برای", "تا")
+                 and _is_verbish(b)
+                 for a, b in zip(toks, toks[1:])):
+            sig += 1
+        if any(a in _PREDICATE_ADJ
+               and b in ("اگر", "چون", "وقتی", "هرگاه")
+               for a, b in zip(toks, toks[1:])):
+            sig += 1
+    # tail cut mid-word («…احکام نورانی اسل»): the last token
+    # is a word fragment and no terminal punctuation closes
+    # the sentence
+    if toks and not (s or "").rstrip().rstrip("»\"'’)]").endswith(
+            (".", "؟", "!", "…")):
+        _last = toks[-1]
+        if _is_split_fragment(_last) and len(toks) >= 5:
+            sig += 2
+        # dangling conjunction tail («…از انواع معادن و
+        # جواهرات حتی»): a clause cut where its continuation
+        # begins
+        if _last in ("حتی", "و", "که", "اما", "ولی", "پس",
+                     "یا", "اگر", "چون", "بلکه", "البته"):
+            sig += 2
+    # closing quote glued to a footnote digit mid-clause
+    # («بیش از آن »3 شود»): visual-order extraction flipped
+    # the quote and its marker into the clause
+    if re.search(r"[»«]\s*[0-9۰-۹٠-٩]", s or ""):
+        sig += 1
+    # adjacent duplicated word («روزه احکام احکام بیان پیش
+    # بیمار»): extraction repeated a token inside a reversed
+    # interleave; legitimate reduplication («رفته رفته»)
+    # occurs in the library and stays
+    if any(a == b and len(a) >= 4
+           and _phrase_df(a + " " + b) == 0
+           for a, b in zip(toks, toks[1:])):
+        sig += 1
+    # reversed Arabic noun phrase («المتعین الواجب الصیام» for
+    # «الصیام الواجب المتعین», «لله والحمد» for «والحمد لله»):
+    # the forward pair never occurs, the backward pair is
+    # established vocabulary
+    if arabic:
+        _rev_pairs = 0
+        for a, b in zip(toks, toks[1:]):
+            if ((a.startswith("ال") and b.startswith("ال"))
+                    or a in ("لله", "بالله", "لرسوله")) \
+                    and _phrase_df(a + " " + b) == 0 \
+                    and _phrase_df(b + " " + a) >= 10:
+                _rev_pairs += 1
+        sig += min(_rev_pairs, 2)
+    # copula-less predicate ending («خوردن و آشامیدن در آن‌ها
+    # مکروه»): formal Persian predicates close with a copula;
+    # Arabic nominal sentences are exempt
+    if toks and not arabic and toks[-1] in _PREDICATE_ADJ \
+            and not any(_is_verbish(x) for x in toks):
+        sig += 1
+    # verbless topic list («طهارت نماز روزه اعتکاف) - احکام
+    # شرعی عبادات…»): a contents line, not prose. Arabic
+    # verbs count as verbs («قد تعرض - قدس سره - لترجمة…» is
+    # prose with parenthetical dashes, not a list)
+    # a leading dash is a footnote/list marker («… - انجیل متی:
+    # اصحاح بیست و یک.» — the «…» is our own elision furniture),
+    # not a topic-list separator: only a dash with prose before
+    # it counts
+    _s_body = re.sub(r"^\s*(…|\.\.\.)?\s*[-–—]\s*", "", s or "")
+    if len(toks) >= 6 and not any(_is_verbish(x)
+                                  or _ar_verb_shape(x)
+                                  for x in toks) \
+            and (" - " in _s_body or ") -" in _s_body):
+        sig += 2
+    return sig
+
+
+@lru_cache(maxsize=8192)
+def _impossible_bigrams(s: str) -> tuple[int, int]:
+    """(count, longest run) of bigrams that never occur in the
+    library although both words are common vocabulary: the local
+    signature of clause-order scrambling («بیان بداند», «بداند
+    نمازش», «نمازش شروع» — three in a row). Clean prose carries at
+    most one such bigram by chance."""
+    raw = (s or "").split()
+    toks = [t for t in (_clean_tok(x) for x in raw)
+            if t and t.replace("\u200c", "").isalpha()]
+    # bigrams never cross a sentence boundary inside a merged
+    # sentence («…است میشود. رکعت 400…»): the boundary bigram is
+    # an artifact of joining, not of the source text
+    _bounds = set()
+    _ai = -1
+    for r in raw:
+        t = _clean_tok(r)
+        if t and t.replace("\u200c", "").isalpha():
+            _ai += 1
+            if r.rstrip().rstrip("»\"'’)]").endswith(
+                    (".", "؟", "!", "؛", "…")):
+                _bounds.add(_ai)
+        elif _ai >= 0 and r.rstrip().rstrip("»\"'’)]").endswith(
+                (".", "؟", "!", "؛", "…")):
+            _bounds.add(_ai)  # standalone punct token («بیم . آنچه»)
+    count = 0
+    run = 0
+    best_run = 0
+    for i, (a, b) in enumerate(zip(toks, toks[1:])):
+        if i in _bounds:
+            run = 0
+            continue
+        # ZWNJ compounds normalize to multi-word phrases whose
+        # frequency understates the bigram («گفته می‌شود»)
+        if "\u200c" in a or "\u200c" in b:
+            run = 0
+            continue
+        if _phrase_df(a + " " + b) == 0 \
+                and min(_token_df(a), _token_df(b)) >= 200:
+            count += 1
+            run += 1
+            best_run = max(best_run, run)
+        else:
+            run = 0
+    return count, best_run
+
+
+def _context_gain(prev_t: str, orig_mid: str, new_mid: str,
+                  next_t: str) -> float:
+    """Log phrase-frequency gain of replacing a token (or token
+    pair) with a repair candidate, judged by its neighbours."""
+    import math as _math
+    def _lp(p: str) -> float:
+        if not p:
+            return 0.0
+        v = _phrase_df(p)
+        # a neighbour phrase that never occurs is strong damage
+        # evidence («شب طرف»): penalize it beyond log1p(0)=0
+        return _math.log1p(v) - (2.0 if v == 0 else 0.0)
+    orig = 0.0
+    new = 0.0
+    o_parts = orig_mid.split()
+    if prev_t:
+        orig += _lp(prev_t + " " + o_parts[0])
+        new += _lp(prev_t + " " + new_mid)
+    for x, y in zip(o_parts, o_parts[1:]):
+        orig += _lp(x + " " + y)
+    if next_t:
+        orig += _lp(o_parts[-1] + " " + next_t)
+        new += _lp(new_mid + " " + next_t)
+    return new - orig
+
+
+_GLUED_SUFFIX_PARTS = {"ی", "ها", "های", "ان", "گان", "مند", "وار",
+                       "کار", "گر", "بان", "ستان", "زار", "گاه",
+                       "دان", "نامه", "شده", "کرده", "تر", "ترین",
+                       "شان", "تان", "مان", "اش", "ام", "ات", "انی"}
+_GLUED_PREFIX_PARTS = {"باز", "پیش", "پس", "سر", "دل", "نشان", "می",
+                       "نمی", "در", "بر", "فرا", "فرو", "وا", "هم",
+                       "بی", "نا", "غیر", "ضد", "خود", "همه", "دست",
+                       "کار", "نماز", "ال"}
+
+
+def _segment_glued(t: str) -> list[str] | None:
+    """Segment a rare token into 2-4 common words («پیدرپیبودن»
+    -> پی/در/پی/بودن): multi-part glue the two-part split check
+    cannot see. Deterministic on token DF alone (phrase scores
+    only rank segmentations), so glyph scoring does not flip
+    under phrase-query contention. Morphology (prefix/suffix
+    parts) is not glue."""
+    if len(t) < 7 or _token_df(t) >= 100:
+        return None
+    import math as _math
+    best: dict[int, tuple[float, list[str]]] = {0: (0.0, [])}
+    for i in range(len(t)):
+        if i not in best:
+            continue
+        score, parts = best[i]
+        if len(parts) >= 4:
+            continue
+        for j in range(i + 2, len(t) + 1):
+            part = t[i:j]
+            if j < len(t) and len(t) - j < 2:
+                continue
+            if len(part) <= 2 and part not in _SHORT_OK:
+                continue  # segmentation parts are real words;
+                # glyph fragments («شه اد ته ای») are indexed
+                # often enough to pass a bare DF test and must
+                # never re-split a repaired word
+            df = _token_df(part)
+            if df < 500:
+                continue
+            if not parts and part in _GLUED_PREFIX_PARTS:
+                continue
+            if j == len(t) and part in _GLUED_SUFFIX_PARTS:
+                continue
+            add = _math.log1p(df)
+            if parts:
+                _ph = _phrase_df(parts[-1] + " " + part)
+                if _ph < 2:
+                    continue  # glued parts were separate words:
+                    # their phrase occurs in the library
+                    # («آخرالزمانی» is آخر+الزمانی, not آخر ال
+                    # زمانی — «آخر ال» never occurs)
+                add += _math.log1p(_ph)
+            cand = (score + add, parts + [part])
+            if j not in best or cand[0] > best[j][0]:
+                best[j] = cand
+    if len(t) in best and len(best[len(t)][1]) >= 2:
+        return best[len(t)][1]
+    return None
+
+
+# Short tokens that legitimately stand alone in Persian/Arabic
+# prose and citations; anything else of length <=2 (or length 3
+# with low frequency) inside a sentence is a glyph-split
+# fragment («شه اد ته ای», «مسا فر تش», «تع یی نش ده»).
+_SHORT_OK = {
+    "و", "در", "به", "از", "را", "که", "یا", "هم", "ای", "او",
+    "ما", "تو", "وی", "هر", "چه", "تا", "بر", "با", "نه", "بی",
+    "پس", "جا", "سر", "شب", "آب", "حق", "دو", "سه", "ده", "آن",
+    "این", "نیز", "اگر", "اما", "چون", "فی", "من", "لا", "لم",
+    "لن", "هو", "هي", "هی", "قد", "بل", "ثم", "عن", "كل", "کل",
+    "أن", "إن", "ان", "أي", "ما", "أو", "في", "على", "علی",
+    "إلى", "الی", "ع", "ص", "ج", "س", "ق", "ه", "ی", "ن", "م",
+    "أ", "إ", "آ", "ال", "به", "بی", "می", "نمی", "خواهد",
+    "بن", "آل", "ذو", "أب", "أم", "أخ", "عم",
+}
+
+
+def _is_split_fragment(t: str) -> bool:
+    tz = (t or "").replace("\u200c", "")
+    if not tz or not tz.isalpha():
+        return False
+    if tz in _SHORT_OK:
+        return False
+    if len(tz) <= 2:
+        return True
+    if len(tz) == 3 and _token_df(tz) < 200:
+        return True
+    return False
+
+
+def _frag_flags(toks: list) -> list:
+    """Fragment flags for a token list; a standalone «ال» is a
+    detached Arabic article — a fragment in Persian prose
+    («آخر ال زمانی») but legitimate in Arabic text."""
+    persian = any(t in ("را", "که", "است", "می‌شود", "نمی‌شود",
+                        "برای", "این", "آن") or "\u200c" in t
+                  or any(c in t for c in "پچگژ") for t in toks)
+    flags = [_is_split_fragment(t) or (persian and t == "ال")
+             for t in toks]
+    # a lone letter before a rare word whose join is common
+    # vocabulary («س بحان» -> «سبحان») is a split first glyph,
+    # even though the letter alone is a valid abbreviation
+    for i in range(len(toks) - 1):
+        if len(toks[i]) == 1 and len(toks[i + 1]) >= 3 \
+                and _token_df(toks[i + 1]) < 200 \
+                and _token_df(toks[i] + toks[i + 1]) >= 100 \
+                and _phrase_df(toks[i] + " " + toks[i + 1]) == 0:
+            flags[i] = True
+    return flags
+
+
+def _join_variants(parts: list) -> list:
+    """Join candidates for a glyph-split run: the plain join,
+    joins collapsing a doubled boundary letter («هه ای» ->
+    «های», «تع یی نش ده» -> «تعیینشده»): PDF extraction
+    duplicates the letter at the split point. ZWNJ forms of
+    suffix compounds («شهادت‌های», «تعیین‌شده») join the
+    candidates too: the library writes them with ZWNJ, so
+    their glued forms score as rare tokens."""
+    full = "".join(parts).replace("\u200c", "")
+    out = [full]
+    for k, p in enumerate(parts):
+        pz = p.replace("\u200c", "")
+        if len(pz) >= 2 and pz[-1] == pz[-2]:
+            out.append("".join(
+                parts[:k] + [pz[:-1]] + parts[k + 1:]).replace(
+                "\u200c", ""))
+    for suf in ("شده", "های", "ها", "ای", "گان", "مند", "وار",
+                "ستان", "زار", "گاه", "نامه", "کرده", "ترین",
+                "تر", "ی"):
+        if full.endswith(suf) and len(full) > len(suf) + 2:
+            out.append(full[:-len(suf)] + "\u200c" + suf)
+            break
+    return out
+
+
+def _best_join(parts: list, prev_t: str, next_t: str):
+    """Best context-validated join of a split run, or None.
+    Common joins (df>=100) need a modest context gain; rarer
+    joins (df>=20, e.g. ZWNJ-less «شهادتهای») need a strong
+    one."""
+    best = None
+    _internal_zero = all(
+        _phrase_df(a + " " + b) == 0
+        for a, b in zip(parts, parts[1:]))
+    for cand in _join_variants(parts):
+        df = _token_df(cand)
+        if df < 10:
+            continue
+        gain = _context_gain(prev_t, " ".join(parts), cand, next_t)
+        if (df >= 100 and gain >= 1.2) or (df >= 20 and gain >= 2.0) \
+                or (df >= 10 and gain >= 2.5) \
+                or (df >= 10 and _internal_zero):
+            # a unique sentence gives no context phrases either
+            # way («آخر ال زمانی»): when every split bigram is
+            # impossible and the join is real vocabulary, the
+            # join is the repair
+            if best is None or gain > best[1]:
+                best = (cand, gain)
+    return best[0] if best else None
+
+
+@lru_cache(maxsize=4096)
+def _is_word_tail(t: str) -> bool:
+    """A fragment that is the tail of a common longer word
+    («تدا» of «ابتدا»): some 1-2 letter prefix restores a
+    common vocabulary word. A merely rare whole word («تست»)
+    has no such prefix and is not a tail."""
+    if not t or len(t) > 5:
+        return False
+    letters = "ابپتثجچحخدذرزژسشصضطظعغفقکگلمنوهی"
+    for p in letters:
+        if _token_df(p + t) >= 500:
+            return True
+    for p1 in letters:
+        for p2 in letters:
+            if _token_df(p1 + p2 + t) >= 500:
+                return True
+    return False
+
+
+def _split_run_damage(s: str) -> int:
+    """Glyph-split runs the pair-merge detector misses: two or
+    more fragment tokens inside a 5-token window («شه اد ته
+    ای چهارگانه», «تع یی نش ده», «جر ال اس ود»), or a single
+    fragment whose join with its neighbours is a common word
+    the neighbours support («س بحان» -> «سبحان», «فر رود ین»
+    -> «فروردین»). Fragment status is shape-based, not
+    frequency-based: garbled chunks are indexed, so fragment
+    tokens like «هه» carry inflated document frequencies."""
+    toks = [t for t in (_clean_tok(x) for x in (s or "").split())
+            if t and t.replace("\u200c", "").isalpha()]
+    if len(toks) < 4:
+        return 0
+    frag = _frag_flags(toks)
+    if not any(frag):
+        return 0
+    n = 0
+    i = 0
+    while i < len(toks):
+        if not frag[i]:
+            i += 1
+            continue
+        # fragment run: fragments within a 5-token window
+        window = [j for j in range(i, min(i + 5, len(toks)))
+                  if frag[j]]
+        if len(window) >= 2:
+            n += 1
+            i = window[-1] + 1
+            continue
+        # single fragment: a context-supported join is damage;
+        # a fragment stranded between two impossible bigrams
+        # («از تدا به») is damage even when no join restores it
+        joined_ok = False
+        for lo in (i - 1, i):
+            for span in (2, 3, 4):
+                if lo < 0 or lo + span > len(toks):
+                    continue
+                prev_t = toks[lo - 1] if lo > 0 else ""
+                next_t = toks[lo + span] \
+                    if lo + span < len(toks) else ""
+                if _best_join(toks[lo:lo + span], prev_t, next_t):
+                    joined_ok = True
+                    break
+            if joined_ok:
+                break
+        if not joined_ok and 0 < i < len(toks) - 1 \
+                and _phrase_df(toks[i - 1] + " " + toks[i]) == 0 \
+                and _phrase_df(toks[i] + " " + toks[i + 1]) == 0 \
+                and _is_word_tail(toks[i]):
+            joined_ok = True
+        if joined_ok:
+            n += 1
+        i += 1
+    return n
+
+
+def _repair_split_runs(s: str) -> str | None:
+    """Join glyph-split runs into the vocabulary words they came
+    from («شه اد ته» -> «شهادت», «هه ای» -> «های», «س بحان» ->
+    «سبحان», «تع یی نش ده» -> «تعیینشده»). A join is adopted
+    only when the joined word is common vocabulary and reads
+    better with its neighbours than the split form."""
+    toks = (s or "").split()
+    if len(toks) < 4:
+        return None
+    cores = [_clean_tok(t) for t in toks]
+    _ff = _frag_flags([c for c in cores if c])
+    _frag_map = {}
+    _fi = 0
+    for _ci, _c in enumerate(cores):
+        if _c:
+            _frag_map[_ci] = _ff[_fi]
+            _fi += 1
+
+    def _is_frag_at(idx):
+        return _frag_map.get(idx, False)
+
+    out = []
+    changed = False
+    i = 0
+    while i < len(toks):
+        best = None  # (span, joined)
+        frag_here = _is_frag_at(i)
+        frag_next = i + 1 < len(toks) and _is_frag_at(i + 1)
+        if frag_here or frag_next:
+            for span in (4, 3, 2):
+                if i + span > len(toks):
+                    continue
+                parts = cores[i:i + span]
+                if not all(parts):
+                    continue
+                if not any(_is_frag_at(i + k)
+                           for k in range(span)):
+                    continue
+                prev_t = cores[i - 1] if i > 0 else ""
+                next_t = cores[i + span] \
+                    if i + span < len(toks) else ""
+                cand = _best_join(parts, prev_t, next_t)
+                if cand:
+                    best = (span, cand)
+                    break
+        if best:
+            span, cand = best
+            trail = toks[i + span - 1][
+                len(toks[i + span - 1].rstrip("،؛:.؟!")):]
+            out.append(cand + trail)
+            changed = True
+            i += span
+        else:
+            out.append(toks[i])
+            i += 1
+    if not changed:
+        return None
+    cand = re.sub(r"\s+", " ", " ".join(out)).strip()
+    if _split_run_damage(cand) < _split_run_damage(s) \
+            and _sentence_readable(cand):
+        return cand
+    return None
+
+
+@lru_cache(maxsize=8192)
+def _glyph_damage_count(s: str) -> int:
+    """Glyph-split / glyph-swap damage with a context-validated
+    repair available («زی اد» -> «زیاد», «کاال» -> «کالا»,
+    «نمی ساعت» -> «نیم ساعت»): split pairs whose merge reads far
+    better with its neighbours, and tokens whose adjacent-letter
+    swap does. Zero on clean prose. Phrase queries are the cost
+    driver, so candidates are prefiltered by token frequency and
+    the sentence's own bigram frequencies are computed once."""
+    import math as _math
+    toks = [t for t in (_clean_tok(x) for x in (s or "").split())
+            if t and t.replace("\u200c", "").isalpha()]
+    if len(toks) < 3:
+        return 0
+    # replacement characters are unrecoverable glyph loss
+    # («أهل ا��بيت»): each run is damage
+    _fffd = len(re.findall(r"\ufffd+", s or ""))
+    _bdf_cache: dict[int, int] = {}
+
+    def _bdf(i: int) -> int:
+        if i not in _bdf_cache:
+            _bdf_cache[i] = _phrase_df(toks[i] + " " + toks[i + 1])
+        return _bdf_cache[i]
+
+    def _lp(v: int) -> float:
+        return _math.log1p(v) - (2.0 if v == 0 else 0.0)
+
+    n = 0
+    i = 0
+    while i < len(toks):
+        if i + 1 < len(toks):
+            a, b = toks[i], toks[i + 1]
+            merged = (a + b).replace("\u200c", "")
+            # a detached suffix («خداوند ی») is glyph-split damage
+            # on token frequencies alone — no phrase context
+            # needed, so the count is contention-stable
+            if b.replace("\u200c", "") in ("ی", "ای", "ها") \
+                    and len(a) >= 3 and _token_df(a) >= 500 \
+                    and _token_df(merged) >= 500:
+                n += 1
+                i += 2
+                continue
+            if len(a) >= 2 and len(b) >= 2 \
+                    and (min(len(a), len(b)) <= 3
+                         or min(_token_df(a), _token_df(b)) < 100) \
+                    and _token_df(merged) >= 50:
+                orig = _lp(_bdf(i))
+                new = 0.0
+                if i > 0:
+                    orig += _lp(_bdf(i - 1))
+                    new += _lp(_phrase_df(toks[i - 1] + " " + merged))
+                if i + 2 < len(toks):
+                    orig += _lp(_bdf(i + 1))
+                    new += _lp(_phrase_df(merged + " " + toks[i + 2]))
+                if new - orig >= 0.8:
+                    n += 1
+                    i += 2
+                    continue
+        if "\u200c" in toks[i]:
+            i += 1
+            continue  # a ZWNJ compound («شهادت‌های») is a
+            # well-formed word; swap/glue checks on its stripped
+            # form invent damage («شهادتهاي»)
+        t = toks[i].replace("\u200c", "")
+        # glued tokens («اللهاکبر», «سوماذا», «وشود»): a rare token
+        # that splits into two common words that actually occur
+        # together; suffix splits («مسلمانی», «مادرانشان») are
+        # ordinary morphology, not glue
+        if len(t) >= 4 and _token_df(t) < 100:
+            _glued = t.startswith("و") and _token_df(t) < 100 \
+                and _token_df(t[1:]) >= 500
+            if not _glued and len(t) >= 6:
+                _suf = {"ی", "ها", "های", "ان", "گان", "مند", "وار",
+                        "کار", "گر", "بان", "ستان", "زار", "گاه",
+                        "دان", "نامه", "شده", "کرده", "تر", "ترین",
+                        "شان", "تان", "مان", "اش", "ام", "ات", "انی"}
+                _prefix = {"باز", "پیش", "پس", "سر", "دل", "نشان",
+                           "می", "نمی", "در", "بر", "فرا", "فرو",
+                           "وا", "هم", "بی", "نا", "غیر", "ضد",
+                           "خود", "همه", "دست", "کار", "نماز", "ال"}
+                _glued = any(
+                    len(t[:k]) >= 3 and len(t[k:]) >= 3
+                    and t[k:] not in _suf
+                    and t[:k] not in _prefix
+                    and t[k:] not in _FA_VERB_STEMS
+                    and _token_df(t[:k]) >= 500
+                    and _token_df(t[k:]) >= 500
+                    and _phrase_df(t[:k] + " " + t[k:]) >= 2
+                    for k in range(2, len(t) - 1))
+            if not _glued and _segment_glued(t):
+                _glued = True
+            if _glued:
+                n += 1
+                i += 1
+                continue
+        if len(t) >= 3:
+            # swap checks run on rare tokens, on نمی/می (the
+            # common-token swap class: «نمی ساعت» -> «نیم ساعت»),
+            # and on tokens with an impossible neighbour phrase
+            # («شب طرف» -> «شب فطر»)
+            _swap_check = _token_df(t) < 1000 or t in ("نمی", "می")
+            if not _swap_check and _token_df(t) < 20000:
+                _swap_check = (i > 0 and _bdf(i - 1) == 0) \
+                    or (i + 1 < len(toks) and _bdf(i) == 0)
+            if _swap_check:
+                orig = (_lp(_bdf(i - 1)) if i > 0 else 0.0) \
+                    + (_lp(_bdf(i)) if i + 1 < len(toks) else 0.0)
+                for j in range(len(t) - 1):
+                    v = t[:j] + t[j + 1] + t[j] + t[j + 2:]
+                    if v == t or _token_df(v) < 30:
+                        continue
+                    new = 0.0
+                    if i > 0:
+                        new += _lp(_phrase_df(toks[i - 1] + " " + v))
+                    if i + 1 < len(toks):
+                        new += _lp(_phrase_df(v + " " + toks[i + 1]))
+                    if new - orig >= 0.8:
+                        n += 1
+                        break
+        i += 1
+    # tripled-letter gibberish («تقصذذذذ», «الصذذذذةة»): no
+    # Persian/Arabic word carries the same letter 3+ times in
+    # a row outside extraction damage
+    if any(re.search(r"(.)\1\1", t) and len(t) >= 4
+           for t in toks):
+        n += 1
+    # a lone letter stranded before a rare word whose join is a
+    # common word («س بحان» -> «سبحان»): the letter is the word's
+    # first glyph, split off by extraction
+    for _i in range(len(toks) - 1):
+        _a, _b = toks[_i], toks[_i + 1]
+        if len(_a) == 1 and len(_b) >= 3 and _token_df(_b) < 200:
+            _j = _a + _b
+            if _token_df(_j) >= 100 \
+                    and _phrase_df(_a + " " + _b) == 0:
+                n += 1
+                break
+    return n + _fffd + _split_run_damage(s)
+
+
+@lru_cache(maxsize=8192)
+def _seam_drop(s: str) -> bool:
+    """A readable sentence that must still never display: hard
+    seams in combination, impossible-bigram runs, or unrepairable
+    glyph damage. Repair is attempted first; this is the drop
+    rule when repair fails."""
+    hard = _word_order_hard_signals(s)
+    imp, run = _impossible_bigrams(s)
+    glyph = _glyph_damage_count(s)
+    # impossible-bigram density, not raw count: long logical
+    # sentences accumulate rare-but-valid name/number bigrams
+    _nb = max(len([t for t in (_clean_tok(x) for x in (s or "").split())
+                   if t and t.replace("\u200c", "").isalpha()]) - 1, 1)
+    if run >= 3 or (imp >= 3 and imp / _nb >= 0.18):
+        return True
+    if hard >= 2:
+        return True
+    if hard >= 1 and (imp >= 2 or glyph >= 1):
+        return True
+    if glyph >= 2:
+        return True
+    if imp >= 3 and glyph >= 1:
+        return True  # scrambled + glyph-split together («روزه
+        # پراکنده بگیرد… از تدا به عنوان مثال…»)
+    if hard >= 1:
+        ng = _ngram_avg(s)
+        if ng is not None and ng < 2.6:
+            return True
+    # word-order reversal keeps valid bigrams but destroys
+    # trigrams («در جهاد مفهوم بررسی - است بهشت درب…»:
+    # trigram-zero share 0.75; clean prose stays under ~0.3)
+    _toks = [t for t in (_clean_tok(x) for x in (s or "").split())
+             if t and t.replace("\u200c", "").isalpha()]
+    if len(_toks) >= 8 and imp >= 3:
+        _z = sum(1 for a, b, c in zip(_toks, _toks[1:], _toks[2:])
+                 if _phrase_df(a + " " + b + " " + c) == 0)
+        if _z / max(len(_toks) - 2, 1) >= 0.6:
+            return True
+    if not _arabic_dominant(s):
+        ng = _ngram_avg(s)
+        if ng is not None and ng < 2.0 and imp >= 2:
+            return True
+    return False
+
 _DF_CACHE: dict[str, int] = {}
 
 def _unknown_share(alpha_toks: list[str]) -> float:
@@ -1746,6 +2831,11 @@ def _sentence_readable(s: str) -> bool:
     diacritic fragment soup, mojibake, and vocabulary-foreign text."""
     if not s or "\ufffd" in s:
         return False
+    # a leading elision marker is display furniture joining
+    # passage sentences, not part of the sentence judged
+    s = s.lstrip("… ").lstrip(".")
+    if not s:
+        return False
     if _is_reversed_text(s):
         return False
     toks = [_clean_tok(t) for t in s.split()]
@@ -1764,6 +2854,15 @@ def _sentence_readable(s: str) -> bool:
     # legitimately open with a verb)
     if len(alpha) >= 3 and (alpha[-1] in _PREP_END_WORDS
                             or alpha[-1].startswith("لأن")):
+        return False
+    # a Persian sentence cannot end on a bare participle
+    # («…با نبود آن عقد و داشته.»): the auxiliary is missing
+    if len(alpha) >= 4 and alpha[-1] in _FRAG_PARTICIPLE \
+            and not _arabic_dominant(s):
+        return False
+    # nor on a bare verb prefix («…این گونه تقسیم می:»): the
+    # verb stem was cut at a chunk/sentence boundary
+    if len(alpha) >= 3 and alpha[-1] in ("می", "نمی"):
         return False
     if len(alpha) >= 6:
         if alpha[0] in _VERB_START_WORDS \
@@ -1794,6 +2893,12 @@ def _sentence_readable(s: str) -> bool:
             return False
         if any(_ar_verb(a) and b in ("الذي", "التي", "الذين", "اللذين")
                for a, b in zip(alpha, alpha[1:])):
+            return False
+        # round-2 seams: two weighted hard seams (or one strong
+        # seam: «که را», «نمی ساعت», «أن أو», detached Arabic
+        # suffix) make the sentence unreadable, so the repair
+        # path owns it
+        if _seam_hard_count(s) >= 2:
             return False
     if len(alpha) >= 10:
         if sum(1 for t in alpha
@@ -1926,6 +3031,10 @@ def _token_reversedish(tok: str) -> bool:
     t = _clean_tok(tok)
     if not t or not t.replace("\u200c", "").isalpha():
         return False
+    if "\u200c" in t:
+        return False  # ZWNJ compounds («می‌رود») reverse to
+        # plausible-looking strings by accident; extraction
+        # reversal destroys the ZWNJ placement anyway
     if t in _REVERSED_COMMON:
         return True
     if len(t) < 3 or t in _COMMON_WORDS:
@@ -1989,7 +3098,8 @@ def _repair_segments(s: str) -> str | None:
     cand = re.sub(r"\s+", " ", " ".join(out)).strip()
     if _sentence_readable(cand) and _rev_count(cand) == 0 \
             and _word_order_hard_signals(cand) == 0 \
-            and not any(_token_reversedish(t) for t in cand.split()):
+            and not any(_token_reversedish(t) for t in cand.split()) \
+            and _word_order_repair_ok(cand, s):
         return cand
     # Per-token char reversal: some extraction layers reverse each
     # word's glyphs but keep word order («لا بجي اهيلع ،مميتلا
@@ -2007,7 +3117,8 @@ def _repair_segments(s: str) -> str | None:
     cand_b = re.sub(r"\s+", " ", " ".join(out_b)).strip()
     if _sentence_readable(cand_b) and _rev_count(cand_b) == 0 \
             and _word_order_hard_signals(cand_b) == 0 \
-            and not any(_token_reversedish(t) for t in cand_b.split()):
+            and not any(_token_reversedish(t) for t in cand_b.split()) \
+            and _word_order_repair_ok(cand_b, s):
         return cand_b
     return None
 
@@ -2067,6 +3178,18 @@ def _word_order_hard_signals(s: str) -> int:
     if any(_ar_verb3(a) and b in ("الذي", "التي", "الذين", "اللذين")
            for a, b in zip(alpha, alpha[1:])):
         sig += 1
+    # char-reversed tokens («نوكي» for «يكون», «هركذ» for
+    # «ذكرها»): reversed Arabic chunks are indexed, so their
+    # bigrams exist and the impossible-bigram gate stays silent;
+    # the reversed-token count is the only reliable signal
+    # (2026-12-17 round-3: a fully char-reversed Arabic sentence
+    # passed every gate with hard=0)
+    _revn = sum(1 for t in s.split() if _token_reversedish(t))
+    if _revn >= 4:
+        sig += 2
+    elif _revn >= 2:
+        sig += 1
+    sig += _seam_hard_count(s)
     return sig
 
 @lru_cache(maxsize=8192)
@@ -2116,20 +3239,30 @@ def _phrase_df(phrase: str) -> int:
     value when the library is too small to judge)."""
     if phrase in _PHRASE_DF_CACHE:
         return _PHRASE_DF_CACHE[phrase]
-    try:
-        if not _lib_big():
-            return 10 ** 9
-        from .retrieval import fts_conn_ready
-        from .normalize import normalize as _norm
-        conn = fts_conn_ready()
-        if conn is None:
-            return 10 ** 9
-        val = conn.execute(
-            "SELECT count(*) FROM (SELECT 1 FROM chunks_fts "
-            "WHERE chunks_fts MATCH ? LIMIT 500)",
-            ('"%s"' % _norm(phrase).replace('"', " "),)).fetchone()[0]
-    except Exception:
-        val = 0
+    for _attempt in range(5):
+        try:
+            if not _lib_big():
+                return 10 ** 9
+            from .retrieval import fts_conn_ready
+            from .normalize import normalize as _norm
+            conn = fts_conn_ready()
+            if conn is None:
+                return 10 ** 9
+            val = conn.execute(
+                "SELECT count(*) FROM (SELECT 1 FROM chunks_fts "
+                "WHERE chunks_fts MATCH ? LIMIT 500)",
+                ('"%s"' % _norm(phrase).replace('"', " "),)).fetchone()[0]
+            break
+        except Exception:
+            val = None
+            import time as _time
+            _time.sleep(0.02 * (_attempt + 1))
+    if val is None:
+        # transient FTS failure (contention during parallel
+        # cleaning): never cache it — a cached 0 made glyph/seam
+        # scoring nondeterministic across calls (2026-12-17);
+        # neutral huge value, like _token_df, and retry next call
+        return 10 ** 9
     _PHRASE_DF_CACHE[phrase] = val
     return val
 
@@ -2225,7 +3358,17 @@ def _word_order_repair_ok(cand: str, orig: str) -> bool:
         return False
     if orig.lstrip().startswith("(") and _is_fragment_head(orig):
         return False  # citation headings drop, never reverse
-    if _word_order_hard_signals(cand) >= 1 or _is_fragment_head(cand):
+    if _word_order_hard_signals(cand) >= 1 or _is_fragment_head(cand) \
+            or _is_strong_fragment_head(cand):
+        return False
+    # a repair must not win by amputating clean content: short
+    # truncation candidates game the n-gram average («جواب منیر
+    # 7 پرسش 692:» beating the full heading). Dropping a
+    # scrambled tail stays legal when the original is hard-seamed
+    if _word_order_hard_signals(orig) < 2 and len(orig.split()) >= 6 \
+            and len(cand.split()) < 0.6 * len(orig.split()) \
+            and not (_seam_hard_count(orig) >= 2
+                     and _seam_hard_count(cand) == 0):
         return False
     cb, ob = _bigram_avg(cand), _bigram_avg(orig)
     if cb is not None and ob is not None and cb < ob - 0.4 \
@@ -2301,6 +3444,12 @@ def _repair_broken_tokens(s: str) -> str | None:
                 "رسد", "آید", "گردد", "و", "ی", "می", "نمی"):
             toks.pop(0)
             changed = True
+    # multi-token glyph splits first («شه اد ته» -> «شهادت»):
+    # the pair merge below cannot see 3-4 token runs
+    _sr = _repair_split_runs(" ".join(toks))
+    if _sr:
+        toks = _sr.split()
+        changed = True
     def _core(tok: str) -> str:
         return _clean_tok(tok)
     def _swap_fix(core: str) -> str:
@@ -2317,6 +3466,8 @@ def _repair_broken_tokens(s: str) -> str | None:
 
     def _swap_fix_fresh(core: str) -> str:
         d0 = _token_df(core)
+        if d0 >= 1000:
+            return core  # common words are not glyph swaps («نیم»)
         def _swaps(w: str):
             return [w[:i] + w[i + 1] + w[i] + w[i + 2:]
                     for i in range(len(w) - 1)]
@@ -2335,7 +3486,9 @@ def _repair_broken_tokens(s: str) -> str | None:
             dv = min(_dfs.get(p, 0) for p in _parts[var])
             if dv > best_df:
                 best, best_df = var, dv
-        if best and best_df >= 50 and best_df >= 5 * max(d0, 1):
+        if best and best_df >= 50 and (
+                best_df >= 5 * max(d0, 1)
+                or (best_df >= 100 and best_df >= 4 * max(d0, 1))):
             return best
         return core
     # merge split words («نویسن» + «ده» -> «نویسنده»)
@@ -2344,12 +3497,21 @@ def _repair_broken_tokens(s: str) -> str | None:
     while i < len(toks):
         if i + 1 < len(toks):
             a, b = _core(toks[i]), _core(toks[i + 1])
-            if a and b and len(a) >= 2 and len(b) >= 2:
-                both = a + b
+            if a and b and len(a) >= 2 \
+                    and (len(b) >= 2 or b in ("ی", "ای")):
+                both = (a + b).replace("\u200c", "")
                 db = _token_df(both)
+                _prev_t = _core(toks[i - 1]) if i > 0 else ""
+                _next_t = _core(toks[i + 2]) if i + 2 < len(toks) else ""
                 if db >= 50 and (
-                        min(_token_df(a), _token_df(b)) < 20
+                        (b in ("ی", "ای", "ها")
+                         and _token_df(a) >= 500 and db >= 500)
+                        or min(_token_df(a), _token_df(b)) < 20
                         or db >= 20 * max(_token_df(a), _token_df(b), 1)
+                        or ((min(len(a), len(b)) <= 3
+                             or min(_token_df(a), _token_df(b)) < 100)
+                            and _context_gain(_prev_t, a + " " + b,
+                                              both, _next_t) >= 0.8)
                         or (b in ("ده", "ها", "های", "گان", "مند", "وار",
                                   "کار", "گر", "بان", "ستان", "زار",
                                   "گاه", "دان", "نامه", "شده", "کرده")
@@ -2369,19 +3531,90 @@ def _repair_broken_tokens(s: str) -> str | None:
             out.append(tok)
             continue
         lead, core, trail = m.groups()
-        core0 = core.replace("\u200c", "")
+        core0 = re.sub(r"[ً-ٰٟ]", "", core.replace("\u200c", ""))
         fixed = _swap_fix(core0)
-        if fixed == core0 and len(core0) >= 5 and _token_df(core0) < 20:
+        _idx = len(out)
+        _prev_t = _core(merged[_idx - 1]) if _idx > 0 else ""
+        _next_t = _core(merged[_idx + 1]) \
+            if _idx + 1 < len(merged) else ""
+        _zero_side = _token_df(core0) >= 5000 and (
+            (_prev_t and _phrase_df(_prev_t + " " + core0) == 0)
+            or (_next_t
+                and _phrase_df(core0 + " " + _next_t) == 0))
+        if fixed != core0 and _context_gain(
+                _prev_t, core0, fixed, _next_t) <= 0:
+            # frequency alone must not rewrite a word its
+            # neighbours contradict («قرص خورشید» is not «قصر»)
+            fixed = core0
+        if fixed != core0:
+            # frequency picks the commonest anagram («سامل» ->
+            # «سلام»); the neighbours pick the right one
+            # («علاء سالم»): take the context-best 1-swap variant
+            _fg = _context_gain(_prev_t, core0, fixed, _next_t)
+            for _j in range(len(core0) - 1):
+                _v = core0[:_j] + core0[_j + 1] + core0[_j] \
+                    + core0[_j + 2:]
+                if _v != core0 and _v != fixed \
+                        and _token_df(_v) >= 30:
+                    _g = _context_gain(_prev_t, core0, _v, _next_t)
+                    if _g >= 0.8 and _g > _fg:
+                        fixed, _fg = _v, _g
+        if fixed == core0 and len(core0) >= 3 \
+                and (_token_df(core0) < 5000 or _zero_side):
+            # context-validated swap («کاال» -> «کالا», «نمی» ->
+            # «نیم» before «ساعت»): the variant must read far
+            # better with this token's actual neighbours
+            _best_v, _best_g = None, 0.8
+            for _j in range(len(core0) - 1):
+                _v = core0[:_j] + core0[_j + 1] + core0[_j] \
+                    + core0[_j + 2:]
+                if _v != core0 and _token_df(_v) >= 30:
+                    _g = _context_gain(_prev_t, core0, _v, _next_t)
+                    if _g >= _best_g:
+                        _best_v, _best_g = _v, _g
+            if _best_v:
+                fixed = _best_v
+        if fixed == core0 and len(core0) >= 4 \
+                and core0.startswith("و") and _token_df(core0) < 100 \
+                and _token_df(core0[1:]) >= 500:
+            fixed = "و " + core0[1:]  # glued conjunction («وشود»)
+        if fixed == core0 and len(core0) >= 5 and (
+                _token_df(core0) < 20
+                or (_token_df(core0) < 100 and len(core0) >= 6)):
             best_split = None
+            _min_part = 50 if _token_df(core0) < 20 else 500
             for i in range(2, len(core0) - 1):
-                lf = _swap_fix(core0[:i])
-                rf = _swap_fix(core0[i:])
-                if _token_df(lf) >= 50 and _token_df(rf) >= 50:
-                    score = min(_token_df(lf), _token_df(rf))
+                # common split parts are correct as written —
+                # swap-fixing «نیم» into «نمی» would lose the
+                # «نیمروز» -> «نیم روز» split
+                lf = core0[:i] if _token_df(core0[:i]) >= 500 \
+                    else _swap_fix(core0[:i])
+                rf = core0[i:] if _token_df(core0[i:]) >= 500 \
+                    else _swap_fix(core0[i:])
+                if rf in ("شان", "تان", "مان", "اش", "ام", "ات",
+                          "انی", "ها", "های", "گان", "مند", "وار",
+                          "ستان", "زار", "گاه", "نامه", "شده",
+                          "کرده", "ترین"):
+                    continue  # suffix morphology, not glue
+                if _token_df(lf) >= _min_part \
+                        and _token_df(rf) >= _min_part:
+                    # score by phrase frequency first: «نصر الله»
+                    # (286) beats «نصار لله» although both parts
+                    # are common words
+                    _ph = _phrase_df(lf + " " + rf)
+                    if _ph < 2:
+                        continue  # glued parts were separate words:
+                        # their phrase occurs in the library
+                        # («ارتفاعش» is ارتفاع+ش, not «رافت عشا»)
+                    score = (_ph, min(_token_df(lf), _token_df(rf)))
                     if best_split is None or score > best_split[0]:
                         best_split = (score, lf + " " + rf)
             if best_split:
                 fixed = best_split[1]
+        if fixed == core0:
+            _seg = _segment_glued(core0)
+            if _seg:
+                fixed = " ".join(_seg)
         if fixed != core0:
             changed = True
             out.append(lead + fixed + trail)
@@ -2399,7 +3632,16 @@ def _repair_broken_tokens(s: str) -> str | None:
         return None
     ca, oa = _ngram_avg(cand), _ngram_avg(s)
     if ca is not None and oa is not None and ca < oa - 0.05:
-        return None
+        # token-validated repairs (glued split, split merge) can
+        # lose the sampled n-gram comparison when the sentence
+        # repeats the repaired phrase cleanly elsewhere
+        # («نماز نیمۀشعبان پرسش: نماز نیمۀ شعبان…»): accept when
+        # the repair removes the glyph damage it targeted
+        if not ((_glyph_damage_count(cand) == 0
+                 and _glyph_damage_count(s) >= 1)
+                or _split_run_damage(cand)
+                < _split_run_damage(s)):
+            return None
     return cand
 
 @lru_cache(maxsize=4096)
@@ -2418,6 +3660,33 @@ def _repair_word_order_segments(s: str, _once: bool = False) -> str | None:
     toks = s.split()
     base_signals = _word_order_signals(s)
     cands = []
+    # trailing copula+aux stack («…هزار رکعت است میشود.»): the
+    # clean clause ends at the copula
+    _at = [_clean_tok(t).replace("\u200c", "") for t in toks]
+    _at = [t for t in _at if t]
+    if len(_at) >= 3 and _at[-2] in ("است", "بود", "شد", "نیست",
+                                     "باشد") \
+            and _at[-1] in ("میشود", "نمیشود", "شود", "باشد",
+                            "است", "بود", "شد"):
+        cands.append(" ".join(toks[:-1]).rstrip(" ،؛:") + ".")
+    # a word-order-reversed segment between clause boundaries
+    # («…دهد؟ کامل را نمازش آیا بگیرد سبقت امام از بیشتر یا تکبیر
+    # یک در مأموم پاسخ:…»): reversing the segment restores it
+    _bounds = [i for i, t in enumerate(toks)
+               if t.rstrip().endswith(("؟", "؛", ":", "：", "!", "."))
+               or t in ("؟", "؛", ":")]
+    for _bi, _bj in zip([-1] + _bounds, _bounds + [len(toks)]):
+        _seg = toks[_bi + 1:_bj]
+        if len(_seg) >= 4:
+            cands.append(" ".join(toks[:_bi + 1]
+                                  + list(reversed(_seg))
+                                  + toks[_bj:]))
+    # footnote gloss glued after a marker («و به زمین (1)
+    # منظور، اذان دومِ…»): the main sentence ends at the marker
+    for _fi, _ft in enumerate(toks):
+        if _fi >= 4 and re.fullmatch(
+                r"\([0-9۰-۹٠-٩]+\)", _ft.strip("،؛")):
+            cands.append(" ".join(toks[:_fi]).rstrip(" ،؛:") + ".")
     # drop leading fragment tokens («یَ. ﴿ 1-: برخی از قرائت…») —
     # only when the opening is fragment-like, never on clean prose
     _t0 = _clean_tok(toks[0]) if toks else ""
@@ -2485,6 +3754,26 @@ def _repair_word_order_segments(s: str, _once: bool = False) -> str | None:
                               if not re.fullmatch(r"[0-9۰-۹٠-٩().\s]+", x)]
                 cands.append(" ".join(reversed(tail)) + ": "
                              + " ".join(head_clean))
+            if head and not any(_is_verbish(_clean_tok(x))
+                                for x in head):
+                # verbless pre-colon fragment («از بعد دو آن
+                # دوم:»): the sentence after the colon stands
+                # alone
+                cands.append(" ".join(tail))
+            _ords = ("اول", "دوم", "سوم", "چهارم", "پنجم", "ششم",
+                     "هفتم", "هشتم", "نهم", "دهم", "یازدهم",
+                     "دوازدهم", "یکم", "نخست")
+            if _clean_tok(t) in _ords and tail \
+                    and _clean_tok(tail[0]) in _ords \
+                    and tail[0].rstrip().endswith((":", "：")):
+                # doubled item headings («…به دست می‌آید سوم:
+                # چهارم: دریافت رطب…»): the first heading is the
+                # tail of the previous item; close that item and
+                # let the second item's sentence stand
+                cands.append(" ".join(tail))
+                if head:
+                    cands.append(" ".join(head).rstrip(" ،؛:")
+                                 + ". " + " ".join(tail))
     cheap = []
     seen_c = set()
     for cand in cands:
@@ -2494,7 +3783,8 @@ def _repair_word_order_segments(s: str, _once: bool = False) -> str | None:
         seen_c.add(cand)
         if _sentence_readable(cand) \
                 and _word_order_hard_signals(cand) == 0 \
-                and not _is_fragment_head(cand):
+                and not _is_fragment_head(cand) \
+                and not _is_strong_fragment_head(cand):
             cheap.append(cand)
     # only the first three candidates by (signals, -bigram) are
     # ever validated, so phrase-score just the signal groups that
@@ -2619,12 +3909,66 @@ _FOOTER_MARKERS = ("مقالات مشابه", "مقالاتی که شاید", "�
                    "موسسه رسانه", "مؤسسه رسانه", "نظرات خود را",
                    "اشتراک گذاری", "اشتراک‌گذاری")
 
+_FA_MONTHS = ("فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|"
+              "آبان|آذر|دی|بهمن|اسفند")
+
+
+def _strip_site_header(s: str) -> str:
+    """Cut ahmedalhasan.com web-book page headers glued to a
+    sentence head («پاسخ های فقهی ( کتاب نماز ) - ۲۴ آبان ۱۳۸۹
+    پاسخ های فقهی ( کتاب نماز ) جوانان احمد الحسن 2026 قضای
+    نماز — سوال پرسش 131 : …»): keep the prose from «پرسش»
+    onward; a header with no prose after it drops whole.
+    Date-led running heads («۲۱ دی ۱۴۰۰ پاسخ های روشنگر بر
+    بستر امواج 7 ( جواب منیر 7 ) ب…») lose the date and the
+    series title; what remains must stand as prose."""
+    t = (s or "").strip()
+    if not t:
+        return t
+    m = re.search(r"جوانان احمد الحسن\s*20[0-9۰-۹]{2}", t)
+    if m:
+        rest = t[m.end():].lstrip(" —–-")
+        rest = re.sub(r"^سوال\s*", "", rest)
+        q = rest.find("پرسش")
+        if q >= 0:
+            return rest[q:]
+        alpha = [x for x in rest.split()
+                 if x.replace("\u200c", "").strip("،.:؛؟!«»()").isalpha()]
+        return rest if len(alpha) >= 5 else ""
+    m = re.match(r"^[۰-۹0-9]{1,2}\s+(?:" + _FA_MONTHS + r")\s+"
+                 r"[۰-۹0-9]{4}\s+", t)
+    if m:
+        rest = t[m.end():]
+        rest = re.sub(r"^پاسخ های روشنگر بر بستر امواج\s*"
+                      r"[۰-۹0-9]*\s*\(\s*جواب منیر\s*[۰-۹0-9]*\s*\)\s*",
+                      "", rest)
+        q = rest.find("پرسش")
+        if q >= 0:
+            return rest[q:]
+        alpha = [x for x in rest.split()
+                 if x.replace("\u200c", "").strip("،.:؛؟!«»()").isalpha()]
+        return rest if len(alpha) >= 5 else ""
+    return t
+
+
 def _is_footer_junk(s: str) -> bool:
     """Site footer / related-links / keyword blocks that web article
     chunks carry at their tails («… #قائم #وصی مقالات مشابه مقالاتی
     که شاید با این مقاله مرتبط باشند جوانان احمد الحسن 2026»)."""
     t = s or ""
     if any(m in t for m in _FOOTER_MARKERS):
+        return True
+    if re.search(r"جوانان احمد الحسن\s*20[0-9۰-۹]{2}", t):
+        return True  # site-name + year running head/footer
+    if "میهمان برنامه" in t or "این برنامه ادامه دارد" in t:
+        return True  # program-listing furniture («اخبار ظهور…
+        # میهمان برنامه: سید حسین موسوی…»)
+    if "©" in t or "الحقوق محفوظة" in t:
+        return True  # copyright footer («© 2020 - 2026 ·
+        # جميع الحقوق محفوظة لمؤسسة وارثين الملكوت…»)
+    if "همچنین ببینید" in t:
+        return True  # see-also link block
+    if "اخبار ظهور" in t and "جوانان" in t:
         return True
     if re.search(r"https?://|www\.", t):
         return True  # link lists («جلسه اول: https://m.facebook.com/…»)
@@ -2681,6 +4025,306 @@ def _is_sentence_junk(s: str) -> bool:
             return True
     return False
 
+_SUFFIX_ONLY_HEADS = {"تر", "ترین", "ها", "های", "انی", "گان",
+                      "مند", "وار", "ستان", "زار"}
+_WORD_TAIL_CACHE: dict[tuple[str, str], bool] = {}
+_IDIOM_TAIL_CACHE: dict[tuple[str, str, str], bool] = {}
+
+
+_VOCAB200: dict | None = None
+_SUFFIX_CANDS: dict[str, list] = {}
+
+
+def _suffix_candidates(t0: str) -> list:
+    """Common vocabulary words ending in t0, from a bounded
+    in-memory vocabulary (terms in >=200 chunks, loaded once).
+    A SQL LIKE '%…' scan of the 1.9M-term FTS vocabulary costs
+    seconds per call and cannot run per sentence."""
+    global _VOCAB200
+    hit = _SUFFIX_CANDS.get(t0)
+    if hit is not None:
+        return hit
+    out: list = []
+    try:
+        if _VOCAB200 is None:
+            from .retrieval import fts_conn_ready
+            conn = fts_conn_ready()
+            _VOCAB200 = {}
+            if conn is not None:
+                _VOCAB200 = {t: int(d) for t, d in conn.execute(
+                    "SELECT term, doc FROM chunks_fts_vocab "
+                    "WHERE doc >= 200")}
+        from .normalize import normalize as _norm
+        nt0 = _norm(t0)
+        out = sorted(
+            (t for t in _VOCAB200
+             if t != nt0 and t.endswith(nt0)
+             and len(t) <= len(nt0) + 4),
+            key=lambda t: -_VOCAB200[t])[:12]
+    except Exception:
+        out = []
+    if len(_SUFFIX_CANDS) > 4096:
+        _SUFFIX_CANDS.clear()
+    _SUFFIX_CANDS[t0] = out
+    return out
+
+
+def _word_tail_head(t0: str, t1: str) -> bool:
+    """The opening token is the tail of a longer word («رج» of
+    «خارج», «اخت» of «پرداخت», «نی» of «یعنی»): a vocabulary word
+    ending in t0 forms a far more common phrase with t1 than t0
+    itself does. The library vocabulary contains the tails too
+    (every chunk overlap is indexed), so raw token frequency
+    cannot judge this — phrase context can."""
+    key = (t0, t1)
+    hit = _WORD_TAIL_CACHE.get(key)
+    if hit is not None:
+        return hit
+    out = False
+    try:
+        _verbish_t1 = t1 in _FRAG_COPULA or t1 in _FA_VERB_STEMS \
+            or t1 in ("شده", "کرده", "گرفته", "خوانده", "داده",
+                      "آمده", "رفته", "نوشته", "بوده", "اند", "یا",
+                      "و", "که", "اما", "ولی", "را", "کنم", "کنی") \
+            or _is_verbish(t1)
+        if 2 <= len(t0) <= 5 and t0 not in _FRAG_COMMON_SHORT \
+                and _lib_big():
+            cur = _phrase_df(t0 + " " + t1)
+            if cur <= 30 and (_verbish_t1 or cur <= 5):
+                best = 0
+                for term in _suffix_candidates(t0):
+                    best = max(best, _phrase_df(term + " " + t1))
+                out = (best >= 8 and best >= 5 * max(cur, 1)) or \
+                    (best >= 20 and best >= 2 * max(cur, 1))
+    except Exception:
+        out = False
+    if len(_WORD_TAIL_CACHE) > 4096:
+        _WORD_TAIL_CACHE.clear()
+    _WORD_TAIL_CACHE[key] = out
+    return out
+
+
+_IDIOM_PREFIXES = (
+    "پشت", "پیش", "پس", "روی", "زیر", "بالا", "پایین", "جلو",
+    "عقب", "میان", "بین", "کنار", "نزد", "سوی", "طرف", "جهت",
+    "هنگام", "وقت", "زمان", "روز", "شب", "سال", "ماه", "هر",
+    "همه", "سر", "ته", "دور", "بر", "در", "از", "به", "با",
+    "برای", "تا", "چون", "وقتی", "هرگاه", "چند", "سه", "دو")
+
+
+def _idiom_tail_head(t0: str, t1: str, t2: str) -> bool:
+    """The opening trigram is the tail of a fixed phrase («سر هم
+    روزه» for «پشت سر هم روزه»): one preceding word dominates
+    the trigram's occurrences in the library, so a text opening
+    with the trigram has lost its first word. Judged with the
+    third word included, so «سر هم درد می‌کند» (head also hurts)
+    stays legitimate while «سر هم روزه بگیرد» does not."""
+    key = (t0, t1, t2)
+    hit = _IDIOM_TAIL_CACHE.get(key)
+    if hit is not None:
+        return hit
+    out = False
+    try:
+        if len(t0) <= 3 and t1 in ("هم", "نیز") and _lib_big():
+            pdf = _phrase_df(t0 + " " + t1 + " " + t2)
+            if 10 <= pdf <= 300:
+                for x in _IDIOM_PREFIXES:
+                    if _phrase_df(x + " " + t0 + " " + t1 + " " + t2) \
+                            >= max(10, 0.7 * pdf):
+                        out = True
+                        break
+    except Exception:
+        out = False
+    if len(_IDIOM_TAIL_CACHE) > 4096:
+        _IDIOM_TAIL_CACHE.clear()
+    _IDIOM_TAIL_CACHE[key] = out
+    return out
+
+
+def _fragment_head_round2(s: str) -> bool:
+    """Round-2 fragment heads (2026-12-17 live re-measurement):
+    subordinate openers («که کسانی…»), suffix-only tokens («تر
+    خدای…»), participle+noun openings with no subject («بوده فجر
+    صادق…»), comparative-less از-phrases («از سه روز نمی‌شود»),
+    word tails and idiom tails. None of these can start a real
+    sentence."""
+    toks = (s or "").split()
+    if not toks:
+        return True
+    t0 = _frag_tok(toks[0])
+    t1 = _frag_tok(toks[1]) if len(toks) > 1 else ""
+    t2 = _frag_tok(toks[2]) if len(toks) > 2 else ""
+    if t0 in ("که", "أو"):
+        return True
+    if t0 in _SUFFIX_ONLY_HEADS and t1 not in _FRAG_COPULA:
+        return True
+    _past_stems = {"کرد", "خواند", "گفت", "داد", "گرفت", "آمد",
+                   "رفت", "نوشت", "خواست", "گذاشت", "شد", "بود",
+                   "ماند", "نشست", "ایستاد", "خوابید", "افتاد",
+                   "آورد", "برد", "خورد", "زد", "دید", "شنید",
+                   "دانست", "توانست", "پذیرفت", "گذارد", "نمود"}
+    _is_participle = t0 in _FRAG_PARTICIPLE or (
+        len(t0) >= 4 and t0.endswith("ه") and t0[:-1] in _past_stems)
+    if _is_participle and t1 \
+            and t1 not in _FRAG_COPULA \
+            and not t1.startswith(("می‌", "نمی‌", "می", "نمی")) \
+            and t1 not in ("یا", "و", "که", "اما", "ولی"):
+        return True  # «دیده در این آیه کلمه…»: participle with
+        # no subject, its copula lost to extraction order
+    alpha = [_frag_tok(t) for t in toks]
+    if t0 == "از" and len(alpha) <= 7 \
+            and any(t in ("نمیشود", "نمیتوان", "نمیتواند",
+                          "نمی‌شود", "نمی‌توان", "نمی‌تواند")
+                    for t in alpha) \
+            and not any(t in ("کمتر", "بیشتر", "کم", "زیاد", "بیش")
+                        for t in alpha):
+        return True
+    if t1 and _word_tail_head(t0, t1):
+        return True
+    if t2 and _idiom_tail_head(t0, t1, t2):
+        return True
+    # Round-3 heads (2026-12-17 evening re-measurement):
+    # unmatched closing parenthesis («یک تردید معقول) استفاده
+    # می‌کنند.»): the sentence opens inside a parenthetical
+    # whose beginning lies in the previous chunk
+    _open = (s or "").find("(")
+    _close = (s or "").find(")")
+    if _close >= 0 and (_open < 0 or _close < _open):
+        return True
+    # short question fragment («ام بگیرد؟», «یا هردو؟»): a
+    # passage head that is only the tail of a question
+    if len(toks) <= 4 and (s or "").rstrip().endswith("؟") \
+            and t0 not in ("آیا", "چه", "چرا", "چگونه", "کی",
+                           "کجا", "پرسش", "سؤال", "سوال", "هل",
+                           "ما", "كيف", "لماذا", "متى", "أين"):
+        return True
+    # subject-less prepositional predicate («از جماعت صحیح
+    # نخواهد بود،…»): prep phrase + predicate, no subject
+    _clause0 = re.split(r"[،؛]", s or "", maxsplit=1)[0]
+    _ct = [_frag_tok(x) for x in _clause0.split()]
+    if 3 <= len(_ct) <= 5 and _ct[0] in ("از", "به", "در", "با",
+                                          "بر", "برای") \
+            and _ct[-1] in _FRAG_COPULA \
+            and any(x in _PREDICATE_ADJ for x in _ct[1:-1]):
+        return True
+    # subordinate opener + bare predicate main clause («به
+    # گونه‌ای که موضع سجده پایدار نباشد، جایز نیست.»): the
+    # ruling's subject stayed in the previous chunk
+    if re.match(r"^\s*به\s+(گونه‌ای|طوری|نحوی|صورتی)\s+که\b",
+                s or ""):
+        _segs = re.split(r"[،؛]", s or "")
+        _main = _segs[1] if len(_segs) > 1 else ""
+        _mt = [_frag_tok(x) for x in _main.split()
+               if _frag_tok(x)]
+        if 1 <= len(_mt) <= 3 and _mt[-1] in _FRAG_COPULA:
+            return True
+    # short verbless reversed pair («لله والحمد.»): a two-word
+    # Arabic nominal fragment whose forward pair never occurs
+    # while the backward pair is established («الحمد لله»)
+    _alpha2 = [_frag_tok(t) for t in toks if _frag_tok(t)]
+    if len(_alpha2) == 2:
+        _a2, _b2 = _alpha2
+        if _phrase_df(_a2 + " " + _b2) == 0 \
+                and _phrase_df(_b2 + " " + _a2) >= 10:
+            return True
+    # question tail opening with یا («یا خاصه و حسبیه است
+    # مانند ولایت داشتن بر اموال افراد قاصر و مانند آن؟»):
+    # the first alternative of the question stayed behind
+    if t0 == "یا" and (s or "").rstrip().endswith("؟") \
+            and _alpha2.count("یا") == 1 and len(_alpha2) >= 4:
+        return True
+    # preposition + bare verb («برای میباشد.»): a predicate
+    # whose subject and complement are both missing
+    if len(_alpha2) <= 4 and t0 in ("برای", "به", "از", "در",
+                                     "با", "بر") \
+            and any(_is_verbish(x) for x in _alpha2[1:]) \
+            and not any(x in ("او", "آن", "این", "ما", "شما",
+                              "آنها", "من", "تو", "وی")
+                        for x in _alpha2):
+        return True
+    # conditional-only head («اگر نیت سفر شبانه داشته باشد.»):
+    # a condition whose only finite verb is the conditional
+    # verb itself has no main clause («اگر سفر برای معصیت
+    # باشد نمازش شکسته نیست» carries a second finite verb
+    # and stays)
+    if t0 in ("اگر", "چون", "وقتی", "هرگاه", "چنانچه"):
+        _alpha = [_frag_tok(x) for x in toks if _frag_tok(x)]
+        _fin = [x for x in _alpha
+                if _is_verbish(x) or x in _COPULA_EXTRA]
+        if len(_fin) <= 1 and _alpha \
+                and _alpha[-1] in ("باشد", "شود", "کند", "دهد",
+                                   "گیرد", "رسد", "گردد"):
+            return True
+    # conditional-only sentence («باقی باشد و اگر فراموش کرده
+    # باشد در وقت.»): every finite verb is a conditional
+    # subjunctive and no main-clause verb closes the sentence
+    _alpha3 = [_frag_tok(x) for x in toks if _frag_tok(x)]
+    _cond_verbs = {"باشد", "شود", "کند", "دهد", "گیرد", "رسد",
+                   "گردد", "باشند", "شوند", "کنند", "دهند",
+                   "گیرند", "رسند", "گردند"}
+    _fin3 = [x for x in _alpha3
+             if _is_verbish(x) or x in _COPULA_EXTRA]
+    if _fin3 and all(x in _cond_verbs for x in _fin3) \
+            and any(x in ("اگر", "چون", "وقتی", "هرگاه",
+                          "چنانچه") for x in _alpha3):
+        return True
+    return False
+
+
+_COPULA_EXTRA = {"هست", "هستم", "هستی", "هستیم", "هستید", "هستند",
+                 "بودند", "شدند", "نیستند", "باشند", "خواهند",
+                 "توانند", "می‌توانند", "نمی‌توانند", "گویند"}
+
+
+def _is_verbless_head_fragment(s: str) -> bool:
+    """A Persian passage head with no finite verb/copula is an
+    extraction fragment, not a complete sentence («و خدا بين
+    برزخی و حق و آن حضرت.», «حضرت محمد (ص) پس از فتح و
+    پيروز.»). Arabic nominal sentences stay legal: the rule
+    needs a Persian marker (پ/چ/گ/ژ, ZWNJ, or a Persian
+    function word). Head-only rule — interior verbless pieces
+    (headings, list items) are untouched."""
+    toks = [t for t in (_clean_tok(x) for x in (s or "").split())
+            if t.replace("\u200c", "").isalpha()]
+    if len(toks) < 3:
+        return False
+    if ":" in (s or "") or "：" in (s or ""):
+        return False  # a colon heading («پرسش 692: حکم…») is a
+        # complete display unit, not a fragment
+    if any(_is_verbish(t) or t in _COPULA_EXTRA for t in toks):
+        return False
+    if any(c in (s or "") for c in "پچگژ") or "\u200c" in (s or ""):
+        return True
+    return any(t in ("را", "که", "این", "آن", "پس", "برای", "از",
+                     "در", "به", "با", "و", "نیز", "هم", "چه",
+                     "هر", "خود", "او", "آنها", "اینجا", "آنجا")
+               for t in toks)
+
+
+def _display_pieces_clean(s: str) -> bool:
+    """Every re-split piece of an assembled passage sentence is
+    display-clean: readable, no seam drop, no glyph damage, and
+    no fragment head. The fragment condition is phrase-DF
+    independent, so a composite item («…مراعات . کند تحمل» +
+    «پرسش 143…») cannot slip through when phrase lookups are
+    contended (2026-12-17 live16)."""
+    pieces = [p.strip().lstrip("…").strip()
+              for p in split_sentences(s or "") if p.strip()]
+    pieces = [p for p in pieces if p]
+    if not pieces:
+        return False
+    # the whole item must pass too: impossible-bigram runs can
+    # span pieces («باشند؟ برحذر آنان که…» seam-drops whole
+    # while each piece passes alone)
+    if not _sentence_readable(s) or _seam_drop(s) \
+            or _glyph_damage_count(s) != 0:
+        return False
+    return all(
+        _sentence_readable(p) and not _seam_drop(p)
+        and _glyph_damage_count(p) == 0
+        and not _is_fragment_head(p) for p in pieces)
+
+
 def _is_strong_fragment_head(s: str) -> bool:
     """Fragment heads that are never a real sentence start (one-letter
     or copula openings, participle+copula, word-fragment+copula).
@@ -2689,6 +4333,12 @@ def _is_strong_fragment_head(s: str) -> bool:
     at a passage head, not in the interior."""
     toks = (s or "").split()
     if not toks:
+        return True
+    # a leading dash is attribution punctuation («— علا سالم
+    # عراق…»), not a word fragment: judge from the next token
+    while len(toks) > 1 and toks[0] in ("—", "–", "-"):
+        toks = toks[1:]
+    if _fragment_head_round2(s):
         return True
     if (s or "").lstrip()[:1] in (":", "،", "؛", ".", ":", "؟"):
         return True
@@ -2719,7 +4369,7 @@ def _is_strong_fragment_head(s: str) -> bool:
             and t0.endswith("انی") and len(t0) <= 4:
         return True
     if len(t0) == 2 and t0 not in _FRAG_COMMON_SHORT \
-            and _token_df(t0) < 1000:
+            and not t0.isdigit() and _token_df(t0) < 1000:
         return True
     if 2 <= len(t0) <= 5 and t0 not in _FRAG_COMMON_SHORT \
             and len(toks) >= 2:
@@ -2752,27 +4402,148 @@ def _clean_display_pieces(s: str) -> tuple[str | None, bool]:
     piece: repair a bad piece when a deterministic repair clearly
     restores it, otherwise drop it behind a «…» elision marker.
     Returns (cleaned_sentence_or_None, leading_gap)."""
+    s = _strip_site_header(s or "")
     pieces = [p.strip() for p in split_sentences(s or "") if p and p.strip()]
+    # clause-level validation: a scrambled clause joined to
+    # clean text by ؛ («…65 و مجهول اسرار، این آنکه حال و
+    # کردیم؛ احاطه دلَلتیاش اسلوبهای آن…») hides inside a long
+    # piece whose impossible-bigram density stays low; judge
+    # each ؛-clause on its own
+    pieces = [sub.strip() for p in pieces
+              for sub in re.split(r"(?<=؛)\s+", p) if sub.strip()]
     if not pieces:
         return None, False
+    # Q&A label seams («…جایز نیست حتی پرسش: در بازگشت…»):
+    # two interleaved Q&A streams in one piece. Split at the
+    # label (dropping the glued conjunction) so each stream
+    # is judged on its own; the clean stream survives.
+    _split_pieces = []
+    for _p in pieces:
+        _m = re.search(r"\s+(?:حتی|اگر|و|اما|ولی|پس|که|چون)\s+"
+                       r"((?:پرسش|پاسخ|سؤال|سوال|جواب)\s*[:：])",
+                       _p)
+        if _m and _m.start() >= 10:
+            _head = _p[:_m.start()].rstrip(" ،؛")
+            if not _head.rstrip().endswith((".", "؟", "!", "…")):
+                _head += "."
+            _split_pieces.append(_head)
+            _split_pieces.append(_p[_m.start(1):].strip())
+        else:
+            _split_pieces.append(_p)
+    pieces = _split_pieces
+    # clause inversions from extraction: an answer's tail piece
+    # printed before its head («اگر قیمت آن‌ها بسیار زیاد باشد
+    # اشکالی ندارد. پاسخ: استفاده از ظروف… حتی» / «ولی در غیر
+    # از خوردن… جایز است. پاسخ: خوردن و آشامیدن در آن‌ها
+    # مکروه»). Swap the pair back when the swapped reading is
+    # clean: a piece ending in a dangling conjunction belongs
+    # before the complete piece ahead of it, and a ولی/اما piece
+    # belongs after the verbless predicate piece behind it.
+    _swapped = True
+    while _swapped and len(pieces) >= 2:
+        _swapped = False
+        for _i in range(len(pieces) - 1):
+            _a, _b = pieces[_i], pieces[_i + 1]
+            _bt = _b.split()
+            _cand = None
+            if _bt and _frag_tok(_bt[-1]) in (
+                    "حتی", "و", "که", "اما", "ولی", "پس", "یا",
+                    "اگر", "چون"):
+                _cand = (" ".join(_bt[:-1]) + " "
+                         + _a.rstrip(" .؟!…")).strip()
+                if _cand and not _cand.rstrip().endswith(
+                        (".", "؟", "!", "…")):
+                    _cand += "."
+            elif _a.split() and _frag_tok(_a.split()[0]) in (
+                    "ولی", "اما", "بلکه") \
+                    and not any(_is_verbish(_frag_tok(_t))
+                                for _t in _bt) \
+                    and _bt and _frag_tok(_bt[-1]) in _PREDICATE_ADJ:
+                _cand = (_b.rstrip(" .؟!…") + " " + _a).strip()
+            if _cand and _sentence_readable(_cand) \
+                    and _word_order_hard_signals(_cand) == 0 \
+                    and not _is_fragment_head(_cand) \
+                    and not _seam_drop(_cand):
+                pieces[_i:_i + 2] = [_cand]
+                _swapped = True
+                break
+
+    def _until_clean(fixed):
+        # one repair can unmask the next («عالء سامل» -> «علاء
+        # سامل» -> «علاء سالم»): iterate token repair while
+        # glyph damage remains, never return a still-damaged fix
+        for _ in range(3):
+            if not fixed or _glyph_damage_count(fixed) == 0:
+                break
+            nxt = _repair_broken_tokens(fixed)
+            if not nxt or nxt == fixed:
+                break
+            fixed = nxt
+        return fixed
+
+    def _accept(fixed):
+        if not fixed:
+            return False
+        # a repair that shrinks the sentence to a clause tail
+        # («روزه پراکنده بگیرد ؛») or leaves it ending mid-clause
+        # is not a repair
+        if not fixed.rstrip().rstrip("»\"'’)]").endswith(
+                (".", "؟", "!", "…")):
+            return False
+        if _is_fragment_head(fixed):
+            return False
+        return all(
+            _sentence_readable(x) and not _seam_drop(x)
+            and _glyph_damage_count(x) == 0
+            for x in split_sentences(fixed) if x.strip())
     if len(pieces) == 1 and pieces[0] == (s or "").strip():
         p = pieces[0]
         if _is_furniture_sentence(p) or _is_sentence_junk(p) \
                 or _is_footer_junk(p):
             return None, True
         if _sentence_readable(p):
-            if _broken_token_count(p) >= 2 or _rev_count(p) >= 1 \
-                    or _word_order_hard_signals(p) >= 1:
-                fixed = _repair_segments(p) or _repair_broken_tokens(p) \
-                    or _best_word_order_repair(p)
-                if fixed and all(_sentence_readable(x)
-                                 for x in split_sentences(fixed) if x.strip()):
+            if _is_fragment_head(p):
+                # a lone fragment sentence («طاهرا الجبهة ؟»):
+                # token-drop rescue or word-order repair, else
+                # it never displays
+                _pt = p.split()
+                _cond_only = _pt and _frag_tok(_pt[0]) in (
+                    "اگر", "چون", "وقتی", "هرگاه", "چنانچه")
+                for _d in (() if _cond_only else (1, 2)):
+                    # dropping a span that carries a verb drops
+                    # a clause («باقی باشد، و اگر…» -> «و اگر…»
+                    # loses the first condition), not a stray
+                    # fragment token
+                    if any(_is_verbish(_frag_tok(_x))
+                           or _frag_tok(_x) in _FRAG_COPULA
+                           for _x in _pt[:_d]):
+                        continue
+                    if len(_pt) - _d >= 4:
+                        _cand = " ".join(_pt[_d:])
+                        if _accept(_cand):
+                            return _cand, False
+                fixed = _until_clean(
+                    _best_word_order_repair(p)
+                    or _repair_segments(p))
+                if _accept(fixed):
                     return fixed, False
+                return None, True
+            if _broken_token_count(p) >= 2 or _rev_count(p) >= 1 \
+                    or _word_order_hard_signals(p) >= 1 \
+                    or _glyph_damage_count(p) >= 1 \
+                    or _seam_drop(p):
+                fixed = _until_clean(
+                    _repair_segments(p) or _repair_broken_tokens(p)
+                    or _best_word_order_repair(p))
+                if _accept(fixed):
+                    return fixed, False
+                if _seam_drop(p) or _glyph_damage_count(p) >= 1:
+                    return None, True
             return p, False
-        fixed = _repair_broken_tokens(p) or _best_word_order_repair(p) \
-            or _repair_segments(p)
-        if fixed and all(_sentence_readable(x)
-                         for x in split_sentences(fixed) if x.strip()):
+        fixed = _until_clean(
+            _repair_broken_tokens(p) or _best_word_order_repair(p)
+            or _repair_segments(p))
+        if _accept(fixed):
             return fixed, False
         return None, True
     out_parts: list[str] = []
@@ -2787,22 +4558,71 @@ def _clean_display_pieces(s: str) -> tuple[str | None, bool]:
                 leading_gap = True
             continue
         if _sentence_readable(p):
+            if _is_fragment_head(p):
+                # a stray participle/fragment token glued to a
+                # clean sentence («دیده در این آیه کلمه…»): drop
+                # the fragment token when the rest stands clean.
+                # A conditional-only fragment («اگر نیت سفر
+                # شبانه داشته باشد.») must not be rescued by
+                # dropping «اگر» — the remainder is still a
+                # main-clause-less fragment.
+                _pt = p.split()
+                _cond_only = _pt and _frag_tok(_pt[0]) in (
+                    "اگر", "چون", "وقتی", "هرگاه", "چنانچه")
+                for _d in (() if _cond_only else (1, 2)):
+                    if any(_is_verbish(_frag_tok(_x))
+                           or _frag_tok(_x) in _FRAG_COPULA
+                           for _x in _pt[:_d]):
+                        continue
+                    if len(_pt) - _d >= 4:
+                        _cand = " ".join(_pt[_d:])
+                        if _sentence_readable(_cand) \
+                                and not _is_fragment_head(_cand) \
+                                and not _seam_drop(_cand) \
+                                and _glyph_damage_count(_cand) == 0:
+                            p = _cand
+                            break
+                if _is_fragment_head(p):
+                    # a fragment-headed piece that token-dropping
+                    # cannot save («نمیماند.» glued to the next
+                    # sentence by an overlap join) is repaired by
+                    # word order or dropped — never displayed
+                    fixed = _until_clean(
+                        _best_word_order_repair(p)
+                        or _repair_segments(p))
+                    if _accept(fixed) \
+                            and not _is_fragment_head(fixed):
+                        p = fixed
+                    else:
+                        if out_parts:
+                            pending_elision = True
+                        else:
+                            leading_gap = True
+                        continue
             if _broken_token_count(p) >= 2 or _rev_count(p) >= 1 \
-                    or _word_order_hard_signals(p) >= 1:
-                fixed = _repair_segments(p) or _repair_broken_tokens(p) \
-                    or _best_word_order_repair(p)
-                if fixed and all(_sentence_readable(x)
-                                 for x in split_sentences(fixed) if x.strip()):
+                    or _word_order_hard_signals(p) >= 1 \
+                    or _glyph_damage_count(p) >= 1 \
+                    or _seam_drop(p):
+                fixed = _until_clean(
+                    _repair_segments(p) or _repair_broken_tokens(p)
+                    or _best_word_order_repair(p))
+                if _accept(fixed):
                     p = fixed
+                elif _seam_drop(p) or _glyph_damage_count(p) >= 1:
+                    if out_parts:
+                        pending_elision = True
+                    else:
+                        leading_gap = True
+                    continue
             if pending_elision and out_parts:
                 out_parts.append("…")
                 pending_elision = False
             out_parts.append(p)
             continue
-        fixed = _repair_broken_tokens(p) or _best_word_order_repair(p) \
-            or _repair_segments(p)
-        if fixed and all(_sentence_readable(x)
-                         for x in split_sentences(fixed) if x.strip()):
+        fixed = _until_clean(
+            _repair_broken_tokens(p) or _best_word_order_repair(p)
+            or _repair_segments(p))
+        if _accept(fixed):
             if pending_elision and out_parts:
                 out_parts.append("…")
                 pending_elision = False
@@ -2831,6 +4651,36 @@ def _clean_display_pieces(s: str) -> tuple[str | None, bool]:
                 or _is_sentence_junk(joined):
             return None, True
         leading_gap = leading_gap or kept[0] != out_parts[0]
+    if _seam_drop(joined) or not _sentence_readable(joined):
+        # pieces can pass alone yet fail together (a clean head
+        # glued to footnote debris): keep the largest clean
+        # subset, preferring earlier pieces
+        _real = [p for p in out_parts if p != "…"]
+        _best = None
+        for _drop_n in range(1, len(_real) + 1):
+            for _keep in (_real[:len(_real) - _drop_n],
+                          _real[_drop_n:]):
+                if not _keep:
+                    continue
+                _cand = " ".join(_keep)
+                # a rescued subset must itself be display-clean:
+                # no hard seams, no fragment head, and a real
+                # sentence ending (not a «؛» clause tail)
+                if not _cand.rstrip().rstrip("»\"'’)]").endswith(
+                        (".", "؟", "!", "…")):
+                    continue
+                if all(_sentence_readable(x) and not _seam_drop(x)
+                       and _glyph_damage_count(x) == 0
+                       and _word_order_hard_signals(x) == 0
+                       and not _is_fragment_head(x)
+                       for x in split_sentences(_cand) if x.strip()):
+                    _best = _cand
+                    break
+            if _best:
+                break
+        if not _best:
+            return None, True
+        joined = _best
     return joined, leading_gap
 
 def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[tuple[str, bool]]:
@@ -2851,7 +4701,7 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
                   r"\1 (\2) ", text)
     raw = []
     for s in split_sentences(text):
-        s = _strip_imprint_prefix(s.replace("ـ", ""))
+        s = _strip_site_header(_strip_imprint_prefix(s.replace("ـ", "")))
         s = s.replace("¥", "").replace("|", " ") \
             .replace("\ufffe", "").replace("\uffff", "") \
             .replace("االله", "الله").replace("هللا", "الله") \
@@ -2897,12 +4747,20 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
             # repair on their signals alone (2026-12-17: scoring
             # every signalled sentence made fresh answers take
             # 300-400s on the live host)
+            _glyph_n = _glyph_damage_count(s)
             _signalled = (_rev_n >= 1 or _hard_n >= 1 or _sig_n >= 1
-                          or _bt >= 2)
+                          or _bt >= 2 or _glyph_n >= 1)
             _ng = _ngram_avg(s) if (_hard_n >= 1
                                     or (_ar and not _signalled)) else None
             if _over_budget():
                 _ng = None
+                # over budget skips repair searches, never the
+                # drop rule: a seam-dropped sentence must not
+                # display just because its chunk was slow to clean
+                if _seam_drop(s):
+                    pending_gap = True
+                    i += 1
+                    continue
             if not _over_budget() and (_signalled
                     or (_ng is not None and _ng < 2.6)):
                 # char/broken-token repairs are cheap (cached df
@@ -2911,9 +4769,20 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
                 if not fixed and _repair_budget[0] > 0:
                     _repair_budget[0] -= 1
                     fixed = _best_word_order_repair(s)
-                if fixed:
+                if fixed and _sentence_readable(fixed) \
+                        and _word_order_hard_signals(fixed) \
+                        <= _word_order_hard_signals(s) \
+                        and _glyph_damage_count(fixed) \
+                        <= _glyph_damage_count(s) \
+                        and not (_is_fragment_head(fixed)
+                                 and not _is_fragment_head(s)):
                     s = fixed
-                elif _rev_n >= 3 or (
+                elif fixed:
+                    fixed = None  # a "repair" that does not
+                    # measurably improve the sentence («اگر 32
+                    # احکام… بازمیگردد» for a running-head
+                    # sentence) is not adopted
+                elif _rev_n >= 3 or _seam_drop(s) or (
                         _sig_n >= 2
                         and _hard_n >= 1) or (
                         _hard_n >= 1
@@ -3017,9 +4886,18 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
                 cand = [c.strip(" .،؛:") for c in split_sentences(cand_text)]
                 cand = [c + ("." if c and not _TERMINAL_PUNCT_RE.search(c)
                              else "") for c in cand if c]
-                if cand and all(_sentence_readable(c) and _rev_count(c) == 0
-                                and _word_order_hard_signals(c) == 0
-                                for c in cand) \
+                _run_ngs = [v for v in (_ngram_avg(s) for s, _ in run)
+                            if v is not None]
+                _cand_ngs = [v for v in (_ngram_avg(c) for c in cand)
+                             if v is not None]
+                _run_ng_win = bool(
+                    _run_ngs and _cand_ngs
+                    and sum(_cand_ngs) / len(_cand_ngs)
+                    > sum(_run_ngs) / len(_run_ngs))
+                if cand and _run_ng_win and all(
+                        _sentence_readable(c) and _rev_count(c) == 0
+                        and _word_order_hard_signals(c) == 0
+                        for c in cand) \
                         and sum(_word_order_signals(c) for c in cand) \
                         < sum(_word_order_signals(s) for s, _ in run):
                     for k, c in enumerate(cand):
@@ -3117,11 +4995,16 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
             _ng_win = bool(_orig_ngs and _cand_ngs
                            and sum(_cand_ngs) / len(_cand_ngs)
                            > sum(_orig_ngs) / len(_orig_ngs) + 0.2)
-            if cand_items and cand_total and (
+            # reversal must also read measurably better than the
+            # original chunk: a clean short chunk whose dates and
+            # Arabic salawat trip seam counters («۰۷ تیر…»,
+            # «صلی الله علی محمد…») otherwise "repairs" into
+            # reversed garbage that passes hard-seam checks
+            if cand_items and cand_total and _ng_win and (
                     (len(cand_items) / cand_total >= 0.75
                      and cand_hard < _hard_share)
                     or (len(cand_items) >= 2
-                        and len(cand_items) >= len(items) and _ng_win)):
+                        and len(cand_items) >= len(items))):
                 items = cand_items
             else:
                 # Reversal did not restore the chunk. Keep its clean
@@ -3268,6 +5151,15 @@ def _passage_items_fresh(ch: Chunk) -> list[tuple[str, bool]]:
                     end += 1
                 s2 = (s[:pos[at]] + s[pos[end - 1] + 1:]) if end > at else s
                 s2 = re.sub(r"\s+", " ", s2).strip(" ،؛")
+                if len([t for t in s2.split()
+                        if t.replace("\u200c", "").strip(
+                            "،.:؛؟!«»()").isalpha()]) < 4:
+                    # the "title" here is the sentence's own topic
+                    # («پرسش 692: حکم ازدواج با داشتن زن هاشمی.»),
+                    # not a glued running head: keep the sentence
+                    cleaned_items.append((s, g or dropped))
+                    dropped = False
+                    continue
                 fixed = _best_word_order_repair(s2) or s2
                 if fixed and _sentence_readable(fixed) \
                         and not _is_fragment_head(fixed):
@@ -3351,6 +5243,12 @@ def _is_fragment_head(s: str) -> bool:
     toks = (s or "").split()
     if not toks:
         return True
+    # a leading dash is attribution punctuation («— علا سالم
+    # عراق…»), not a word fragment: judge from the next token
+    while len(toks) > 1 and toks[0] in ("—", "–", "-"):
+        toks = toks[1:]
+    if _fragment_head_round2(s):
+        return True
     if (s or "").lstrip()[:1] in (":", "،", "؛", ".", ":", "؟"):
         return True
     # a verbless parenthetical citation («(احکامالشریعة بین السائل
@@ -3380,7 +5278,7 @@ def _is_fragment_head(s: str) -> bool:
             and t0.endswith("انی") and len(t0) <= 4:
         return True
     if len(t0) == 2 and t0 not in _FRAG_COMMON_SHORT \
-            and _token_df(t0) < 1000:
+            and not t0.isdigit() and _token_df(t0) < 1000:
         return True
     if 2 <= len(t0) <= 5 and t0 not in _FRAG_COMMON_SHORT \
             and len(toks) >= 2:
@@ -3403,8 +5301,10 @@ def _is_fragment_head(s: str) -> bool:
             return True
     if t0 in _FRAG_COPULA:
         return True
-    if len(toks) <= 2 and (t0.startswith("می") or t0.startswith("نمی")):
-        return True
+    if len(toks) <= 2 and _is_verbish(t0) \
+            and t0.replace("‌", "").startswith(("می", "نمی")):
+        return True  # verb-tail fragment («می‌شود.»); nouns like
+        # «میقات» merely begin with می and are not verb tails
     # a bare item number («7 : آیا…») is the tail of «پرسش 7:»
     if re.fullmatch(r"[0-9۰-۹٠-٩]{1,3}", t0) and len(toks) > 1 \
             and toks[1].startswith((":", "：", "-", "–")):
@@ -3418,10 +5318,14 @@ def _is_fragment_head(s: str) -> bool:
                 t1 in _FRAG_COPULA or toks[1].startswith(("می‌", "نمی‌"))):
             return True
     # subject-less predicate opening: first clause of ≤3 tokens
-    # ending in a copula («باقی باشد،…», «تمام است،…»)
-    clause = re.split(r"[،؛.؟!:]", s, maxsplit=1)[0].split()
+    # ending in a copula («باقی باشد،…», «تمام است،…») — but a
+    # sentence that IS just that clause («جایز است.») is a
+    # complete elliptical ruling, not a fragment
+    _parts = re.split(r"[،؛.؟!:]", s, maxsplit=1)
+    clause = _parts[0].split()
     if 1 < len(clause) <= 3 and _frag_tok(clause[-1]) in _FRAG_COPULA \
-            and _frag_tok(clause[0]) not in _FRAG_COMMON_SHORT:
+            and _frag_tok(clause[0]) not in _FRAG_COMMON_SHORT \
+            and len(_parts) > 1 and _parts[1].strip():
         return True
     return False
 
@@ -3659,6 +5563,16 @@ def _merged_sentences(ch: Chunk) -> dict:
         while _i + 1 < len(items) and _merges < 2 and not \
                 _TERMINAL_PUNCT_RE.search(it[0].rstrip()):
             nxt = items[_i + 1]
+            _ik, _nk = _sent_key(it[0]), _sent_key(nxt[0])
+            if len(_ik) >= 12 and _ik in _nk and len(_nk) > len(_ik):
+                # the next item is the fuller twin of this
+                # truncated overlap head («جواب منیر 7 پرسش 692:»
+                # + the full heading): keep the fuller text
+                # instead of concatenating a duplicate prefix
+                it = (nxt[0], it[1], it[2], it[3] or nxt[3])
+                _i += 1
+                _merges += 1
+                continue
             merged_s = it[0].rstrip() + " " + nxt[0].lstrip()
             if not _sentence_readable(merged_s):
                 break
@@ -3720,6 +5634,67 @@ def _merged_sentences(ch: Chunk) -> dict:
             continue
         cleaned.append(it)
     items = cleaned
+    # Final display gate: chunk joins (overlap replacement, char
+    # merges) can create a sentence no per-chunk cleaning ever
+    # judged («پس آنچه به دست می‌آید سوم: چهارم: دریافت رطب…»).
+    # Every passage sentence must pass the same readability gate
+    # as a directly displayed sentence; repair once, else drop
+    # with an elision gap.
+    _gated = []
+    _gap = False
+    _gi = 0
+    while _gi < len(items):
+        s, o, g, c = items[_gi]
+        # an item without terminal punctuation reads as one
+        # sentence with its successor in the joined passage
+        # («پس آنچه به دست می‌آید سوم:» + «چهارم: دریافت رطب…»):
+        # judge the pair together, repair the pair, or drop the
+        # fragment head
+        _nxt = items[_gi + 1][0] if _gi + 1 < len(items) else ""
+        _pair = s.rstrip() + " " + _nxt.lstrip() if _nxt else ""
+        # pair-judge also when the reader's splitter swallows the
+        # boundary («…نماید.» + ««همان طور…» reads as one sentence)
+        if _nxt and (not _TERMINAL_PUNCT_RE.search(s.rstrip())
+                     or len(split_sentences(_pair))
+                     < len(split_sentences(s))
+                     + len(split_sentences(_nxt))):
+            # judge as the reader's sentence splitter will: a
+            # «؛» inside the pair re-splits it, and the tail
+            # piece («پس آنچه به دست می‌آید سوم: چهارم:…») can
+            # be defective although the whole pair reads clean
+            _pair_ok = _display_pieces_clean(_pair)
+            if not _pair_ok:
+                _fixed, _ = _clean_display_pieces(_pair)
+                if _fixed and _display_pieces_clean(_fixed):
+                    _gated.append((_fixed, o, g or _gap,
+                                   c or items[_gi + 1][3]))
+                    _gap = False
+                    _gi += 2
+                    continue
+                _gap = True
+                if c and _gi + 1 < len(items):
+                    # never lose the evidence flag with a dropped
+                    # pair head: the surviving half carries it
+                    _nx = items[_gi + 1]
+                    items[_gi + 1] = (_nx[0], _nx[1], _nx[2], True)
+                _gi += 1
+                continue
+        if _display_pieces_clean(s):
+            _gated.append((s, o, g or _gap, c))
+            _gap = False
+            _gi += 1
+            continue
+        _fixed, _ = _clean_display_pieces(s)
+        if _fixed and _display_pieces_clean(_fixed):
+            _gated.append((_fixed, o, g or _gap, c))
+            _gap = False
+        else:
+            _gap = True
+            if c and _gi + 1 < len(items):
+                _nx = items[_gi + 1]
+                items[_gi + 1] = (_nx[0], _nx[1], _nx[2], True)
+        _gi += 1
+    items = _gated
 
     def _cited_span() -> tuple[int, int]:
         pos = [i for i, (_, _, _, c) in enumerate(items) if c]
@@ -3735,6 +5710,11 @@ def _merged_sentences(ch: Chunk) -> dict:
         if prev_items:
             pk = _sent_key(prev_items[-1][0])
             if fk and len(fk) >= 12 and fk in pk:
+                if items[0][3]:
+                    # the cited chunk's own sentence, duplicated
+                    # in the previous chunk's tail: popping it
+                    # would leave the passage with no evidence
+                    break
                 items.pop(0)
                 continue
             merged = _char_overlap_merge(prev_items[-1][0], first)
@@ -3792,6 +5772,13 @@ def _merged_sentences(ch: Chunk) -> dict:
     _gap_next = False
     for _s, _o, _g, _c in items:
         _cleaned, _lead_gap = _clean_display_pieces(_s)
+        if _cleaned is not None \
+                and not _display_pieces_clean(_cleaned):
+            _c2, _lg2 = _clean_display_pieces(_cleaned)
+            if _c2 and _display_pieces_clean(_c2):
+                _cleaned, _lead_gap = _c2, _lead_gap or _lg2
+            else:
+                _cleaned = None
         if _cleaned is None:
             _gap_next = True
             continue
@@ -3817,17 +5804,20 @@ def _merged_sentences(ch: Chunk) -> dict:
         if not _drop:
             _deduped.append((_s, _o, _g, _c))
     items = _deduped
-    while len(items) > 1 and _is_fragment_head(items[0][0]):
+    while len(items) > 1 and (_is_fragment_head(items[0][0])
+                              or _is_verbless_head_fragment(items[0][0])):
         items.pop(0)
     # a passage must never open on a fragment («7ا حجة الموعود
     # اليماي (.»): repair the head sentence, or drop it — a chunk
     # left with nothing is excluded by the display gate
-    while items and _is_fragment_head(items[0][0]):
+    while items and (_is_fragment_head(items[0][0])
+                     or _is_verbless_head_fragment(items[0][0])):
         _h = items[0][0]
         _fixed = _repair_broken_tokens(_h) or _best_word_order_repair(_h) \
             or _repair_segments(_h)
         if _fixed and _sentence_readable(_fixed) \
-                and not _is_fragment_head(_fixed):
+                and not _is_fragment_head(_fixed) \
+                and not _is_verbless_head_fragment(_fixed):
             items[0] = (_fixed, items[0][1], items[0][2], items[0][3])
             break
         items.pop(0)
@@ -3843,6 +5833,78 @@ def _merged_sentences(ch: Chunk) -> dict:
             break
         items.pop()
 
+    # Adjacency re-check: gate drops can create new neighbours
+    # the pair gate never judged («…نمی بیند حتی» + «012 متمایل
+    # شد.» after the chunk between them dropped). Judge final
+    # adjacencies as the reader's splitter joins them; repair
+    # the pair or drop its defective tail, until stable.
+    for _adj_pass in range(3):
+        _changed = False
+        _ai = 0
+        while _ai + 1 < len(items):
+            _s, _o, _g, _c = items[_ai]
+            _ns, _no, _ng, _nc = items[_ai + 1]
+            _pair = _s.rstrip() + " " + _ns.lstrip()
+            if not _TERMINAL_PUNCT_RE.search(_s.rstrip()) \
+                    or len(split_sentences(_pair)) \
+                    < len(split_sentences(_s)) \
+                    + len(split_sentences(_ns)):
+                if not _display_pieces_clean(_pair):
+                    _fixed, _ = _clean_display_pieces(_pair)
+                    if _fixed and _display_pieces_clean(_fixed):
+                        items[_ai:_ai + 2] = [
+                            (_fixed, _o, _g, _c or _nc)]
+                    elif _display_pieces_clean(_s):
+                        items.pop(_ai + 1)
+                        if _nc:
+                            items[_ai] = (_s, _o, _g, True)
+                        if _ai + 1 < len(items):
+                            _t = items[_ai + 1]
+                            items[_ai + 1] = (_t[0], _t[1], True, _t[3])
+                    else:
+                        items.pop(_ai)
+                        if _c and _ai < len(items):
+                            _t = items[_ai]
+                            items[_ai] = (_t[0], _t[1], _t[2], True)
+                    _changed = True
+                    continue
+            _ai += 1
+        if not _changed:
+            break
+
+    # a passage must end at a sentence boundary: a final item
+    # closing with «؛»/«،»/«:» is a clause cut by the chunk
+    # window («…نصف روز یعنی وقت زوال [نیمروز] است؛»). Cut the
+    # trailing clause back to the last strong terminal; a
+    # cited tail keeps its complete part, never the cut clause.
+    while items:
+        _ls = items[-1][0].rstrip()
+        _core = _ls.rstrip("»\"'’)]")
+        if _core.endswith((".", "؟", "!", "…")):
+            break
+        _cut = max(_core.rfind("."), _core.rfind("؟"),
+                   _core.rfind("!"), _core.rfind("…"))
+        if _cut >= 20:
+            items[-1] = (_core[:_cut + 1], items[-1][1],
+                         items[-1][2], items[-1][3])
+            break
+        if items[-1][3] and len(items) <= 1:
+            items[-1] = (_core + ".", items[-1][1],
+                         items[-1][2], True)
+            break
+        if len(items) <= 1:
+            break
+        items.pop()
+
+    # evidence-flag invariant: a passage built around a cited
+    # chunk must still carry one of that chunk's sentences flagged
+    # (assembly merges/drops transfer the flag, but a fuller twin
+    # from a neighbour can replace the cited item outright)
+    if items and not any(c for _, _, _, c in items):
+        for _ii, (_s, _o, _g, _c) in enumerate(items):
+            if _o == idx:
+                items[_ii] = (_s, _o, _g, True)
+                break
     out = {
         "sentences": [s for s, _, _, _ in items],
         "origins": [o for _, o, _, _ in items],
@@ -3859,6 +5921,35 @@ def _merged_sentences(ch: Chunk) -> dict:
     return out
 
 
+def _validate_display_text(text: str) -> str:
+    """Final reader-view validation of an assembled display text:
+    split it as the reader's splitter will, repair or drop every
+    defective piece, and repeat until stable — item-level gates
+    cannot see defects that only appear when items join."""
+    for _ in range(3):
+        pieces = []
+        changed = False
+        for _p in split_sentences(text or ""):
+            _p = _p.strip()
+            if not _p:
+                continue
+            if _display_pieces_clean(_p):
+                pieces.append(_p)
+                continue
+            changed = True
+            _fixed, _ = _clean_display_pieces(_p)
+            if _fixed and _display_pieces_clean(_fixed):
+                pieces.append(_fixed)
+        while len(pieces) > 1 and _is_fragment_head(pieces[0]):
+            pieces.pop(0)
+            changed = True
+        new_text = " ".join(pieces)
+        if not changed or new_text == text:
+            return new_text
+        text = new_text
+    return text
+
+
 def merged_passage(ch: Chunk, quote: str = "") -> dict:
     """The fuller source passage for display: merged text (with «…»
     where content was elided), page range, and the evidence
@@ -3869,13 +5960,50 @@ def merged_passage(ch: Chunk, quote: str = "") -> dict:
         # never fall back to raw chunk text: a chunk with no
         # readable sentence shows nothing rather than scrambled text
         fallback = _passage_items(ch)
-        sents = [s for s, _ in fallback]
-        gaps = [g for _, g in fallback]
-        while sents and _is_fragment_head(sents[0]):
+        sents = []
+        gaps = []
+        for _s, _g in fallback:
+            if _display_pieces_clean(_s):
+                sents.append(_s)
+                gaps.append(_g)
+                continue
+            _fixed, _lg = _clean_display_pieces(_s)
+            if _fixed and _display_pieces_clean(_fixed):
+                sents.append(_fixed)
+                gaps.append(_g or _lg)
+        while sents and (_is_fragment_head(sents[0])
+                         or _is_verbless_head_fragment(sents[0])):
             sents.pop(0)
             gaps.pop(0)
     else:
         gaps = m["gaps"]
+    # reader-view validation: joining items can create defective
+    # composite sentences no item gate judged; rebuild from
+    # validated pieces when that happens
+    _joined = " ".join(sents)
+    _validated = _validate_display_text(_joined)
+    if _validated != _joined:
+        sents = [p for p in split_sentences(_validated) if p.strip()]
+        gaps = [False] * len(sents)
+    # adjacent overlap duplication: the same sentence twice
+    # within three sentences («اما قضای نمازهای روزانه…؟» at
+    # positions 35 and 37) is chunk-overlap residue; genuine
+    # far-apart repetitions (each Q&A answer opening with
+    # «بسم الله الرحمن الرحیم») stay
+    _deduped: list[str] = []
+    _dgaps: list[bool] = []
+    for _i, _s in enumerate(sents):
+        _k = _sent_key(_s)
+        if len(_k) >= 20 and any(
+                _sent_key(_deduped[_j]) == _k
+                for _j in range(max(0, len(_deduped) - 3),
+                                len(_deduped))):
+            if _dgaps:
+                _dgaps[-1] = True
+            continue
+        _deduped.append(_s)
+        _dgaps.append(gaps[_i] if _i < len(gaps) else False)
+    sents, gaps = _deduped, _dgaps
     parts = []
     offsets = []
     pos = 0
@@ -3943,10 +6071,34 @@ def _sentence_excerpt(text: str, cap: int = 300) -> str:
         total += len(s) + 1
     if out:
         text_out = " ".join(out)
-        if not _TERMINAL_PUNCT_RE.search(text_out.rstrip()):
-            text_out += "."
-        return text_out
-    return (text or "")[:cap]
+        # cited sentences are a subset of the passage: their
+        # adjacencies in the excerpt were never pair-judged, and
+        # the reader's splitter may join them differently
+        text_out = _validate_display_text(text_out)
+        if text_out:
+            # an excerpt ends at a sentence boundary: a trailing
+            # «؛»/«،» clause is cut back to the last full stop
+            _core = text_out.rstrip().rstrip("»\"'’)]")
+            if not _core.endswith((".", "؟", "!", "…")):
+                _cut = max(_core.rfind("."), _core.rfind("؟"),
+                           _core.rfind("!"), _core.rfind("…"))
+                text_out = _core[:_cut + 1] if _cut >= 20 \
+                    else _core + "."
+            return text_out
+    # never raw text: the first clean (or repaired) sentence, or
+    # nothing — a raw slice once carried scrambled sentences
+    # verbatim into «موضوع‌های نزدیک»
+    for _s in sents:
+        if _display_pieces_clean(_s) \
+                and not _is_fragment_head(_s):
+            return _s if _TERMINAL_PUNCT_RE.search(
+                _s.rstrip()) else _s + "."
+        _fixed, _ = _clean_display_pieces(_s)
+        if _fixed and _display_pieces_clean(_fixed) \
+                and not _is_fragment_head(_fixed):
+            return _fixed if _TERMINAL_PUNCT_RE.search(
+                _fixed.rstrip()) else _fixed + "."
+    return ""
 
 
 def _related_excerpt(ch: Chunk, cap: int = 300) -> str:
@@ -3969,9 +6121,18 @@ def _related_excerpt(ch: Chunk, cap: int = 300) -> str:
         total += len(s) + 1
     if out:
         text_out = " ".join(out)
-        if not _TERMINAL_PUNCT_RE.search(text_out.rstrip()):
-            text_out += "."
-        return text_out
+        # cited sentences are a subset of the passage: their
+        # adjacencies in the excerpt were never pair-judged, and
+        # the reader's splitter may join them differently
+        text_out = _validate_display_text(text_out)
+        if text_out:
+            _core = text_out.rstrip().rstrip("»\"'’)]")
+            if not _core.endswith((".", "؟", "!", "…")):
+                _cut = max(_core.rfind("."), _core.rfind("؟"),
+                           _core.rfind("!"), _core.rfind("…"))
+                text_out = _core[:_cut + 1] if _cut >= 20 \
+                    else _core + "."
+            return text_out
     return _sentence_excerpt(display_clean(ch.text), cap)
 
 
@@ -4137,7 +6298,7 @@ _RETRIEVAL_SEM = _threading.Semaphore(1)
 # extractive answers draw on the cleaned cited sentences; chunks
 # with no readable sentence are gated out before generation;
 # source footnote brackets no longer read as citations.
-_ANSWER_LOGIC_VERSION = 11
+_ANSWER_LOGIC_VERSION = 13
 
 def _cache_key(query: str, mode: str) -> str:
     import hashlib

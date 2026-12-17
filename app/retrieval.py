@@ -89,7 +89,13 @@ def _toc_features(t: str) -> tuple[int, int, int, int, int, int, int]:
     pn = sum(1 for tok in toks if _TOC_DIGITS.match(tok.strip(".,:؛«»")))
     co = t.count(":") + t.count("：")
     hd = len(_TOC_HEADING.findall(t))
-    se = len(_TOC_SENT_END.findall(_re.sub(r"\.{3,}", " ", t)))
+    # sentence ends excluding the dots of numbered-item markers
+    # («5. جبیره و مانع 6. متولی وضو 7. لمس نوشتار…» — the marker
+    # dots are listing furniture, not sentences; counting them
+    # let a dash-numbered topic index pass as prose,
+    # احکام وضو 2026-12-17)
+    se = len(_TOC_SENT_END.findall(
+        _re.sub(r"\.{3,}", " ", _TOC_NMARK.sub(" ", t))))
     ds = t.count(" -") + t.count("\n-")
     qm = len(_TOC_QMARK.findall(t))
     nm = len(_TOC_NMARK.findall(t))
@@ -159,6 +165,16 @@ def _is_title_toc_chunk(ch) -> bool:
         return True  # dash-numbered topic index («3- … 4- … -5- …»)
     if pn >= 7 and se <= 2 and len(t) / max(pn, 1) <= 70:
         return True  # page-number soup index («الفهرس 161 175 177 187…»)
+    if pn >= 5 and co >= 3 and se <= 3:
+        return True  # bare-numbered index entries («05 عنوان: شرح…
+        # 06 عنوان:…»): each entry carries a colon heading and
+        # almost no sentence punctuation; prose with bare numbers
+        # (پرسش/پاسخ pairs, rulings) ends its sentences throughout
+    _title = getattr(ch, "title", "") or ""
+    if ("فهرست" in _title or "فهرس" in _title
+            or "المحتويات" in _title) and pn >= 3 and se <= 3:
+        return True  # self-labelled contents page (title says
+        # فهرست) whose entries run as numbered headings
     _idxpos = min([t.find(w) for w in ("فهرس", "فهرست", "المحتويات",
                                        "محتويات") if t.find(w) >= 0]
                   or [10 ** 9])

@@ -1,6 +1,8 @@
 import re
 
 def split_sentences(text: str) -> list[str]:
+    # Urdu/Arabic full-stop variants are sentence boundaries too
+    text = (text or "").replace("۔", ".").replace("․", ".")
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return []
