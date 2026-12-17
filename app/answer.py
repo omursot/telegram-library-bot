@@ -2868,7 +2868,7 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
     # unreadable runs drop with an elision marker.
     import time as _time
     _t_clean0 = _time.perf_counter()
-    _over_budget = lambda: _time.perf_counter() - _t_clean0 > 10.0
+    _over_budget = lambda: _time.perf_counter() - _t_clean0 > 6.0
     i = 0
     while i < len(raw):
         s = raw[i]
