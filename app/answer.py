@@ -1115,8 +1115,9 @@ def _focused_text(ch: Chunk, anchors: set, cap: int) -> str:
     repaired or dropped, furniture removed) so the judge and the
     answer model never read — or quote — extraction damage, and the
     cap cuts at a sentence boundary."""
-    sents = [s for s, _ in _display_sentences(
-        _strip_toc_tail(display_clean(ch.text)), drop_leading_fragment=True)]
+    sents = [s for s, _ in _display_sentences_cached(
+        _strip_toc_tail(display_clean(ch.text)),
+        drop_leading_fragment=True)]
     if not sents:
         return ""
     if anchors:
@@ -1589,6 +1590,7 @@ def display_clean(text: str) -> str:
 _PASSAGE_CAP = 5200        # chars per source passage
 _PASSAGE_NEIGHBORS = 6     # chunks considered on each side
 _PASSAGE_CACHE: dict[str, dict] = {}
+_FOCUSED_SENTS_CACHE: dict[str, list] = {}
 
 
 def _is_furniture_sentence(s: str) -> bool:
@@ -1696,14 +1698,12 @@ def _unknown_share(alpha_toks: list[str]) -> float:
     library; clean prose is not. Meaningless on a tiny library
     (every token is rare there), so it stays off below 5k chunks."""
     try:
-        from .store import chunk_count
-        if chunk_count() <= 5000:
+        if not _lib_big():
             return 0.0
-        from .retrieval import _fts_ensure
-        conn = _fts_ensure()
+        from .retrieval import fts_conn_ready
+        conn = fts_conn_ready()
         if conn is None:
             return 0.0
-        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts_vocab USING fts5vocab(chunks_fts, 'row')")
         from .normalize import normalize as _norm
         unknown = 0
         for t in alpha_toks:
@@ -1812,18 +1812,47 @@ def _sentence_readable(s: str) -> bool:
     return True
 
 
+_LIB_BIG: tuple[float, bool] = (0.0, False)
+
+
+def _lib_big() -> bool:
+    """True when the library is large enough for vocabulary-based
+    text-quality judging. Cached for two minutes: chunk_count()
+    stats the DB files, and the quality gates call it per token
+    (129k stats for one passage, 2026-12-17)."""
+    import time as _time
+    global _LIB_BIG
+    now = _time.monotonic()
+    if now - _LIB_BIG[0] < 120.0:
+        return _LIB_BIG[1]
+    try:
+        from .store import chunk_count
+        big = chunk_count() > 5000
+    except Exception:
+        big = False
+    _LIB_BIG = (now, big)
+    return big
+
+
+_TOKEN_DF_RAW: dict[str, int] = {}
+
+
 def _token_df(t: str) -> int:
     """Document frequency of the token in the library vocabulary
     (a large value when the library is too small to judge)."""
+    raw = _TOKEN_DF_RAW.get(t)
+    if raw is not None:
+        return raw
     try:
-        from .store import chunk_count
-        if chunk_count() <= 5000:
+        if not _lib_big():
             return 10 ** 9
-        from .retrieval import _fts_ensure
-        conn = _fts_ensure()
+        from .retrieval import fts_conn_ready
+        conn = fts_conn_ready()
         if conn is None:
             return 10 ** 9
-        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts_vocab USING fts5vocab(chunks_fts, 'row')")
+        # chunks_fts_vocab is created once by _fts_conn; running the
+        # DDL on every token lookup serialized concurrent questions
+        # on the schema lock (2026-12-17 speed regression)
         from .normalize import normalize as _norm
         # ZWNJ compounds normalize to several vocab terms
         # («هک‌یماگنه» -> «هک یماگنه»); the rarest part governs
@@ -1840,13 +1869,55 @@ def _token_df(t: str) -> int:
                 dfv = int(row[0]) if row else 0
                 _DF_CACHE[nt] = dfv
             vals.append(dfv)
-        return min(vals)
+        out = min(vals)
+        if len(_TOKEN_DF_RAW) > 20000:
+            _TOKEN_DF_RAW.clear()
+        _TOKEN_DF_RAW[t] = out
+        return out
     except Exception:
         return 10 ** 9
+
+def _vocab_df_many(terms: list[str]) -> dict[str, int]:
+    """Batch vocabulary DF lookup: one IN query per 400 terms
+    instead of a seek per term (swap-variant scoring asked for
+    ~50 variants per token, 2026-12-17). Terms are already
+    normalized single tokens."""
+    out: dict[str, int] = {}
+    todo = []
+    for t in terms:
+        v = _DF_CACHE.get(t)
+        if v is None:
+            todo.append(t)
+        else:
+            out[t] = v
+    if todo:
+        try:
+            from .retrieval import fts_conn_ready
+            conn = fts_conn_ready()
+            if conn is None:
+                raise RuntimeError("no fts")
+            if len(_DF_CACHE) > 20000:
+                _DF_CACHE.clear()
+            for i in range(0, len(todo), 400):
+                part = todo[i:i + 400]
+                q = ",".join("?" * len(part))
+                found = {t: int(d) for t, d in conn.execute(
+                    f"SELECT term, doc FROM chunks_fts_vocab "
+                    f"WHERE term IN ({q})", part)}
+                for t in part:
+                    v = found.get(t, 0)
+                    _DF_CACHE[t] = v
+                    out[t] = v
+        except Exception:
+            for t in todo:
+                out[t] = 0
+    return out
+
 
 def _token_known(t: str) -> bool:
     return _token_df(t) > 0
 
+@lru_cache(maxsize=8192)
 def _rev_count(s: str) -> int:
     return sum(1 for t in (_clean_tok(x) for x in s.split())
                if t in _REVERSED_COMMON)
@@ -1865,6 +1936,7 @@ def _token_reversedish(tok: str) -> bool:
     df_t, df_r = _token_df(t), _token_df(t[::-1])
     return df_r >= 5 and df_r >= 3 * max(df_t, 1)
 
+@lru_cache(maxsize=4096)
 def _repair_segments(s: str) -> str | None:
     """Repair a sentence whose first part is char-reversed while the
     rest is clean (two extraction layers glued: «مه نم نادنزرف زا و
@@ -2045,12 +2117,11 @@ def _phrase_df(phrase: str) -> int:
     if phrase in _PHRASE_DF_CACHE:
         return _PHRASE_DF_CACHE[phrase]
     try:
-        from .store import chunk_count
-        if chunk_count() <= 5000:
+        if not _lib_big():
             return 10 ** 9
-        from .retrieval import _fts_ensure
+        from .retrieval import fts_conn_ready
         from .normalize import normalize as _norm
-        conn = _fts_ensure()
+        conn = fts_conn_ready()
         if conn is None:
             return 10 ** 9
         val = conn.execute(
@@ -2073,6 +2144,7 @@ def _ngram_avg(s: str) -> float | None:
     _NGRAM_CACHE[s] = val
     return val
 
+@lru_cache(maxsize=8192)
 def _arabic_dominant(s: str) -> bool:
     toks = [t for t in (_clean_tok(x) for x in s.split())
             if t.replace("\u200c", "").isalpha()]
@@ -2097,25 +2169,51 @@ def _ngram_avg_compute(s: str) -> float | None:
             if t.replace("\u200c", "").isalpha()]
     if len(toks) < 6:
         return None
+    # Long sentences score a bounded, evenly spaced sample of
+    # their n-grams (short ones score in full — the calibrated
+    # thresholds flip on small samples): the average over 24
+    # strided n-grams of a long sentence discriminates logical
+    # from reversed order as well as the full set, at a fraction
+    # of the phrase queries (2026-12-17 speed regression)
     if _phrase_df(" ".join(toks[:2])) >= 10 ** 9:
         return None
     arabic = _arabic_dominant(s)
     total = 0.0
     count = 0
     for n in ((2, 3) if arabic else (2,)):
-        for i in range(len(toks) - n + 1):
+        nb = len(toks) - n + 1
+        idxs = range(nb) if nb <= 30 else sorted(
+            {round(i * (nb - 1) / 23) for i in range(24)})
+        for i in idxs:
             total += _math.log1p(_phrase_df(" ".join(toks[i:i + n])))
             count += 1
     return total / max(count, 1)
 
+_BIGRAM_CACHE: dict[str, float | None] = {}
+_SWAP_FIX_CACHE: dict[str, str] = {}
+
+
 def _bigram_avg(s: str) -> float | None:
+    if s in _BIGRAM_CACHE:
+        return _BIGRAM_CACHE[s]
+    val = _bigram_avg_compute(s)
+    if len(_BIGRAM_CACHE) > 4096:
+        _BIGRAM_CACHE.clear()
+    _BIGRAM_CACHE[s] = val
+    return val
+
+
+def _bigram_avg_compute(s: str) -> float | None:
     import math as _math
     toks = [t for t in (_clean_tok(x) for x in s.split())
             if t.replace("\u200c", "").isalpha()]
     if len(toks) < 4:
         return None
+    nb = len(toks) - 1
+    idxs = range(nb) if nb <= 30 else sorted(
+        {round(i * (nb - 1) / 23) for i in range(24)})
     vals = [_math.log1p(_phrase_df(" ".join(toks[i:i + 2])))
-            for i in range(len(toks) - 1)]
+            for i in idxs]
     return sum(vals) / max(len(vals), 1)
 
 def _word_order_repair_ok(cand: str, orig: str) -> bool:
@@ -2161,6 +2259,7 @@ def _repair_word_order(s: str, min_signals: int = 2) -> str | None:
         return cand
     return None
 
+@lru_cache(maxsize=8192)
 def _broken_token_count(s: str) -> int:
     """Tokens that look glyph-broken: rare themselves, with a
     common adjacent-swap variant («مجع» -> «جمع»)."""
@@ -2183,6 +2282,7 @@ def _broken_token_count(s: str) -> int:
             n += 1
     return n
 
+@lru_cache(maxsize=4096)
 def _repair_broken_tokens(s: str) -> str | None:
     """Repair glyph-swap/split-word extraction («نویسن ده» for
     «نویسنده», «مجع» for «جمع», «امحداحلسن» for «احمدالحسن»):
@@ -2206,6 +2306,16 @@ def _repair_broken_tokens(s: str) -> str | None:
     def _swap_fix(core: str) -> str:
         if len(core) < 2:
             return core
+        _hit = _SWAP_FIX_CACHE.get(core)
+        if _hit is not None:
+            return _hit
+        out = _swap_fix_fresh(core)
+        if len(_SWAP_FIX_CACHE) > 8192:
+            _SWAP_FIX_CACHE.clear()
+        _SWAP_FIX_CACHE[core] = out
+        return out
+
+    def _swap_fix_fresh(core: str) -> str:
         d0 = _token_df(core)
         def _swaps(w: str):
             return [w[:i] + w[i + 1] + w[i] + w[i + 2:]
@@ -2214,9 +2324,15 @@ def _repair_broken_tokens(s: str) -> str | None:
         if len(core) <= 12:
             for v in list(variants):
                 variants.update(_swaps(v))
+        # one batched vocab lookup for all variants (each variant's
+        # DF is the min over its normalized parts, as in _token_df)
+        from .normalize import normalize as _norm
+        _parts = {v: (_norm(v).split() or [_norm(v)]) for v in variants}
+        _dfs = _vocab_df_many(
+            sorted({p for ps in _parts.values() for p in ps}))
         best, best_df = None, 0
         for var in variants:
-            dv = _token_df(var)
+            dv = min(_dfs.get(p, 0) for p in _parts[var])
             if dv > best_df:
                 best, best_df = var, dv
         if best and best_df >= 50 and best_df >= 5 * max(d0, 1):
@@ -2286,6 +2402,7 @@ def _repair_broken_tokens(s: str) -> str | None:
         return None
     return cand
 
+@lru_cache(maxsize=4096)
 def _best_word_order_repair(s: str) -> str | None:
     cands = [c for c in (_repair_word_order_segments(s),
                          _repair_word_order(s, min_signals=1)) if c]
@@ -2379,9 +2496,21 @@ def _repair_word_order_segments(s: str, _once: bool = False) -> str | None:
                 and _word_order_hard_signals(cand) == 0 \
                 and not _is_fragment_head(cand):
             cheap.append(cand)
-    cheap.sort(key=lambda c: (_word_order_signals(c),
-                              -(_bigram_avg(c) or 0.0)))
-    valid = [c for c in cheap[:3] if _word_order_repair_ok(c, s)]
+    # only the first three candidates by (signals, -bigram) are
+    # ever validated, so phrase-score just the signal groups that
+    # can fill those three slots (same selection, fewer queries)
+    cheap.sort(key=lambda c: _word_order_signals(c))
+    ordered: list[str] = []
+    _i = 0
+    while _i < len(cheap) and len(ordered) < 3:
+        _sig = _word_order_signals(cheap[_i])
+        _grp = []
+        while _i < len(cheap) and _word_order_signals(cheap[_i]) == _sig:
+            _grp.append(cheap[_i])
+            _i += 1
+        _grp.sort(key=lambda c: -(_bigram_avg(c) or 0.0))
+        ordered.extend(_grp)
+    valid = [c for c in ordered[:3] if _word_order_repair_ok(c, s)]
     if not valid:
         return None
     best = max(valid, key=lambda c: (_ngram_avg(c) or 0.0))
@@ -2732,6 +2861,14 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
     items: list[tuple[str, bool]] = []
     pending_gap = False
     _repair_budget = [10]
+    # Wall-clock guard: a pathological chunk must not hold a whole
+    # answer hostage (one live question ran 35+ minutes inside
+    # display cleaning, 2026-12-17). Past the budget, sentences
+    # keep the cheap gates only — readable ones stay as-is,
+    # unreadable runs drop with an elision marker.
+    import time as _time
+    _t_clean0 = _time.perf_counter()
+    _over_budget = lambda: _time.perf_counter() - _t_clean0 > 10.0
     i = 0
     while i < len(raw):
         s = raw[i]
@@ -2749,13 +2886,24 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
             # the seam is strong and repair fails.
             _hard_n = _word_order_hard_signals(s)
             _sig_n = _word_order_signals(s)
+            _rev_n = _rev_count(s)
             _ar = _arabic_dominant(s)
             _bt = _broken_token_count(s)
-            _ng = _ngram_avg(s) if (_hard_n >= 1 or _sig_n >= 1
-                                    or _rev_count(s) >= 1 or _ar
-                                    or _bt >= 2) else None
-            if (_rev_count(s) >= 1 or _hard_n >= 1 or _sig_n >= 1
-                    or _bt >= 2
+            # n-gram scoring costs one FTS phrase query per bigram/
+            # trigram, so compute it only where it can change the
+            # outcome: the drop rules read _ng only together with a
+            # hard signal, and with no signals at all _ng < 2.6 is
+            # the sole repair trigger. Signal-only sentences enter
+            # repair on their signals alone (2026-12-17: scoring
+            # every signalled sentence made fresh answers take
+            # 300-400s on the live host)
+            _signalled = (_rev_n >= 1 or _hard_n >= 1 or _sig_n >= 1
+                          or _bt >= 2)
+            _ng = _ngram_avg(s) if (_hard_n >= 1
+                                    or (_ar and not _signalled)) else None
+            if _over_budget():
+                _ng = None
+            if not _over_budget() and (_signalled
                     or (_ng is not None and _ng < 2.6)):
                 # char/broken-token repairs are cheap (cached df
                 # lookups); the budget caps word-order searches
@@ -2765,12 +2913,12 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
                     fixed = _best_word_order_repair(s)
                 if fixed:
                     s = fixed
-                elif _rev_count(s) >= 3 or (
-                        _word_order_signals(s) >= 2
-                        and _word_order_hard_signals(s) >= 1) or (
-                        _word_order_hard_signals(s) >= 1
+                elif _rev_n >= 3 or (
+                        _sig_n >= 2
+                        and _hard_n >= 1) or (
+                        _hard_n >= 1
                         and _ng is not None and _ng < 2.6) or (
-                        _ar and _word_order_hard_signals(s) >= 1
+                        _ar and _hard_n >= 1
                         and _ng is not None and _ng < 2.2):
                     # Arabic n-gram alone never drops a sentence:
                     # glyph-noisy logical Arabic (presentation
@@ -2792,7 +2940,7 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
                     pending_gap = True
                     i += 1
                     continue
-                fixed = _best_word_order_repair(s)
+                fixed = _best_word_order_repair(s) if not _over_budget() else None
                 if fixed and not _is_fragment_head(fixed):
                     s = fixed
                 else:
@@ -2826,7 +2974,7 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
         nxt = None
         if j < len(raw) and raw[j] and _sentence_readable(raw[j]):
             nxt = raw[j]
-        repaired = _repair_run(run, nxt) if run else None
+        repaired = _repair_run(run, nxt) if run and not _over_budget() else None
         if repaired:
             merged_next = bool(repaired and repaired[-1] == "\x00MERGED_NEXT")
             if merged_next:
@@ -2841,6 +2989,8 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
         else:
             fixed_any = False
             for sj in run:
+                if _over_budget():
+                    break
                 fixed = _repair_broken_tokens(sj) \
                     or _best_word_order_repair(sj)
                 if fixed:
@@ -3005,14 +3155,58 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
             items.pop(0)
     return items
 
+
+_DISPLAY_SENTS_CACHE: dict[str, list] = {}
+
+
+def _display_sentences_cached(text: str,
+                              drop_leading_fragment: bool = False
+                              ) -> list[tuple[str, bool]]:
+    """_display_sentences memoized by text: the judge's focused
+    text (drop=True) and passage items (drop=False) clean the
+    same chunk text, and the drop variant differs only by the
+    final leading-fragment pop, so one cleaning serves both
+    (2026-12-17)."""
+    import hashlib as _hl
+    key = _hl.sha1((text or "").encode()).hexdigest()
+    base = _DISPLAY_SENTS_CACHE.get(key)
+    if base is None:
+        base = _display_sentences(text)
+        if len(_DISPLAY_SENTS_CACHE) > 1024:
+            _DISPLAY_SENTS_CACHE.clear()
+        _DISPLAY_SENTS_CACHE[key] = base
+    items = list(base)
+    if drop_leading_fragment:
+        while len(items) > 1 and _is_fragment_head(items[0][0]):
+            items.pop(0)
+    return items
+
+_ITEMS_CACHE: dict[str, list] = {}
+
+
 def _passage_items(ch: Chunk) -> list[tuple[str, bool]]:
     """A chunk's display sentences with TOC tails removed (the
     cited chunk's own sentences are never dropped by the nav/TOC
     chunk gates — those gates apply to neighbors only). A running
     head repeating the book title at a page top («احکام شریعتدر
     قالب پرسش و پاسخ، جلد دوم کوفه، حائر حسینی؛») is stripped: it
-    is page furniture glued to the previous page's tail fragment."""
-    items = _display_sentences(_strip_toc_tail(display_clean(ch.text)))
+    is page furniture glued to the previous page's tail fragment.
+    Cached per chunk: neighboring cited chunks share neighbors, and
+    re-cleaning them per citation dominated fresh-answer time
+    (2026-12-17)."""
+    cached = _ITEMS_CACHE.get(ch.chunk_id)
+    if cached is not None:
+        return list(cached)
+    items = _passage_items_fresh(ch)
+    if len(_ITEMS_CACHE) > 1024:
+        _ITEMS_CACHE.clear()
+    _ITEMS_CACHE[ch.chunk_id] = items
+    return list(items)
+
+
+def _passage_items_fresh(ch: Chunk) -> list[tuple[str, bool]]:
+    items = _display_sentences_cached(
+        _strip_toc_tail(display_clean(ch.text)))
     title = (ch.title or "").strip()
     if items and len(title) >= 10:
         def _squash(t: str) -> str:
@@ -3374,6 +3568,32 @@ def _merged_sentences(ch: Chunk) -> dict:
             _is_nav_chunk(c.text) or _is_title_toc_chunk(c))
 
     items_by_idx: dict[int, list] = {}
+
+    # Neighbor cleaning is independent per chunk and dominated by
+    # FTS phrase scans (which release the GIL): clean the window
+    # concurrently instead of one chunk at a time (2026-12-17).
+    # Prefetch only the range the 5200-char cap can reach
+    # (estimated from raw chunk lengths, +1 chunk of slack):
+    # cleaning the whole ±7 window would waste most of the work.
+    _est = {idx}
+    _tot = len(by_idx[idx].text or "")
+    _step = 1
+    while _tot < _PASSAGE_CAP and _step <= n:
+        for ci in (idx + _step, idx - _step):
+            c = by_idx.get(ci)
+            if c is not None and _usable(c):
+                _est.add(ci)
+                _tot += len(c.text or "")
+        _step += 1
+    _lo = min(_est) - 1
+    _hi = max(_est) + 1
+    _todo = [c for ci, c in by_idx.items()
+             if c is not None and _usable(c) and _lo <= ci <= _hi]
+    if len(_todo) > 1:
+        from concurrent.futures import ThreadPoolExecutor as _TPE
+        with _TPE(max_workers=4) as _ex:
+            for c, its in zip(_todo, _ex.map(_passage_items, _todo)):
+                items_by_idx[c.chunk_index] = its
 
     def _items_of(ci: int) -> list:
         if ci not in items_by_idx:
@@ -3753,14 +3973,25 @@ def _related_excerpt(ch: Chunk, cap: int = 300) -> str:
     return _sentence_excerpt(display_clean(ch.text), cap)
 
 
+_DISPLAYABLE_CACHE: dict[str, bool] = {}
+
+
 def _displayable(ch: Chunk) -> bool:
     """A chunk may be shown (source or related topic) only when its
     merged passage still carries at least one readable sentence of
     its own after cleaning — a chunk whose text is entirely
-    scrambled beyond repair must not reach the reader."""
-    m = _merged_sentences(ch)
-    return bool(m["sentences"]) and any(m["cited_flags"]) \
-        and not _is_fragment_head(m["sentences"][0])
+    scrambled beyond repair must not reach the reader. Memoized
+    per chunk: cache-replay validation asked this of every hit on
+    every repeat question (2026-12-17)."""
+    ok = _DISPLAYABLE_CACHE.get(ch.chunk_id)
+    if ok is None:
+        m = _merged_sentences(ch)
+        ok = bool(m["sentences"]) and any(m["cited_flags"]) \
+            and not _is_fragment_head(m["sentences"][0])
+        if len(_DISPLAYABLE_CACHE) > 2048:
+            _DISPLAYABLE_CACHE.clear()
+        _DISPLAYABLE_CACHE[ch.chunk_id] = ok
+    return ok
 
 
 
@@ -3904,7 +4135,7 @@ _RETRIEVAL_SEM = _threading.Semaphore(1)
 # extractive answers draw on the cleaned cited sentences; chunks
 # with no readable sentence are gated out before generation;
 # source footnote brackets no longer read as citations.
-_ANSWER_LOGIC_VERSION = 10
+_ANSWER_LOGIC_VERSION = 11
 
 def _cache_key(query: str, mode: str) -> str:
     import hashlib
@@ -3937,12 +4168,13 @@ def _from_cache(query: str, mode: str) -> dict | None:
             return None
         related = [(ch, sc) for ch, sc in related
                    if not _is_nav_chunk(ch.text) and not _is_title_toc_chunk(ch)]
-        # nor a chunk that no longer passes the display gate: a
-        # related topic can simply drop, but dropping a hit would
-        # renumber the cached answer's citations — recompute instead
-        related = [(ch, sc) for ch, sc in related if _displayable(ch)]
-        if any(not _displayable(ch) for ch, _ in hits):
-            return None
+        # No display-gate revalidation here: the cache key carries
+        # the answer-logic version, and every display/detector
+        # change bumps it, so a same-version payload's hits are
+        # displayable by construction. Re-running the merged-
+        # passage gate on every replay made cache hits take
+        # 24-37s (2026-12-17); the cheap nav/TOC check above stays
+        # as defence against a detector change without a bump.
         if payload.get("found") and not hits:
             return None  # library changed under the cache entry
         return {"answer": payload["answer"], "hits": hits,
@@ -4186,8 +4418,18 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     # sweep found such chunks rendering as scrambled passages.
     # Gating before generation keeps citation numbers aligned with
     # the source cards actually shown.
-    hits = [(ch, sc) for ch, sc in hits if _displayable(ch)]
-    related = [(ch, sc) for ch, sc in related if _displayable(ch)]
+    _td = _time.perf_counter()
+    _gate = [(ch, sc) for ch, sc in hits + related]
+    if len(_gate) > 1:
+        from concurrent.futures import ThreadPoolExecutor as _TPE2
+        with _TPE2(max_workers=4) as _ex:
+            _ok = list(_ex.map(lambda p: _displayable(p[0]), _gate))
+    else:
+        _ok = [_displayable(ch) for ch, _ in _gate]
+    _nh = len(hits)
+    hits = [p for p, ok in zip(_gate[:_nh], _ok[:_nh]) if ok]
+    related = [p for p, ok in zip(_gate[_nh:], _ok[_nh:]) if ok]
+    _mark("display", _td)
     # Owner's source priority orders the final set (and its citation
     # numbers): Persian first, books before articles, Ahmed's books first.
     hits = _order_by_priority(hits)

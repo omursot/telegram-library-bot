@@ -89,8 +89,20 @@ def _run_job(job_id: str, question: str, mode: str):
                         if not _is_nav_chunk(ch.text)
                         and not _is_title_toc_chunk(ch)]
         _tt0 = _time.perf_counter()
-        passages = {ch.chunk_id: merged_passage(ch, _evidence_quote(question, ch))
-                    for ch, _ in hits + related_hits}
+        _all_hits = hits + related_hits
+        if len(_all_hits) > 1:
+            from concurrent.futures import ThreadPoolExecutor as _TPE
+            with _TPE(max_workers=4) as _ex:
+                _built = list(_ex.map(
+                    lambda p: merged_passage(
+                        p[0], _evidence_quote(question, p[0])),
+                    _all_hits))
+            passages = {ch.chunk_id: p
+                        for (ch, _), p in zip(_all_hits, _built)}
+        else:
+            passages = {ch.chunk_id: merged_passage(
+                ch, _evidence_quote(question, ch))
+                for ch, _ in _all_hits}
         translations = translate_passages(
             [(ch, passages[ch.chunk_id]) for ch, _ in hits + related_hits])
         print(f"timing job={job_id[:8]} mode={mode} answer={_t_ans:.2f}s "

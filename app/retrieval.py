@@ -260,6 +260,18 @@ def _fts_conn() -> sqlite3.Connection | None:
         print(f"FTS connection failed: {type(e).__name__}: {e}", flush=True)
         return None
 
+def fts_conn_ready() -> sqlite3.Connection | None:
+    """The per-thread FTS connection when the index is already
+    built, without _fts_ensure's chunk_count() recount (which
+    stats the DB files on every call — the text-quality gates
+    call this per token, 2026-12-17). The library is immutable
+    within a process; a rebuild bumps _fts_generation and
+    _fts_conn reopens against it."""
+    if _fts_ready_count:
+        return _fts_conn()
+    return _fts_ensure()
+
+
 def _fts_ensure() -> sqlite3.Connection | None:
     global _fts_generation, _fts_ready_count
     total = chunk_count()
