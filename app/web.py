@@ -81,6 +81,13 @@ def _run_job(job_id: str, question: str, mode: str):
         hits = result["hits"]
         body = result["answer"]
         related_hits = result.get("related") or []
+        # «موضوع‌های نزدیک» never shows nav-header or title/TOC
+        # chunks (a dash-numbered topic index headed the نماز شب
+        # related list on 2026-12-17, opening mid-word)
+        from .retrieval import _is_nav_chunk, _is_title_toc_chunk
+        related_hits = [(ch, sc) for ch, sc in related_hits
+                        if not _is_nav_chunk(ch.text)
+                        and not _is_title_toc_chunk(ch)]
         _tt0 = _time.perf_counter()
         passages = {ch.chunk_id: merged_passage(ch, _evidence_quote(question, ch))
                     for ch, _ in hits + related_hits}

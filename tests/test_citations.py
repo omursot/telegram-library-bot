@@ -347,6 +347,81 @@ def main():
         cap=70)
     assert ex == "جمله اول کامل است. جمله دوم هم کامل و طولانی است و ادامه دارد.", ex
 
+    # --- dash-numbered topic indexes + fragment heads (2026-12-17) ---
+    # «موضوع‌های نزدیک» for نماز شب was headed by a web TOC chunk
+    # («ته است 3- نماز خواندن در پوستین 4- …»): single-digit item
+    # markers, no colons/page numbers/sentences — every older TOC
+    # rule missed it. It and its sibling index chunks must flag.
+    from app.retrieval import _is_title_toc_chunk as _toc
+    for _cid in ("93af3cac117589f2", "ef0c67502ee2aeaa",
+                 "55fc24f4945d686e", "2edd9450855f6f65"):
+        assert _toc(get_chunk(_cid)), _cid
+    # genuine content stays unflagged: نماز شب chunks, نماز مسافر
+    # p.177, footnote-heavy endnotes, پرسش/پاسخ prose
+    for _cid in ("78784f312c691c4e", "0cfd991b2d336c36",
+                 "d29ccf64d4357086", "5980e13280770f8b",
+                 "b0583e25f5ce26a2"):
+        assert not _toc(get_chunk(_cid)), _cid
+    # a genuine numbered ruling list (full sentences per item) is
+    # content, not a listing
+    _ruling = _chunk(text=(
+        "شرایط نماز مسافر چند چیز است. 1- اعتبار مسافت: مسافت شرعی "
+        "هشت فرسخ است و کمتر از آن نماز تمام خوانده می‌شود. "
+        "2- قصد طی مسافت: مسافر باید قصد پیمودن مسافت را داشته باشد "
+        "و اگر قصد نکند نمازش تمام است. 3- سفر برای کار حرام نباشد: "
+        "اگر سفر برای گناه باشد نماز تمام خوانده می‌شود. 4- شغل او "
+        "سفر نباشد: کسی که شغلش سفر است نماز را تمام می‌خواند. "
+        "5- به حد ترخص برسد: تا به حد ترخص نرسد نماز تمام است. "
+        "6- وطن را ترک کند: با ترک وطن احکام سفر جاری می‌شود. "
+        "7- اقامت ده روز قصد نکند: با قصد اقامت نماز تمام است. "
+        "8- سفر او مباح باشد: سفر مکروه نیز حکم سفر را دارد."))
+    assert not _toc(_ruling)
+
+    # displayed text never opens with a sentence fragment
+    from app.answer import _is_fragment_head
+    assert _is_fragment_head("ته است 3- نماز خواندن در پوستین 4- نماز خواندن در ابریشم")
+    assert _is_fragment_head("ن نماز عشا تا ناپدید شدن سرخی سمت مغرب، وقت باقی‌مانده باشد.")
+    assert _is_fragment_head("باقی باشد، و اگر فراموش کرده باشد در وقت، نیازی به تکرار ندارد.")
+    assert _is_fragment_head("ی که آنجاست نمازش تمام است.")
+    assert _is_fragment_head("گردد و وقت آن مانند وقت نماز ظهر طول می‌کشد.")
+    assert not _is_fragment_head("نماز شب یازده رکعت است (چهار نماز دورکعتی نافله شب و دو رکعت شفع و یک رکعت وتر).")
+    assert not _is_fragment_head("در حضَر، سی‌وچهار رکعت است.")
+    assert not _is_fragment_head("آن است که نماز جمعه با شرایط آن واجب می‌شود.")
+    assert not _is_fragment_head("واجب است نماز جمعه به جماعت خوانده شود.")
+    # excerpts skip a leading fragment to the first complete sentence
+    ex2 = _sentence_excerpt(
+        "باقی باشد، و اگر فراموش کرده باشد در وقت، نیازی به تکرار ندارد. "
+        "اگر مسافر به طور اتفاقی نماز را شکسته بخواند نمازش صحیح است.")
+    assert ex2.startswith("اگر مسافر"), ex2
+    # merged passage of a fragment-headed cited chunk starts clean
+    _store.get_chunks_range = lambda sid, lo, hi: [
+        c for c in pchunks if lo <= c.chunk_index <= hi]
+    try:
+        _frag_chunks = [
+            _mk("f0", 0, 30, "باقی باشد، و اگر فراموش کرده باشد در وقت، نیازی به تکرار ندارد. "
+                             "اگر مسافر نماز را شکسته بخواند نمازش صحیح است."),
+        ]
+        _store.get_chunks_range = lambda sid, lo, hi: _frag_chunks
+        pf = merged_passage(_frag_chunks[0],
+                            "اگر مسافر نماز را شکسته بخواند نمازش صحیح است.")
+    finally:
+        _store.get_chunks_range = _orig_range
+    assert pf["text"].startswith("اگر مسافر"), pf["text"][:80]
+    assert pf["mark"] and "شکسته بخواند" in pf["mark_text"]
+
+    # نماز شب related topics: no TOC/nav chunks, excerpts start at
+    # sentence boundaries (local no-judge path)
+    from app.answer import answer_question
+    from app.retrieval import _is_nav_chunk as _nav
+    _res = answer_question("نماز شب چگونه است؟", mode="fast")
+    _rel_ids = [c.id for c, _ in _res.get("related") or []]
+    assert "93af3cac117589f2" not in _rel_ids, _rel_ids
+    assert "ef0c67502ee2aeaa" not in _rel_ids, _rel_ids
+    for _ch, _sc in _res.get("related") or []:
+        assert not _toc(_ch) and not _nav(_ch.text), _ch.chunk_id
+        _ex = _sentence_excerpt(_ch.text)
+        assert not _is_fragment_head(_ex), (_ch.chunk_id, _ex[:80])
+
     # real library: شرايع p.177 passage spans its neighboring pages, clean
     c177 = get_chunk("d29ccf64d4357086")
     p3 = merged_passage(

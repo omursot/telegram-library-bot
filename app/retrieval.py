@@ -46,15 +46,17 @@ _TOC_DIGITS = None
 _TOC_HEADING = None
 _TOC_SENT_END = None
 _TOC_QMARK = None
+_TOC_NMARK = None
 
-def _toc_features(t: str) -> tuple[int, int, int, int, int, int]:
+def _toc_features(t: str) -> tuple[int, int, int, int, int, int, int]:
     """Listing-shape features of a chunk text: bare page-number
     tokens, colons, heading markers, sentence ends, dash segments,
-    numbered-question markers. A table of contents is a dense run
+    numbered-question markers, numbered-item markers («3- …»,
+    «-5- …», «2. …»). A table of contents is a dense run
     of short title segments — many colons/headings/page numbers,
     almost no sentences — while prose (even مسئلہ listings and
     پرسش/پاسخ pairs) carries sentence punctuation throughout."""
-    global _TOC_DIGITS, _TOC_HEADING, _TOC_SENT_END, _TOC_QMARK
+    global _TOC_DIGITS, _TOC_HEADING, _TOC_SENT_END, _TOC_QMARK, _TOC_NMARK
     if _TOC_DIGITS is None:
         import re as _re
         _TOC_DIGITS = _re.compile(r"^[0-9۰-۹٠-٩]{2,4}$")
@@ -63,6 +65,12 @@ def _toc_features(t: str) -> tuple[int, int, int, int, int, int]:
             r"|الفصل|الباب|القسم|الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر)\s*[:：\-]")
         _TOC_SENT_END = _re.compile(r"[.؟!…](?!\d)")
         _TOC_QMARK = _re.compile(r"(پرسش|بشارة|بشارت)\s*[0-9۰-۹٠-٩]+")
+        # numbered listing items («3- نماز خواندن…», «-5- مکان…»,
+        # «2. نماز عیدین…»); bracketed footnote refs («[18] - …»)
+        # do not match: the digits must be followed directly by the
+        # marker punctuation, not by «]»
+        _TOC_NMARK = _re.compile(
+            r"(?:(?<=\s)|^)[-–]?[0-9۰-۹٠-٩]{1,3}\s*[-–.)]")
     import re as _re
     toks = t.split()
     # bare digit tokens only: bracketed footnote refs («[95]», «( [150] )»)
@@ -73,7 +81,8 @@ def _toc_features(t: str) -> tuple[int, int, int, int, int, int]:
     se = len(_TOC_SENT_END.findall(_re.sub(r"\.{3,}", " ", t)))
     ds = t.count(" -") + t.count("\n-")
     qm = len(_TOC_QMARK.findall(t))
-    return pn, co, hd, se, ds, qm
+    nm = len(_TOC_NMARK.findall(t))
+    return pn, co, hd, se, ds, qm, nm
 
 def _is_title_toc_chunk(ch) -> bool:
     """Book title/imprint and table-of-contents chunks.
@@ -103,9 +112,24 @@ def _is_title_toc_chunk(ch) -> bool:
     in «؟», which sentence counting alone would miss). Validated
     on the library: ~20k chunks flagged, prose (ruling chapters,
     پرسش/پاسخ pairs, footnote-heavy content) unflagged — sentence
-    punctuation is the guard."""
+    punctuation is the guard.
+
+    A further web-TOC shape is the dash-numbered topic index
+    («ته است 3- نماز خواندن در پوستین 4- نماز خواندن در ابریشم
+    5- لباس غصبی … -5- مکان نمازگزار -6- آنچه بر آن سجده
+    می‌شود…»): single-digit item markers, no colons, no page
+    numbers, no sentences — every rule above missed it, and on
+    2026-12-17 it headed the «موضوع‌های نزدیک» list for the نماز
+    شب question, opening mid-word. The numbered-item rule below
+    catches it: many «N-» markers, short segments between them,
+    almost no sentence punctuation. Genuine numbered ruling
+    lists carry full sentences per item (sentence punctuation
+    throughout, long segments), so they stay unflagged —
+    validated on the library: 232 additional chunks flagged,
+    the most prose-like of them the same repeated topic index;
+    نماز مسافر p.177, نماز شب and footnote-heavy prose unflagged."""
     t = ch.text or ""
-    pn, co, hd, se, ds, qm = _toc_features(t)
+    pn, co, hd, se, ds, qm, nm = _toc_features(t)
     if pn >= 6 and co >= 6 and se <= 3:
         return True  # number-dense running TOC
     if ds >= 8 and co >= 8 and se <= 3:
@@ -114,6 +138,8 @@ def _is_title_toc_chunk(ch) -> bool:
         return True  # heading-dense listing without page numbers
     if qm >= 4 and pn >= 3:
         return True  # numbered-question index (پرسش/بشارة listings)
+    if nm >= 8 and se <= 4 and len(t) / nm <= 60:
+        return True  # dash-numbered topic index («3- … 4- … -5- …»)
     page = getattr(ch, "page", None)
     if page is None:
         return False

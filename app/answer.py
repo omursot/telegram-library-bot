@@ -533,6 +533,8 @@ def _evidence_quote(query: str, ch: Chunk, max_chars: int = 280) -> str:
             continue  # site-menu boilerplate is never evidence
         if _is_reversed_text(s):
             continue  # word-reversed extraction is never evidence
+        if _is_fragment_head(s):
+            continue  # a sentence tail («ته است…») is not a quote
         sc = len(q & set(content_tokens(s)))
         if sc > fallback_score:
             fallback, fallback_score = s, sc
@@ -554,7 +556,10 @@ def _evidence_quote(query: str, ch: Chunk, max_chars: int = 280) -> str:
             or garble_score(ch.text) > 0.08:
         q_text = ""
     else:
-        q_text = ch.text[:max_chars]
+        # start at the first complete sentence, never mid-sentence
+        _sents = [s for s in split_sentences(ch.text)
+                  if not _is_fragment_head(s)]
+        q_text = _sents[0] if _sents else ch.text[:max_chars]
     # Fold presentation-form glyphs to standard letters for display
     # (faithful text, readable script).
     import unicodedata as _ud
@@ -1601,13 +1606,63 @@ def _passage_sentences(ch: Chunk) -> list[str]:
     return out
 
 
+# Copula/auxiliary tails: a display text opening with one of these
+# (or with a two-letter non-word followed by one) is the tail of a
+# sentence whose beginning lies in the previous chunk («ته است…»,
+# «باقی باشد،…», «ن نماز عشا…»).
+_FRAG_COPULA = {"است", "بود", "شد", "شود", "می‌شود", "نمی‌شود", "نیست",
+                "باشد", "خواهد", "دارد", "می‌شد", "می‌بود", "گردد",
+                "آید", "دهد", "گیرد", "رسد", "کند", "می‌کند", "کرد"}
+_FRAG_PARTICIPLE = {"کرده", "شده", "گفته", "داده", "گرفته", "خوانده",
+                    "آمده", "رفته", "نوشته", "خواسته", "گذاشته"}
+# Real one/two-letter words that may legitimately open a sentence;
+# a two-letter opening token outside this set, followed by a copula,
+# is a word fragment («ته است» = tail of «…گرفته است»).
+_FRAG_COMMON_SHORT = {
+    "و", "او", "آن", "این", "ما", "تو", "وی", "چه", "که", "هر", "دو",
+    "سه", "ده", "تا", "بر", "در", "به", "از", "با", "را", "یا", "هم",
+    "نه", "بی", "پس", "آب", "حق", "جا", "سر", "شب", "روز", "ای", "آه",
+    "فی", "من", "لا", "لم", "لن", "هو", "هي", "هی", "أن", "ان", "إن",
+    "قد", "بل", "ثم", "ما", "على", "علی", "إلى", "الی", "عن", "كل",
+    "کل", "أي", "ای",
+}
+
+def _frag_tok(tok: str) -> str:
+    return tok.strip("،.:؛؟!«»()ـ‌").replace("‌", "")
+
 def _is_fragment_head(s: str) -> bool:
     """A sentence that is really the tail of the previous page's last
-    sentence: it opens with a one-letter fragment («ی که…», «ر دهند…»)."""
+    sentence: it opens with a one-letter fragment («ی که…», «ر دهند…»),
+    a bare verb tail («گردد و وقت آن…»), a word fragment plus copula
+    («ته است 3- نماز خواندن…» — the «موضوع‌های نزدیک» full text of
+    2026-12-17 opened exactly like this), a past participle plus
+    copula («کرده باشد»امامان جمعه…»), or a subject-less predicate
+    clause («باقی باشد، و اگر فراموش کرده باشد…»). Displayed text
+    must never open with such a fragment; the first complete
+    sentence start is used instead."""
     toks = (s or "").split()
     if not toks:
         return True
-    return len(toks[0].strip("،.:؛؟!«»()ـ")) <= 1
+    t0 = _frag_tok(toks[0])
+    if len(t0) <= 1:
+        return True
+    if t0 in _FRAG_COPULA:
+        return True
+    if len(toks) > 1:
+        t1 = _frag_tok(toks[1])
+        if t0 in _FRAG_PARTICIPLE and (
+                t1 in _FRAG_COPULA or t1.startswith(("باشد", "است", "بود"))):
+            return True
+        if len(t0) == 2 and t0 not in _FRAG_COMMON_SHORT and (
+                t1 in _FRAG_COPULA or toks[1].startswith(("می‌", "نمی‌"))):
+            return True
+    # subject-less predicate opening: first clause of ≤3 tokens
+    # ending in a copula («باقی باشد،…», «تمام است،…»)
+    clause = re.split(r"[،؛.؟!:]", s, maxsplit=1)[0].split()
+    if 1 < len(clause) <= 3 and _frag_tok(clause[-1]) in _FRAG_COPULA \
+            and _frag_tok(clause[0]) not in _FRAG_COMMON_SHORT:
+        return True
+    return False
 
 
 def _sent_key(s: str) -> str:
@@ -1708,10 +1763,17 @@ def _merged_sentences(ch: Chunk) -> dict:
         step += 1
     # a passage must not open with the tail of a sentence whose
     # beginning lies outside the window («ی که آنجاست نمازش تمام
-    # است…»): drop leading fragment sentences (never cited ones)
-    while cited[0] > 0 and sents and _is_fragment_head(sents[0]):
-        sents.pop(0)
-        cited = (cited[0] - 1, cited[1] - 1)
+    # است…», «ته است…»): drop leading fragment sentences. This
+    # applies even when the fragment is the cited chunk's own first
+    # sentence (its beginning sits in a chunk the window could not
+    # include); the cited evidence sentence is located by text
+    # afterwards, so display cleanup cannot lose the mark.
+    def _drop_fragment_head():
+        nonlocal cited
+        while len(sents) > 1 and _is_fragment_head(sents[0]):
+            sents.pop(0)
+            cited = (max(0, cited[0] - 1), max(0, cited[1] - 1))
+    _drop_fragment_head()
     # trim to the cap at sentence boundaries, farthest from the
     # cited chunk first; cited sentences are never dropped
     while sents and sum(len(s) + 1 for s in sents) > _PASSAGE_CAP:
@@ -1724,9 +1786,7 @@ def _merged_sentences(ch: Chunk) -> dict:
             cited = (cited[0] - 1, cited[1] - 1)
         else:
             break
-    while cited[0] > 0 and sents and _is_fragment_head(sents[0]):
-        sents.pop(0)
-        cited = (cited[0] - 1, cited[1] - 1)
+    _drop_fragment_head()
     out = {
         "sentences": sents,
         "cited": cited,
@@ -1776,10 +1836,24 @@ def _wrap_mark(text: str, mark) -> str:
 
 def _sentence_excerpt(text: str, cap: int = 300) -> str:
     """Opening sentences of a text up to `cap` chars — never cut
-    mid-sentence (the old [:260] excerpts ended mid-word)."""
+    mid-sentence (the old [:260] excerpts ended mid-word), and
+    never opened with a sentence fragment: chunks begin at page
+    edges, so the first "sentence" is often the tail of the
+    previous page's last sentence («ته است…», «ن نماز عشا…»);
+    the excerpt starts at the first complete sentence instead."""
+    # same head cleanup as merged passages: page furniture and
+    # running-head imprints are not excerpt text («198 .........
+    # احکام شریعت…» once opened a related excerpt)
+    sents = []
+    for s in split_sentences(text):
+        s = _strip_imprint_prefix(s)
+        if s and not _is_furniture_sentence(s):
+            sents.append(s)
+    while len(sents) > 1 and _is_fragment_head(sents[0]):
+        sents.pop(0)
     out = []
     total = 0
-    for s in split_sentences(text):
+    for s in sents:
         if out and total + len(s) + 1 > cap:
             break
         out.append(s)
@@ -1860,6 +1934,10 @@ def compose_answer_text(query: str, result: dict) -> str:
             else:
                 body = _wrap_mark(p["text"], p["mark"])
                 parts.append(f"{label}\nمتن کامل منبع:\n{body}")
+    # defence in depth: listings never render as nearby topics,
+    # whatever path produced the related list
+    related = [(ch, sc) for ch, sc in related
+               if not _is_nav_chunk(ch.text) and not _is_title_toc_chunk(ch)]
     if related:
         parts.append("🔗 موضوع‌های نزدیک به سؤال شما")
         for ch, _ in related:
@@ -1901,7 +1979,16 @@ _RETRIEVAL_SEM = _threading.Semaphore(1)
 # 2026-12-17. Cached answers store only chunk ids and passages are
 # rebuilt at render time, but the bump also drops answers composed
 # under the old source selection.
-_ANSWER_LOGIC_VERSION = 7
+# v7: web-book TOC chunks with page=None are listing-checked too
+# (number/dash/heading/question-index shapes), TOC chunks never
+# serve as evidence quotes or extractive sentences, thin/TOC-only
+# pools widen retrieval, and نماز شب content surfaces, 2026-12-17.
+# v8: dash-numbered topic indexes («3- … 4- … -5- …») are TOC
+# chunks too and are excluded from «موضوع‌های نزدیک» on every
+# path (judge, pool, cache replay, web render); displayed texts
+# (passages, excerpts, evidence quotes) never open with a sentence
+# fragment («ته است…»), 2026-12-17.
+_ANSWER_LOGIC_VERSION = 8
 
 def _cache_key(query: str, mode: str) -> str:
     import hashlib
@@ -1925,6 +2012,12 @@ def _from_cache(query: str, mode: str) -> dict | None:
             list(payload.get("hit_ids") or []) + list(payload.get("related_ids") or []))}
         hits = [(by_id[cid], 0.0) for cid in payload.get("hit_ids") or [] if cid in by_id]
         related = [(by_id[cid], 0.0) for cid in payload.get("related_ids") or [] if cid in by_id]
+        # a cached payload must not replay nav/TOC chunks into the
+        # sources or «موضوع‌های نزدیک» after a detector improvement
+        hits = [(ch, sc) for ch, sc in hits
+                if not _is_nav_chunk(ch.text) and not _is_title_toc_chunk(ch)]
+        related = [(ch, sc) for ch, sc in related
+                   if not _is_nav_chunk(ch.text) and not _is_title_toc_chunk(ch)]
         if payload.get("found") and not hits:
             return None  # library changed under the cache entry
         return {"answer": payload["answer"], "hits": hits,
@@ -2156,6 +2249,12 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
         related = [(ch, sc) for ch, sc in pool
                    if ch.id not in hit_ids
                    and _chunk_anchor_count(ch, anchors) >= 1][:5]
+    # «موضوع‌های نزدیک» is display material like the sources: a
+    # nav-header or title/TOC chunk must never appear there either
+    # (a dash-numbered topic index headed the نماز شب related list
+    # on 2026-12-17, opening mid-word). Final gate over every path
+    # that produced `related` (judge, no-judge pool, widen).
+    related = _drop_toc(related)
     # Owner's source priority orders the final set (and its citation
     # numbers): Persian first, books before articles, Ahmed's books first.
     hits = _order_by_priority(hits)
