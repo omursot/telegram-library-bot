@@ -3591,7 +3591,9 @@ def _merged_sentences(ch: Chunk) -> dict:
              if c is not None and _usable(c) and _lo <= ci <= _hi]
     if len(_todo) > 1:
         from concurrent.futures import ThreadPoolExecutor as _TPE
-        with _TPE(max_workers=4) as _ex:
+        # 2 workers: the display gate already runs 4 assemblies
+        # concurrently, and 16 cleaning threads on 2 vCPU thrash
+        with _TPE(max_workers=2) as _ex:
             for c, its in zip(_todo, _ex.map(_passage_items, _todo)):
                 items_by_idx[c.chunk_index] = its
 
