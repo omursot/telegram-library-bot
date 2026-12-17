@@ -42,8 +42,41 @@ def _is_nav_chunk(text: str) -> bool:
         return True
     return False
 
+_TOC_DIGITS = None
+_TOC_HEADING = None
+_TOC_SENT_END = None
+_TOC_QMARK = None
+
+def _toc_features(t: str) -> tuple[int, int, int, int, int, int]:
+    """Listing-shape features of a chunk text: bare page-number
+    tokens, colons, heading markers, sentence ends, dash segments,
+    numbered-question markers. A table of contents is a dense run
+    of short title segments — many colons/headings/page numbers,
+    almost no sentences — while prose (even مسئلہ listings and
+    پرسش/پاسخ pairs) carries sentence punctuation throughout."""
+    global _TOC_DIGITS, _TOC_HEADING, _TOC_SENT_END, _TOC_QMARK
+    if _TOC_DIGITS is None:
+        import re as _re
+        _TOC_DIGITS = _re.compile(r"^[0-9۰-۹٠-٩]{2,4}$")
+        _TOC_HEADING = _re.compile(
+            r"(بخش|فصل|مقدمه|مقدمۀ|جهت|اول|اوّل|دوم|سوم|چهارم|پنجم|ششم|هفتم|هشتم|نهم|دهم"
+            r"|الفصل|الباب|القسم|الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر)\s*[:：\-]")
+        _TOC_SENT_END = _re.compile(r"[.؟!…](?!\d)")
+        _TOC_QMARK = _re.compile(r"(پرسش|بشارة|بشارت)\s*[0-9۰-۹٠-٩]+")
+    import re as _re
+    toks = t.split()
+    # bare digit tokens only: bracketed footnote refs («[95]», «( [150] )»)
+    # are content furniture, not TOC page numbers
+    pn = sum(1 for tok in toks if _TOC_DIGITS.match(tok.strip(".,:؛«»")))
+    co = t.count(":") + t.count("：")
+    hd = len(_TOC_HEADING.findall(t))
+    se = len(_TOC_SENT_END.findall(_re.sub(r"\.{3,}", " ", t)))
+    ds = t.count(" -") + t.count("\n-")
+    qm = len(_TOC_QMARK.findall(t))
+    return pn, co, hd, se, ds, qm
+
 def _is_title_toc_chunk(ch) -> bool:
-    """Book title/imprint and table-of-contents chunks of PDF books.
+    """Book title/imprint and table-of-contents chunks.
 
     Title pages («إصدارات أنصار… شرائع الإسلام الجزء الأول») and TOC
     listings (dot-leader lines, «كتاب الطهارة • كتاب الصلاة • …»)
@@ -54,11 +87,36 @@ def _is_title_toc_chunk(ch) -> bool:
     feature-based (imprint markers on early pages, dot-leader
     density, bullet listings), not page-number-only: end-of-book
     indexes are caught by the dot-leader features too. Measured on
-    the library: ~6.5k of 284k paged chunks."""
+    the library: ~6.5k of 284k paged chunks.
+
+    Web-ingested books (ahmedalhasan.org BookContent) carry TOC
+    chunks with no page number at all, in running-text form:
+    number-dense («51 مکروهات نماز: 152 بخش سوم: سایر نمازها 154
+    [این بخش چند فصل دارد:] 154 اول: سبب نماز آیات 168…») or
+    dash-separated («-بخش سوم: سایر نمازها -[این بخش چند فصل
+    دارد:] -اول: سبب نماز آیات…»). One such chunk was the sole
+    kept hit for «نماز شب چگونه است؟» on 2026-12-17 and was quoted
+    verbatim as the answer. The listing-shape rules below run on
+    every chunk regardless of page: page-number density, dash
+    segments, colon/heading density with almost no sentences, and
+    numbered-question indexes (پرسش N listings whose entries end
+    in «؟», which sentence counting alone would miss). Validated
+    on the library: ~20k chunks flagged, prose (ruling chapters,
+    پرسش/پاسخ pairs, footnote-heavy content) unflagged — sentence
+    punctuation is the guard."""
+    t = ch.text or ""
+    pn, co, hd, se, ds, qm = _toc_features(t)
+    if pn >= 6 and co >= 6 and se <= 3:
+        return True  # number-dense running TOC
+    if ds >= 8 and co >= 8 and se <= 3:
+        return True  # dash-separated TOC
+    if co >= 10 and se <= 2 and hd >= 4 and len(t) / max(co, 1) <= 65:
+        return True  # heading-dense listing without page numbers
+    if qm >= 4 and pn >= 3:
+        return True  # numbered-question index (پرسش/بشارة listings)
     page = getattr(ch, "page", None)
     if page is None:
         return False
-    t = ch.text or ""
     alpha = len([c for c in t if c.isalpha()])
     imprint = ("إصدارات" in t or "انتشارات" in t or "الطبعة" in t
                or "www." in t or "almahdyoon" in t)
@@ -66,8 +124,13 @@ def _is_title_toc_chunk(ch) -> bool:
         return True
     # a near-empty opening page is title material («فهرست 1 دستور ما
     # قرآن … گردآوری: حسین طاهر», 49 alpha chars); content chunks
-    # run to ~1000 chars
-    if page <= 2 and alpha < 120:
+    # run to ~1000 chars. A short but complete prose sentence on an
+    # opening page is still content, not a title page.
+    prose_sentence = (
+        se >= 1 and alpha >= 80 and len(t.split()) >= 12 and not imprint
+        and "فهرست" not in t and "المحتويات" not in t
+        and "محتويات" not in t and t.count("•") < 2)
+    if page <= 2 and alpha < 120 and not prose_sentence:
         return True
     if page <= 3 and alpha < 260 and ("فهرست" in t or "المحتويات" in t
                                       or "محتويات" in t):
@@ -422,18 +485,22 @@ def search_many(specs: list[tuple[str, int]]) -> list[list[tuple[Chunk, float]]]
         fts_list = list(ex.map(lambda q: _fts_search_ids(q, top_k=80), queries))
     try:
         from .embeddings import semantic_search_ids_multi
-        sem_list = semantic_search_ids_multi(queries, top_k=100)
+        sem_list = semantic_search_ids_multi(queries, top_k=150)
     except Exception:
         sem_list = [[] for _ in queries]
     cand = [_candidate_ids(q, fts, sem, total)
             for (q, _), fts, sem in zip(specs, fts_list, sem_list)]
     # Fetch the union of all phrasings' candidates once: the same
     # chunks recur across phrasings and used to be fetched (and
-    # decompressed) once per phrasing.
+    # decompressed) once per phrasing. The fetch window must cover
+    # chunks whose FTS rank is mid-list but whose anchor/phrase
+    # boosts would lift them into the gate («وقت نماز شب از
+    # نیمه‌شب…» sat at FTS rank 106 and fused rank 211 — outside
+    # the old 150 window it was never even fetched, 2026-12-17).
     want: list[str] = []
     seen: set[str] = set()
     for candidate_ids, _ in cand:
-        for cid in candidate_ids[:150]:
+        for cid in candidate_ids[:250]:
             if cid not in seen:
                 seen.add(cid)
                 want.append(cid)
@@ -451,10 +518,15 @@ def _candidate_ids(query: str, fts, sem_hits,
     cand_scores: dict[str, float] = {}
     if fts is not None:
         if sem_hits:
-            fts_rank = [cid for cid, _ in fts[:80]]
+            # The FTS slice must reach past the bm25 mid-list: for
+            # common-token questions (نماز+شب) the answering chunk
+            # can sit at FTS rank ~106 while denser passing mentions
+            # fill the top 80; truncating there erased it from the
+            # fusion entirely (نماز شب, 2026-12-17).
+            fts_rank = [cid for cid, _ in fts[:160]]
             # strong semantic matches (cross-lingual) outrank loose keyword hits
-            sem_rank = [cid for cid, sc in sem_hits[:100] if sc >= 0.6] + \
-                       [cid for cid, sc in sem_hits[:100] if sc < 0.6]
+            sem_rank = [cid for cid, sc in sem_hits[:150] if sc >= 0.6] + \
+                       [cid for cid, sc in sem_hits[:150] if sc < 0.6]
             fused = _rrf([fts_rank, sem_rank])
             candidate_ids = sorted(fused, key=lambda cid: fused[cid], reverse=True)
             cand_scores = dict(fused)
@@ -484,7 +556,7 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
           total: int) -> list[tuple[Chunk, float]]:
     if not candidate_ids:
         return []
-    fetched = {cid: fetched_all[cid] for cid in candidate_ids[:150]
+    fetched = {cid: fetched_all[cid] for cid in candidate_ids[:250]
                if cid in fetched_all}
     for cid, sc in sem_scores.items():
         if cid in fetched:
@@ -563,6 +635,7 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
                if t not in _QUESTION_WORDS and 0 < df_map.get(t, 0) <= rare_cap}
     gated: list[tuple[Chunk, float]] = []
     gated_anchor: dict[str, int] = {}
+    gated_overlap: dict[str, int] = {}
     toc_fallback: list[tuple[Chunk, float]] = []
     for cid in candidate_ids:
         if len(gated) >= top_k * 4:
@@ -613,11 +686,32 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
                 (sem >= 0.5 and overlap >= 1)
                 or (sem >= 0.45 and overlap >= 1 and rare_hit)
                 or overlap >= need)):
-            gated.append((ch, float(cand_scores.get(cid, 0.0))))
+            # Store the boosted score, not the raw fusion score:
+            # downstream pool diversification re-sorts by score, and
+            # raw RRF buried the answering chunk («وقت نماز شب از
+            # نیمه‌شب…», fused rank 211) below the pool cut while
+            # denser passing mentions filled it (2026-12-17). The
+            # title/phrase boosts and a full-topic-pair bonus (all
+            # topical tokens present — the discriminating signal
+            # when every topical token is individually common, as
+            # نماز+شب are) must survive into the stored score.
+            _score = _boosted(cid) if (_qset_boost or _bigrams) \
+                else float(cand_scores.get(cid, 0.0))
+            if len(qset) >= 2 and qset <= doc_tokens:
+                _score = _score * 2.0 + 0.01
+            gated.append((ch, float(_score)))
             gated_anchor[cid] = len(anchors & doc_tokens) if anchors else 0
-    if anchors:
-        # Anchored chunks first (stable within each group), then cut.
-        gated.sort(key=lambda x: -gated_anchor.get(x[0].id, 0))
+            gated_overlap[cid] = overlap
+    def _pair_first(x):
+        # Chunks carrying every topical token (the نماز+شب pair)
+        # outrank single-token mentions: when all topical tokens are
+        # individually common there are no rare anchors to sort by,
+        # and denser passing mentions otherwise fill the pool while
+        # the answering chunk sits below the cut (2026-12-17).
+        full = 1 if (len(qset) >= 2
+                     and gated_overlap.get(x[0].id, 0) >= len(qset)) else 0
+        return (-full, -gated_anchor.get(x[0].id, 0), -x[1])
+    gated.sort(key=_pair_first)
     if not gated and toc_fallback:
         gated = toc_fallback
     gated = gated[:top_k]
@@ -691,12 +785,28 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
                 gated = gated[:top_k + len(injected)]
     except Exception:
         pass
-    if anchors:
-        def _anchor_count(ch: Chunk) -> int:
-            if ch.id in gated_anchor:
-                return gated_anchor[ch.id]
-            return len(anchors & chunk_facts(ch)[0])
-        gated.sort(key=lambda x: -_anchor_count(x[0]))
+    # Final order: full topical pair first, then rare anchors, then
+    # boosted score. Injected chunks (semantic-scale scores) are
+    # folded into the same ordering via their overlap/anchor counts
+    # so the pool diversification downstream — which re-sorts by
+    # score — cannot resurrect single-token mentions above the
+    # answering chunk.
+    def _final_key(x):
+        ch = x[0]
+        if ch.id in gated_overlap:
+            ov = gated_overlap[ch.id]
+            ac = gated_anchor.get(ch.id, 0)
+        else:
+            toks = chunk_facts(ch)[0]
+            ov = effective_overlap(qset, compounds, toks)
+            ac = len(anchors & toks) if anchors else 0
+        full = 1 if (len(qset) >= 2 and ov >= len(qset)) else 0
+        return (-full, -ac, -x[1])
+    gated.sort(key=_final_key)
+    # Rank-based scores: gated chunks carry fusion-scale scores and
+    # injected chunks semantic-scale scores; downstream score sorts
+    # must preserve this gate order, not the mixed scales.
+    gated = [(ch, 1.0 / (i + 1)) for i, (ch, _) in enumerate(gated)]
     try:
         import ctypes
         ctypes.CDLL("libc.so.6").malloc_trim(0)

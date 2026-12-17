@@ -233,6 +233,49 @@ def main():
                         get_chunk("d29ccf64d4357086"))
     assert "مسافر" in q and "نماز" in q, q
 
+    # Web-book TOC chunks carry no page number and come in running
+    # text: number-dense («51 مکروهات نماز: 152 بخش سوم: سایر
+    # نمازها 154…»), dash-separated, or numbered-question indexes.
+    # One was the sole kept hit for «نماز شب چگونه است؟» on
+    # 2026-12-17 and was quoted verbatim as the answer.
+    for cid in ("3830dc1b5acfd3bb",   # احکام نورانی number-dense TOC (live culprit)
+                "919d0d7af4b81705",   # احکام نورانی dash-separated TOC
+                "b712725fea461a4b",   # احکام نورانی number-dense TOC, long
+                "d8f01aa4190c0055",   # پرسش index (entries end in ؟)
+                "3032b9555972fecb"):  # فهرست مقدمه heading listing
+        c = get_chunk(cid)
+        assert c is not None and _is_title_toc_chunk(c), cid
+    for cid in ("78784f312c691c4e",   # وقت نماز شب content
+                "0cfd991b2d336c36",   # نماز شب یازده رکعت content
+                "d6f611f4dee5b5fe",   # ruling content, footnote-heavy
+                "04557e9e7a04b49d",   # hadith enumeration prose (اول/دوم/سوم)
+                "a87b49a538aaca93"):  # ارکان هدایت p.183 content
+        c = get_chunk(cid)
+        assert c is not None and not _is_title_toc_chunk(c), cid
+    # a short complete ruling sentence on an opening page is prose,
+    # not title material (the near-empty-page rule must not eat it)
+    assert not _is_title_toc_chunk(_chunk(
+        page=1,
+        text="در کتاب شرایع بیان داشتم که هر کس که مدت سفرش بیش از حضور "
+             "در وطنش باشد، باید در سفر، نماز را تمام بخواند و روزه بگیرد، "
+             "چه سفر او برای کار باشد و یا برای غیر آن."))
+    web_toc = get_chunk("3830dc1b5acfd3bb")
+    assert _evidence_quote("نماز شب چگونه است؟", web_toc) == ""
+    from app.answer import _extractive_answer
+    _txt, _used = _extractive_answer(
+        "نماز شب چگونه است؟", [(web_toc, 1.0)], judged=True)
+    assert not _used, _txt  # a TOC-only pool never quotes the TOC
+    # the نماز شب content surfaces in retrieval; no TOC rides along
+    hits = search("نماز شب چگونه است؟", 24)
+    hit_ids = [c.id for c, _ in hits]
+    assert ("78784f312c691c4e" in hit_ids
+            or "0cfd991b2d336c36" in hit_ids), hit_ids
+    assert "3830dc1b5acfd3bb" not in hit_ids, hit_ids
+    assert not any(_is_title_toc_chunk(c) for c, _ in hits), hit_ids
+    q = _evidence_quote("نماز شب چگونه است؟",
+                        get_chunk("78784f312c691c4e"))
+    assert "نماز شب" in q, q
+
     # --- fuller merged source passages (2026-12-17) -------------------
     from app import store as _store
     from app.answer import _sentence_excerpt, merged_passage

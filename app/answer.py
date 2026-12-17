@@ -511,6 +511,11 @@ def _is_reversed_text(s: str) -> bool:
 
 def _evidence_quote(query: str, ch: Chunk, max_chars: int = 280) -> str:
     from .ingest import garble_score
+    # A table-of-contents or nav chunk is never evidence, however
+    # topical its headings look: quoted verbatim it once became the
+    # whole answer to «نماز شب چگونه است؟» (2026-12-17).
+    if _is_nav_chunk(ch.text) or _is_title_toc_chunk(ch):
+        return ""
     q = set(content_tokens(query))
 
     def _frag_ratio(s: str) -> float:
@@ -702,6 +707,12 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
         return g <= 0.08 and overlap >= 2
 
     for i, (ch, _) in enumerate(hits):
+        # TOC/nav chunks never contribute answer sentences, even
+        # when a judge kept them: their "sentences" are listings
+        # («51 مکروهات نماز: 152 بخش سوم: سایر نمازها 154…» was
+        # quoted as the answer to «نماز شب چگونه است؟», 2026-12-17).
+        if _is_nav_chunk(ch.text) or _is_title_toc_chunk(ch):
+            continue
         if getattr(ch, "_book", False):
             mode = "book"
         elif getattr(ch, "_sem", 0) >= 0.45:
@@ -1890,7 +1901,7 @@ _RETRIEVAL_SEM = _threading.Semaphore(1)
 # 2026-12-17. Cached answers store only chunk ids and passages are
 # rebuilt at render time, but the bump also drops answers composed
 # under the old source selection.
-_ANSWER_LOGIC_VERSION = 6
+_ANSWER_LOGIC_VERSION = 7
 
 def _cache_key(query: str, mode: str) -> str:
     import hashlib
@@ -2026,14 +2037,54 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
             merged.append((ch, sc))
     pool = _diversify(merged, limit=32 if deep else 20,
                       per_source=3 if deep else 2, pinned=len(book_hits))
-    # Title/TOC pages must not reach the judge when real content is
-    # in the pool: judged on their book title alone they once beat
-    # the نماز مسافر chapter itself (2026-12-16). Retrieval already
-    # holds them back; this is the second line of defence.
+    # Title/TOC chunks must never reach the judge as evidence when
+    # real content exists: judged on their headings alone they beat
+    # the نماز مسافر chapter itself (2026-12-16), and a web-book TOC
+    # chunk was the sole kept hit for «نماز شب چگونه است؟» and got
+    # quoted as the answer (2026-12-17). Retrieval already holds
+    # them back; this is the second line of defence. When the pool
+    # is all TOC (or thin because TOC chunks crowded it), widen
+    # retrieval — larger window plus anchor-pair phrasings — rather
+    # than answering from a listing.
     from .retrieval import _is_title_toc_chunk
-    _non_toc = [(ch, sc) for ch, sc in pool if not _is_title_toc_chunk(ch)]
-    if len(_non_toc) >= 3:
+    def _drop_toc(pairs):
+        return [(ch, sc) for ch, sc in pairs
+                if not _is_title_toc_chunk(ch) and not _is_nav_chunk(ch.text)]
+    def _widen(seen_ids: set) -> list[tuple[Chunk, float]]:
+        specs = [(query, 48 if deep else 36)]
+        _atoks = sorted(anchors)
+        for _i in range(len(_atoks)):
+            for _j in range(_i + 1, len(_atoks)):
+                specs.append((f"{_atoks[_i]} {_atoks[_j]}", 16))
+        for _e in expansions:
+            specs.append((_e, 16))
+        out: list[tuple[Chunk, float]] = []
+        try:
+            with _RETRIEVAL_SEM:
+                for _alt in search_many(specs):
+                    for _ch, _sc in _alt:
+                        if _ch.id not in seen_ids:
+                            seen_ids.add(_ch.id)
+                            out.append((_ch, _sc))
+        except Exception as e:
+            print(f"widened search failed: {e}", flush=True)
+        return _drop_toc(out)
+    _non_toc = _drop_toc(pool)
+    _had_toc = len(_non_toc) < len(pool)
+    if _non_toc:
         pool = _non_toc
+    if not _non_toc or (len(pool) < 3 and _had_toc):
+        _tw = _time.perf_counter()
+        _w = _widen(set(seen))
+        _mark("widen", _tw)
+        if _w:
+            pool = _diversify(_w + _non_toc, limit=32 if deep else 20,
+                              per_source=3 if deep else 2)
+        elif not _non_toc:
+            pool = []
+    if not pool:
+        return _done({"answer": NOT_FOUND, "hits": [], "related": [],
+                      "found": False})
     # 3) Read the candidates and keep only the ones that actually answer
     #    this question. Judging unavailable -> retrieval order with the
     #    asked topic's anchor words leading.
@@ -2044,6 +2095,30 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     related: list[tuple[Chunk, float]] = []
     if judged is not None:
         hits, related = judged
+        _stripped = len(hits)
+        hits = _drop_toc(hits)
+        related = _drop_toc(related)
+        _stripped -= len(hits)
+        if not hits and (_stripped or len(pool) < 8):
+            # The judge kept only TOC chunks, or the pool was thin:
+            # retrieval likely missed the answering chapter. Widen
+            # once and re-judge before refusing — a listing must
+            # never be quoted as the answer, and a refusal must mean
+            # the library truly has nothing (نماز شب, 2026-12-17).
+            _tw = _time.perf_counter()
+            _w = _widen(set(seen) | {ch.id for ch, _ in pool})
+            _mark("widen", _tw)
+            if _w:
+                _pool2 = _diversify(_w, limit=32 if deep else 20,
+                                    per_source=3 if deep else 2)
+                _tj2 = _time.perf_counter()
+                _judged2 = _judge_pool(query, understanding, _pool2, anchors,
+                                       limit=16 if deep else 8)
+                _mark("judge", _tj2)
+                if _judged2 is not None:
+                    hits, related = _drop_toc(_judged2[0]), _drop_toc(_judged2[1])
+                else:
+                    hits = _pool2[:24 if deep else 12]
         if not hits:
             return _done({"answer": NOT_FOUND, "hits": [], "related": related,
                           "found": False})
