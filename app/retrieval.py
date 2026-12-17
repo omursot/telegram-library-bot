@@ -40,6 +40,17 @@ def _is_nav_chunk(text: str) -> bool:
     if len(text) < 300 and "جوانان احمد الحسن" in text \
             and "خانه" in text and "سخنرانی" in text:
         return True
+    # breadcrumb chunks («درباره دعوت مبارک یمانی تماس با ما خانه »
+    # گالری چند رسانه‌ای » مهدی اول، یمانی موعود کیست؟ گالری عکس و
+    # تصویر») are menu + title only, no body (2026-12-17 sweep)
+    if len(text) < 400 and text.count(" » ") >= 2:
+        _menu = {"خانه", "گالری", "تماس", "جستجو", "درباره", "محتوا",
+                 "سخنرانی", "دانلود", "صفحه", "اصلی"}
+        _toks = [x.strip("،.:؛؟|«»()") for x in text.split()]
+        if _toks and sum(1 for x in _toks if x in _menu) / len(_toks) >= 0.12:
+            return True
+    if "دقیقه بخوانید" in text[:300]:
+        return True  # read-time header meta («مارس 17, 2022 2,478 در 1 دقیقه بخوانید»)
     return False
 
 _TOC_DIGITS = None
@@ -128,7 +139,13 @@ def _is_title_toc_chunk(ch) -> bool:
     validated on the library: 232 additional chunks flagged,
     the most prose-like of them the same repeated topic index;
     نماز مسافر p.177, نماز شب and footnote-heavy prose unflagged."""
-    t = ch.text or ""
+    # Fold presentation-form glyphs first: Arabic PDF books store
+    # TOC text as presentation forms («ﺍﻟﻔﻬﺮﺱ 161 175 177…»), which
+    # evaded every word/heading feature on the raw text and let a
+    # presentation-form index render as a related topic
+    # (2026-12-17 text-quality sweep).
+    import unicodedata as _ud
+    t = _ud.normalize("NFKC", ch.text or "").replace("ـ", "")
     pn, co, hd, se, ds, qm, nm = _toc_features(t)
     if pn >= 6 and co >= 6 and se <= 3:
         return True  # number-dense running TOC
@@ -140,6 +157,13 @@ def _is_title_toc_chunk(ch) -> bool:
         return True  # numbered-question index (پرسش/بشارة listings)
     if nm >= 8 and se <= 4 and len(t) / nm <= 60:
         return True  # dash-numbered topic index («3- … 4- … -5- …»)
+    if pn >= 7 and se <= 2 and len(t) / max(pn, 1) <= 70:
+        return True  # page-number soup index («الفهرس 161 175 177 187…»)
+    _idxpos = min([t.find(w) for w in ("فهرس", "فهرست", "المحتويات",
+                                       "محتويات") if t.find(w) >= 0]
+                  or [10 ** 9])
+    if pn >= 3 and se <= 3 and _idxpos < 250 and (pn >= 5 or _idxpos < 80):
+        return True  # self-labelled index with page numbers, no prose
     page = getattr(ch, "page", None)
     if page is None:
         return False

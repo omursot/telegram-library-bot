@@ -259,7 +259,7 @@ function fillFull(f,s){
   const text=s.translation||s.text||'';
   const CAP=1600;
   if(text.length<=CAP){f.innerHTML=markedHTML(text,s.translation?null:s.mark,s.translation?null:s.mark_text);return;}
-  let cut=text.lastIndexOf('۔',CAP);const alt=text.lastIndexOf('. ',CAP);if(alt>cut)cut=alt;
+  let cut=-1;for(const p of ['. ','؟ ','! ','؛ ','۔ ','… ']){const i=text.lastIndexOf(p,CAP);if(i>cut)cut=i;}
   if(cut<400)cut=text.lastIndexOf(' ',CAP);
   if(cut<400)cut=CAP;
   const head=text.slice(0,cut+1),rest=text.slice(cut+1);

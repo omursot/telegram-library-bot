@@ -426,11 +426,11 @@ def main():
     c177 = get_chunk("d29ccf64d4357086")
     p3 = merged_passage(
         c177, _evidence_quote("حکم نماز مسافر در شرائع الإسلام چیست؟", c177))
-    assert p3["pages"] == (176, 181), p3["pages"]
+    assert p3["pages"] == (175, 181), p3["pages"]
     assert "پرونده ای برای پخش" not in p3["text"]
     assert len(p3["text"]) > len(c177.text), (len(p3["text"]), len(c177.text))
     assert p3["mark"] and "مسافر" in p3["mark_text"], p3["mark_text"]
-    assert "صفحه ۱۷۶ تا ۱۸۱" in _cite_label(1, c177, pages=p3["pages"])
+    assert "صفحه ۱۷۵ تا ۱۸۱" in _cite_label(1, c177, pages=p3["pages"])
 
     print("CITATION TESTS PASSED")
 
