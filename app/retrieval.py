@@ -921,6 +921,16 @@ def warm_retrieval() -> None:
                 from .embeddings import scores_for_ids
                 scores_for_ids("زیتون", [ch.id for ch, _ in hits[:20]])
             _title_tokens()
+            # preload the answer pipeline's one-time costs (vocab
+            # DF table ~18s, library version ~18s locally) so the
+            # first question after boot does not pay them
+            try:
+                from .answer import _vocab_df
+                _vocab_df()
+                from .store import library_version
+                library_version()
+            except Exception:
+                pass
             print(f"retrieval warm-up done in {_time.perf_counter() - _t0:.1f}s "
                   f"(fts_ready={_fts_ready_count})", flush=True)
         except Exception as e:

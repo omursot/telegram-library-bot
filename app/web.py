@@ -180,6 +180,14 @@ def service_worker():
                         media_type="application/javascript")
 
 
+@app.get("/fonts/{name}")
+def font_file(name: str):
+    path = os.path.join(_WEB_DIR, "fonts", os.path.basename(name))
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="یافت نشد.")
+    return FileResponse(path, media_type="font/woff2")
+
+
 @app.get("/icons/{name}")
 def icon(name: str):
     path = os.path.join(_WEB_DIR, "icons", os.path.basename(name))

@@ -1,5 +1,5 @@
-const CACHE = 'yamani-lib-v9';
-const SHELL = ['/', '/manifest.json', '/icons/icon-192.png', '/icons/icon-512.png', '/icons/pattern-lattice-dark.png', '/icons/pattern-lattice-light.png'];
+const CACHE = 'yamani-lib-v10';
+const SHELL = ['/', '/manifest.json', '/icons/icon-192.png', '/icons/icon-512.png', '/icons/pattern-lattice-dark.png', '/icons/pattern-lattice-light.png', '/fonts/Vazirmatn-Regular.woff2', '/fonts/Vazirmatn-Bold.woff2', '/fonts/Vazirmatn-ExtraBold.woff2'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
 });

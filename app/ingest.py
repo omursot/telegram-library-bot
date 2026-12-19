@@ -21,7 +21,14 @@ def garble_score(text: str) -> float:
     text = _ud.normalize("NFKC", text)
     bad = len(re.findall(r"[\ue000-\uf8ff\ufffd]", text))
     # mojibake: rare Arabic-block codepoints used as letters by broken font encodings
-    bad += 3 * len(re.findall(r"[\u0600-\u060F\u0610-\u061F\u06D6-\u06DC\u06DF-\u06E8\u06EA-\u06FC]", text))
+    # U+06CC (Persian ی) sits inside the last range but is an
+    # ordinary letter: counting it as mojibake pushed short
+    # clean sentences («بنابراین هر صاع، سه کیلوگرم می‌باشد»,
+    # garble 0.133) over the usability gate (2026-12-18)
+    # ordinary Arabic punctuation (، U+060C, ؛ U+061B, ؟
+    # U+061F) is not mojibake either: «بنابراین هر صاع، سه
+    # کیلوگرم می‌باشد» scored 0.133 on its comma alone
+    bad += 3 * len(re.findall(r"[\u0600-\u060B\u060D-\u060F\u0610-\u061A\u061C-\u061E\u06D6-\u06DC\u06DF-\u06E8\u06EA-\u06EB\u06ED-\u06FC]", text))
     bad += sum(len(m.group(0)) for m in re.finditer(r"([^\W\d_])\1{3,}", text, flags=re.UNICODE))
     toks = text.split()
     if toks:

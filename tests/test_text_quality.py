@@ -257,6 +257,11 @@ def test_mechanisms():
     # warms it at boot before any display cleaning runs)
     from app.retrieval import warm_retrieval
     warm_retrieval()
+    # mechanism checks run outside a question: reset the
+    # per-question cleaning mode/budget so direct display calls
+    # see the full-cleaning behaviour they assert on
+    from app.answer import _clean_budget_reset
+    _clean_budget_reset()
     # overlap spanning more than three short sentences dedups fully
     head = [(s, 0, False, False) for s in [
         "جمله نخست درباره نماز است.", "جمله دوم درباره روزه است.",
@@ -333,6 +338,67 @@ def test_mechanisms():
     assert _is_fragment_head("ماز را شکسته می خواند.")
     assert not _is_fragment_head("نماز را شکسته می‌خواند.")
     assert not _is_fragment_head("روز قیامت نزدیک است و مردم غافل‌اند.")
+
+    # answer-quality battery round (2026-12-17): word tails with
+    # sparse bigram context, spliced sentences, reversed fixed
+    # pairs, page-number heads and glued verbs never display
+    from app.answer import _seam_hard_count, _glyph_damage_count
+    assert _is_fragment_head(
+        "ظور یکی از سه کفارۀ افطار عمدی روزۀ رمضان است.")
+    assert not _is_fragment_head(
+        "منظور یکی از سه کفارۀ افطار عمدی روزۀ رمضان است.")
+    assert _is_fragment_head(
+        "111 واشکارمیباشد الزم است که توجه داشته باشیم که یمانی "
+        "وصی امام بوده است.")
+    assert _glyph_damage_count(
+        "واشکارمیباشد الزم است که توجه داشته باشیم") >= 1
+    assert _seam_hard_count(
+        "اگر فردی در وطنش بود و وقت نماز آغاز شد و او سفر را "
+        "شروع کرد 1 .حدود (حائر) که نمازگزار بین شکسته خواندن "
+        "و کامل خواندن حق انتخاب دارد 25 متر از تمام جهات قبر "
+        "شریف است.") >= 2
+    assert _seam_hard_count(
+        "در (ص) خدا رسول که همان‌گونه سپس از ولایت پیامبر خدا "
+        "(ص) ولایت امام علی (ع) مشتق حدیث غدیر اشاره فرمود.") >= 2
+    assert _seam_hard_count(
+        "گفته می‌شود که رسول خدا (ص) فرمود همان‌گونه که در حدیث "
+        "غدیر اشاره شده است ولایت علی ثابت است.") < 2
+    assert _seam_hard_count(
+        "اگر مسافر به نیت شکسته نماز خود را آغاز کند و امر "
+        "اقامت برایش محرز شود، باید نمازش را کامل بخواند.") < 2
+    # footnote splice after a preposition and نمی severed from
+    # its verb by quote debris (نماز مسافر / نماز میت answers,
+    # 2026-12-17 answer-quality battery)
+    assert _seam_hard_count(
+        "کسی که مجبور است در حال راه رفتن نماز بخواند نیز به 1 "
+        ".مانند اسب و شتر و همچنین ماشین و هواپیما و سایر وسایل "
+        "نقلیۀ جدید.") >= 2
+    assert _seam_hard_count(
+        "دریافت اجرت برای نمازی که به نیابت از میت خوانده می شود "
+        "باطل «قربة الی الله سبحان دیده نمی » شود و اگر دستمزدی "
+        "وجود نداشته باشد چنین شخصی به نیابت از میت نمازی نمی "
+        "« خواند؛") >= 2
+    assert _seam_hard_count(
+        "نماز میت دیده نمی‌شود و در تمام اوقات خواندن آن مناسب "
+        "است مگر زمانی که وقت نماز واجب تنگ شده باشد.") < 2
+    # footnote fused by a dotted word and a verbless chapter
+    # listing never display (نماز مسافر answer, 2026-12-17)
+    assert _seam_hard_count(
+        "اما اگر در حین نماز بفهمد خطا کرده نیست. نماز تکرار به "
+        "ی نیاز است، در هر صورت و به هر جهتی که ایستاده است "
+        "بهسمت قبله برمی گردد (شرح شرائع الإسلام، 1، ص 119) 2 "
+        ".یعنی آن را با ماده ای خاص نرم میکنند و رطوبت و بوی بد "
+        "آن را از بین میبرند و برای استفاده آماده میکنند.") >= 2
+    assert _seam_hard_count(
+        "اعمال نماز قطع‌کننده‌های نماز سایر نمازها (غیر از "
+        "نمازهای یومیه و نافله‌ها) خلل واقع‌شده در نماز قضای "
+        "نمازها نماز جماعت نماز خوف و مطارده نماز مسافر به اذن "
+        "خداوند متعال این مبحث‌ها و احکام متعلق به آن‌ها به "
+        "ترتیب تقدیم خواهد شد.") >= 2
+    assert _seam_hard_count(
+        "نماز مسافر در سفر شکسته خوانده می‌شود و نماز جماعت و "
+        "نماز جمعه نیز احکام خاص خود را دارند و باید رعایت "
+        "شوند.") < 2
 
     # running heads and overlap fragments do not reach the passage:
     # the four-places sentence appears once, whole, and the passage

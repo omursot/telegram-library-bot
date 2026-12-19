@@ -325,7 +325,7 @@ def library_version() -> str:
             # 456k random row lookups (~3 min cold). A 1-in-997 length
             # sample plus the sources table (titles feed citation
             # labels) covers the remaining change shapes.
-            for (cid,) in c.execute("SELECT chunk_id FROM chunks ORDER BY chunk_id"):
+            for (cid,) in c.execute("SELECT chunk_id FROM chunks"):  # rowid order: deterministic for a given DB file, no 456k sort
                 h.update(cid.encode())
                 n += 1
             expr = "length(text_z)" if "text_z" in _chunks_columns() else "length(text)"

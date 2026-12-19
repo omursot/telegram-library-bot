@@ -6,7 +6,15 @@ def split_sentences(text: str) -> list[str]:
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return []
-    parts = re.split(r"(?<=[.!؟?؛\n])\s+", text)
+    # a period inside a closing quote («…قرار دهیم.» روایت…»)
+    # ends the sentence too: closers between the punctuation
+    # and the space must not hide the boundary (the وصايا
+    # الرسول مباهله chunk was one 950-char "sentence" and
+    # vanished from display, 2026-12-17)
+    parts = re.split(
+        r"(?<=[.!؟?؛\n])\s+"
+        r"|(?<=[.!؟?؛][»\"'’)\]])\s+"
+        r"|(?<=[.!؟?؛][»\"'’)\]]{2})\s+", text)
     return [p.strip() for p in parts if p.strip()]
 
 def chunk_text(text: str, max_chars: int = 950, overlap_chars: int = 160) -> list[str]:

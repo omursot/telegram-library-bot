@@ -8,7 +8,14 @@
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" href="/icons/icon-192.png">
 <link rel="apple-touch-icon" href="/icons/icon-192.png">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css">
+<!-- Vazirmatn self-hosted (2026-12-18: the jsdelivr CSS failed
+     with ERR_EMPTY_RESPONSE on some networks, dropping the page
+     to a fallback font) -->
+<style>
+@font-face{font-family:Vazirmatn;src:url('/fonts/Vazirmatn-Regular.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:Vazirmatn;src:url('/fonts/Vazirmatn-Bold.woff2') format('woff2');font-weight:700;font-style:normal;font-display:swap}
+@font-face{font-family:Vazirmatn;src:url('/fonts/Vazirmatn-ExtraBold.woff2') format('woff2');font-weight:800;font-style:normal;font-display:swap}
+</style>
 <style>
 :root{
   --bg:#eef7ee; --bg2:#e0f0e1; --card:rgba(255,255,255,.94); --card-solid:#ffffff;
