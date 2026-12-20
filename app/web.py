@@ -26,11 +26,11 @@ from .store import get_chunk, log_qa
 app = FastAPI(title="Library Q&A", docs_url=None, redoc_url=None)
 
 _WEB_DIR = os.path.join(os.path.dirname(__file__), "..", "web")
-# Three concurrent jobs: most of a job's life is waiting on LLM calls,
-# and answer.py bounds the memory-heavy retrieval phase separately,
-# so users no longer queue behind each other (or behind health
-# probes) for the full duration of another answer.
-_executor = ThreadPoolExecutor(max_workers=3)
+# Two concurrent jobs: most of a job's life is waiting on LLM calls,
+# and answer.py bounds the memory-heavy retrieval phase separately.
+# On Railway's 1 vCPU a third CPU-bound job only thrashes the other
+# two (2026-12-19: three heavy jobs wedged the queue for an hour).
+_executor = ThreadPoolExecutor(max_workers=2)
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
 _hits_by_ip: dict[str, deque] = defaultdict(deque)
@@ -70,13 +70,23 @@ def _rate_ok(ip: str, mode: str) -> bool:
     return True
 
 
+def _job_deadline_s(mode: str) -> float:
+    try:
+        return float(os.getenv("ANSWER_DEADLINE_S", "") or 0) \
+            or (420.0 if mode == "deep" else 240.0)
+    except Exception:
+        return 420.0 if mode == "deep" else 240.0
+
+
 def _run_job(job_id: str, question: str, mode: str):
     with _jobs_lock:
         _jobs[job_id]["status"] = "running"
+        _jobs[job_id]["started"] = time.time()
     try:
         import time as _time
         _tj0 = _time.perf_counter()
-        result = answer_question(question, mode=mode)
+        result = answer_question(question, mode=mode,
+                                 deadline_s=_job_deadline_s(mode))
         _t_ans = _time.perf_counter() - _tj0
         hits = result["hits"]
         body = result["answer"]
@@ -92,7 +102,7 @@ def _run_job(job_id: str, question: str, mode: str):
         _all_hits = hits + related_hits
         if len(_all_hits) > 1:
             from concurrent.futures import ThreadPoolExecutor as _TPE
-            with _TPE(max_workers=4) as _ex:
+            with _TPE(max_workers=2) as _ex:
                 _built = list(_ex.map(
                     lambda p: merged_passage(
                         p[0], _evidence_quote(question, p[0])),
@@ -241,7 +251,20 @@ def job(job_id: str):
     with _jobs_lock:
         j = _jobs.get(job_id)
         if not j:
-            raise HTTPException(status_code=404, detail="یافت نشد.")
+            # The process restarted and the job is gone: say so in
+            # the shape the UI understands instead of a bare 404
+            # the poller would spin on until its own timeout.
+            return {"status": "error",
+                    "error": "برنامه از نو راه افتاده و این سؤال گم شده؛ دوباره بپرس."}
+        # Watchdog: a job running far past its deadline is wedged;
+        # report it as failed so the user can re-ask instead of
+        # watching a spinner forever. If the worker later finishes,
+        # its result overwrites this error.
+        if j.get("status") == "running" and j.get("started"):
+            limit = _job_deadline_s(j.get("mode", "fast")) + 180
+            if time.time() - j["started"] > limit:
+                j["status"] = "error"
+                j["error"] = "پاسخ این سؤال بیش از حد طول کشید؛ دوباره بپرس."
         return dict(j)
 
 

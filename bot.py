@@ -171,8 +171,68 @@ def ensure_semantic_assets():
         except Exception:
             pass  # semantic search stays off; keyword search still answers
 
+def ensure_fts_db():
+    """Download the prebuilt FTS index (+ phrase table) from FTS_URL
+    when configured, so boot warm-up never rebuilds the index for
+    456,910 chunks from scratch (135.8s locally; ~17 min and a
+    restart loop on Railway's 512MB, 2026-12-19). The asset carries
+    its library version in fts_meta; _fts_ensure validates it and
+    falls back to a rebuild on mismatch, so a stale or corrupt
+    download degrades to the old behaviour instead of breaking
+    search. Built by app/ftsbuild.py."""
+    url = os.getenv("FTS_URL", "")
+    if not url:
+        return
+    from app.retrieval import _fts_path
+    dest = _fts_path()
+    marker = dest + ".url"
+    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+        try:
+            if open(marker).read().strip() == url:
+                return
+        except Exception:
+            pass
+    import urllib.request
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+        tmp = dest + ".download"
+        for stale in (tmp,):
+            try:
+                os.remove(stale)
+            except Exception:
+                pass
+        with urllib.request.urlopen(url) as resp, open(tmp, "wb") as fh:
+            import shutil
+            shutil.copyfileobj(resp, fh, length=1024 * 1024)
+        # validate before replacing: a truncated download must not
+        # destroy a working index
+        import sqlite3
+        probe = sqlite3.connect(tmp)
+        try:
+            row = probe.execute(
+                "SELECT value FROM fts_meta WHERE key='chunk_count'"
+            ).fetchone()
+            ok = bool(row and int(row[0]) > 0)
+        except Exception:
+            ok = False
+        probe.close()
+        if not ok:
+            os.remove(tmp)
+            print("FTS asset download invalid; keeping local index",
+                  flush=True)
+            return
+        os.replace(tmp, dest)
+        try:
+            open(marker, "w").write(url)
+        except Exception:
+            pass
+        print("FTS asset downloaded", flush=True)
+    except Exception as e:
+        print(f"FTS asset download failed: {e}", flush=True)
+
 ensure_library_db()
 ensure_semantic_assets()
+ensure_fts_db()
 LAST_HITS: dict[int, list[str]] = {}
 LAST_Q: dict[int, str] = {}
 MODE_LABEL = {"fast": "⚡ حالت سریع", "deep": "🔍 حالت عمیق"}

@@ -31,12 +31,14 @@ def _conn():
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     c = sqlite3.connect(DB_PATH)
     c.row_factory = sqlite3.Row
-    c.execute("PRAGMA busy_timeout=120000")
+    # 20s, not 120s: a locked DB must degrade a question, not wedge
+    # a worker for two minutes (2026-12-19 queue lock)
+    c.execute("PRAGMA busy_timeout=20000")
     # Read-heavy workload: a modest page cache + mmap (file-backed,
     # evictable under the memory cap) makes scattered chunk fetches
     # much cheaper on slow volume storage.
     c.execute("PRAGMA cache_size=-4000")
-    c.execute("PRAGMA mmap_size=67108864")
+    c.execute("PRAGMA mmap_size=33554432")
     return c
 
 def _db_sig() -> tuple:
@@ -300,6 +302,21 @@ def chunk_count() -> int:
 
 _LIB_VERSION: str | None = None
 
+def _lib_fingerprint(c) -> str:
+    """Cheap library-change fingerprint (chunk count + 1-in-997
+    stored-length sample + sources shape). Validates the persisted
+    library_version in milliseconds instead of rescanning 456k
+    chunk ids on every boot (~18s locally, minutes on Railway,
+    2026-12-19 warm-up)."""
+    expr = "length(text_z)" if "text_z" in _chunks_columns() else "length(text)"
+    n = c.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    sample = c.execute(
+        f"SELECT COALESCE(SUM({expr}),0) FROM chunks WHERE rowid % 997 = 0"
+    ).fetchone()[0]
+    ns, tl = c.execute(
+        "SELECT COUNT(*), COALESCE(SUM(length(title)),0) FROM sources").fetchone()
+    return f"{n}|{sample}|{ns}|{tl}"
+
 def library_version() -> str:
     """Content-derived library identity, stable across runtime writes.
 
@@ -310,15 +327,31 @@ def library_version() -> str:
     ids + stored-text lengths instead: runtime tables never touch
     chunks, so the value only changes when the library itself does.
     Memoized per process — the library changes only via redeploy,
-    which starts a new process."""
+    which starts a new process.
+
+    The computed value is persisted in lib_meta inside the DB and
+    revalidated by a cheap fingerprint on later boots, so a restart
+    no longer pays the full 456k-id scan during warm-up."""
     global _LIB_VERSION
     if _LIB_VERSION is not None:
         return _LIB_VERSION
     try:
         init_db()
-        h = hashlib.sha256()
-        n = 0
         with _conn() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS lib_meta"
+                      "(key TEXT PRIMARY KEY, value TEXT)")
+            fp = _lib_fingerprint(c)
+            row = c.execute(
+                "SELECT value FROM lib_meta WHERE key='library_version'"
+            ).fetchone()
+            row_fp = c.execute(
+                "SELECT value FROM lib_meta WHERE key='lib_fingerprint'"
+            ).fetchone()
+            if row and row_fp and row_fp[0] == fp:
+                _LIB_VERSION = row[0]
+                return _LIB_VERSION
+            h = hashlib.sha256()
+            n = 0
             # Index-only scan over chunk ids (chunk_id hashes source +
             # index + the text's first 80 chars, so text repairs move
             # ids); reading length(text_z) for every row instead cost
@@ -335,10 +368,101 @@ def library_version() -> str:
             for sid, title in c.execute(
                     "SELECT source_id, title FROM sources ORDER BY source_id"):
                 h.update(f"{sid}|{title}\n".encode())
-        _LIB_VERSION = f"{n}:{h.hexdigest()[:16]}"
+            _LIB_VERSION = f"{n}:{h.hexdigest()[:16]}"
+            c.execute("INSERT OR REPLACE INTO lib_meta(key,value)"
+                      " VALUES('library_version',?)", (_LIB_VERSION,))
+            c.execute("INSERT OR REPLACE INTO lib_meta(key,value)"
+                      " VALUES('lib_fingerprint',?)", (fp,))
+            c.commit()
     except Exception:
         _LIB_VERSION = "?"
     return _LIB_VERSION
+
+# --- persistent display cache ----------------------------------------------
+# Display cleaning is a pure function of (chunk text, library version,
+# answer logic, clean mode), but it is the pipeline's dominant CPU cost
+# (FTS phrase scoring per sentence; a fresh رجعت question cleaned ~80
+# chunks for ~70s locally and >15 min on Railway, 2026-12-19). Caching
+# cleaned items in the library DB (volume-backed on Railway) makes each
+# chunk clean once per library/logic version, across questions and
+# restarts. Rows for other versions are ignored (keyed lookup).
+
+def get_display_items(chunk_id: str, mode: str, libver: str,
+                      logic: int) -> list | None:
+    try:
+        with _conn() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS display_cache("
+                      "chunk_id TEXT, mode TEXT, libver TEXT, logic INTEGER,"
+                      " items TEXT, PRIMARY KEY(chunk_id, mode, libver, logic))")
+            row = c.execute(
+                "SELECT items FROM display_cache WHERE chunk_id=? AND mode=?"
+                " AND libver=? AND logic=?",
+                (chunk_id, mode, libver, int(logic))).fetchone()
+            if not row:
+                return None
+            return [(s, bool(g)) for s, g in json.loads(row[0])]
+    except Exception:
+        return None
+
+def get_passage(chunk_id: str, mode: str, libver: str,
+                logic: int) -> dict | None:
+    """Persisted _merged_sentences assembly (see put_passage)."""
+    try:
+        with _conn() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS passage_cache("
+                      "chunk_id TEXT, mode TEXT, libver TEXT, logic INTEGER,"
+                      " payload TEXT, PRIMARY KEY(chunk_id, mode, libver, logic))")
+            row = c.execute(
+                "SELECT payload FROM passage_cache WHERE chunk_id=? AND mode=?"
+                " AND libver=? AND logic=?",
+                (chunk_id, mode, libver, int(logic))).fetchone()
+            if not row:
+                return None
+            out = json.loads(row[0])
+            out["cited"] = tuple(out["cited"])
+            out["pages"] = tuple(out["pages"]) if out["pages"] else None
+            out["gaps"] = [bool(g) for g in out["gaps"]]
+            out["cited_flags"] = [bool(g) for g in out["cited_flags"]]
+            return out
+    except Exception:
+        return None
+
+def put_passage(chunk_id: str, mode: str, libver: str,
+                logic: int, out: dict) -> None:
+    try:
+        payload = json.dumps(out, ensure_ascii=False)
+        if len(payload) > 524288:
+            return
+        with _conn() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS passage_cache("
+                      "chunk_id TEXT, mode TEXT, libver TEXT, logic INTEGER,"
+                      " payload TEXT, PRIMARY KEY(chunk_id, mode, libver, logic))")
+            c.execute("INSERT OR REPLACE INTO passage_cache"
+                      "(chunk_id, mode, libver, logic, payload)"
+                      " VALUES (?,?,?,?,?)",
+                      (chunk_id, mode, libver, int(logic), payload))
+            c.commit()
+    except Exception:
+        pass
+
+def put_display_items(chunk_id: str, mode: str, libver: str,
+                      logic: int, items: list) -> None:
+    try:
+        payload = json.dumps([[s, 1 if g else 0] for s, g in items],
+                             ensure_ascii=False)
+        if len(payload) > 262144:
+            return
+        with _conn() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS display_cache("
+                      "chunk_id TEXT, mode TEXT, libver TEXT, logic INTEGER,"
+                      " items TEXT, PRIMARY KEY(chunk_id, mode, libver, logic))")
+            c.execute("INSERT OR REPLACE INTO display_cache"
+                      "(chunk_id, mode, libver, logic, items)"
+                      " VALUES (?,?,?,?,?)",
+                      (chunk_id, mode, libver, int(logic), payload))
+            c.commit()
+    except Exception:
+        pass
 
 def get_chunks_by_ids(ids: list[str]) -> list[Chunk]:
     """Fetch chunks by id, preserving the order of `ids`; missing ids skipped."""

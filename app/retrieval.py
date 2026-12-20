@@ -249,7 +249,10 @@ def _fts_conn() -> sqlite3.Connection | None:
         conn = sqlite3.connect(_fts_path())
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA cache_size=-8000")
-        conn.execute("PRAGMA mmap_size=268435456")
+        # 64MB mmap window (was 256MB): touched mmap pages count
+        # toward RSS on the 512MB host; the OS page cache still
+        # serves hot pages without the large mapping
+        conn.execute("PRAGMA mmap_size=67108864")
         if _fts_schema_gen != _fts_generation:
             row = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'").fetchone()
@@ -302,6 +305,17 @@ def _fts_ensure() -> sqlite3.Connection | None:
         try:
             row = conn.execute("SELECT value FROM fts_meta WHERE key='chunk_count'").fetchone()
             indexed = int(row[0]) if row else -1
+            if indexed == total:
+                # A prebuilt asset also carries the library version it
+                # was built from; a same-count library swap must not
+                # silently reuse a stale index.
+                vrow = conn.execute(
+                    "SELECT value FROM fts_meta WHERE key='library_version'"
+                ).fetchone()
+                if vrow and vrow[0]:
+                    from .store import library_version as _lv
+                    if vrow[0] != _lv():
+                        indexed = -1
             if indexed != total:
                 import time as _time
                 _tb = _time.perf_counter()
@@ -327,6 +341,11 @@ def _fts_ensure() -> sqlite3.Connection | None:
                     conn.executemany("INSERT INTO chunks_fts(rowid, norm_text) VALUES (?, ?)", batch)
                     conn.executemany("INSERT INTO fts_ids(rowid, chunk_id) VALUES (?, ?)", ids_batch)
                 conn.execute("INSERT OR REPLACE INTO fts_meta(key, value) VALUES ('chunk_count', ?)", (str(total),))
+                try:
+                    from .store import library_version as _lv2
+                    conn.execute("INSERT OR REPLACE INTO fts_meta(key, value) VALUES ('library_version', ?)", (_lv2(),))
+                except Exception:
+                    pass
                 conn.commit()
                 conn.execute("PRAGMA synchronous=NORMAL")
                 _fts_generation += 1  # other threads reopen against the new index
@@ -342,6 +361,40 @@ def _fts_ensure() -> sqlite3.Connection | None:
 
 _df_cache: dict[tuple[int, str], int] = {}
 _fts_result_cache: dict[tuple, list] = {}
+
+_phrase_table_gen = -2  # generation whose phrase_df table presence is known
+_phrase_table_ok = False
+
+def phrase_df_lookup(phrase_norm: str) -> int | None:
+    """Exact phrase DF (capped at 500, matching _phrase_df semantics)
+    from the prebuilt phrase_df table shipped inside the FTS asset
+    (app/ftsbuild.py), or None when the table is absent or the phrase
+    was not precomputed. Values were produced by the same FTS phrase
+    queries the runtime fallback runs, so a hit is exact — the table
+    is a cache, never an approximation. One indexed seek replaces a
+    posting-list scan (61.7k scans cost ~39s locally and >10 min on
+    Railway for one رجعت question, 2026-12-19)."""
+    global _phrase_table_gen, _phrase_table_ok
+    conn = fts_conn_ready()
+    if conn is None:
+        return None
+    if _phrase_table_gen != _fts_generation:
+        try:
+            _phrase_table_ok = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table'"
+                " AND name='phrase_df'").fetchone() is not None
+        except Exception:
+            _phrase_table_ok = False
+        _phrase_table_gen = _fts_generation
+    if not _phrase_table_ok:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT df FROM phrase_df WHERE phrase=?",
+            (phrase_norm,)).fetchone()
+        return int(row[0]) if row else None
+    except Exception:
+        return None
 
 def _token_df(conn, token: str, total: int) -> int:
     key = (total, token)
@@ -559,7 +612,8 @@ def search_many(specs: list[tuple[str, int]]) -> list[list[tuple[Chunk, float]]]
         return [[] for _ in specs]
     queries = [q for q, _ in specs]
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=min(4, len(queries))) as ex:
+    # 2 workers: Railway is 1 vCPU; more FTS threads only contend
+    with ThreadPoolExecutor(max_workers=min(2, len(queries))) as ex:
         fts_list = list(ex.map(lambda q: _fts_search_ids(q, top_k=80), queries))
     try:
         from .embeddings import semantic_search_ids_multi
@@ -921,14 +975,25 @@ def warm_retrieval() -> None:
                 from .embeddings import scores_for_ids
                 scores_for_ids("زیتون", [ch.id for ch, _ in hits[:20]])
             _title_tokens()
-            # preload the answer pipeline's one-time costs (vocab
-            # DF table ~18s, library version ~18s locally) so the
-            # first question after boot does not pay them
+            # library version is persisted in lib_meta (fingerprint-
+            # validated), so this is milliseconds after the first
+            # boot; the 1.9M-term vocab DF table is no longer loaded
+            # into RAM at all (token DF uses indexed seeks + LRU —
+            # the dict cost ~200MB and fed the 512MB restart loop,
+            # 2026-12-19)
             try:
-                from .answer import _vocab_df
-                _vocab_df()
                 from .store import library_version
                 library_version()
+                phrase_df_lookup("نماز شب")  # probe phrase table
+                # answer-pipeline one-time loads (suffix vocabulary
+                # ~3s, citation book indexes) belong to warm-up,
+                # not the first question
+                from .answer import (_chapter_book_index,
+                                     _question_book_index,
+                                     _suffix_candidates)
+                _suffix_candidates("نماز")
+                _question_book_index()
+                _chapter_book_index()
             except Exception:
                 pass
             print(f"retrieval warm-up done in {_time.perf_counter() - _t0:.1f}s "

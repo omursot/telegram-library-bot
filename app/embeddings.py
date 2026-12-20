@@ -486,7 +486,7 @@ def sentence_scores(query: str, sentences: list[str]) -> list[float]:
         return []
     try:
         vecs = embed_texts(sentences)
-        qv = embed_texts([query])[0]
+        qv = _embed_query(query)  # cached: was re-embedded per call
         out = [float(v @ qv) for v in vecs]
         _malloc_trim()  # ORT batch activations otherwise linger in arenas
         return out

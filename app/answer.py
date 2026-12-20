@@ -510,7 +510,24 @@ def _is_reversed_text_raw(s: str) -> bool:
             return True
     return False
 
+_EVIDENCE_QUOTE_CACHE: dict[tuple, str] = {}
+
+
 def _evidence_quote(query: str, ch: Chunk, max_chars: int = 400) -> str:
+    # memoized per (query, chunk): grounding, passage marking and
+    # web rendering ask for the same quote repeatedly
+    _qk = (query, ch.chunk_id, max_chars)
+    _hit = _EVIDENCE_QUOTE_CACHE.get(_qk)
+    if _hit is not None:
+        return _hit
+    out = _evidence_quote_fresh(query, ch, max_chars)
+    if len(_EVIDENCE_QUOTE_CACHE) > 4096:
+        _EVIDENCE_QUOTE_CACHE.clear()
+    _EVIDENCE_QUOTE_CACHE[_qk] = out
+    return out
+
+
+def _evidence_quote_fresh(query: str, ch: Chunk, max_chars: int = 400) -> str:
     # A table-of-contents or nav chunk is never evidence, however
     # topical its headings look: quoted verbatim it once became the
     # whole answer to «نماز شب چگونه است؟» (2026-12-17).
@@ -3166,6 +3183,7 @@ _AR_SUFFIX_TOKENS = {"ه", "ها", "هم", "هن", "ك", "كم", "كن", "ي",
                      "نا", "ني"}
 
 
+@lru_cache(maxsize=65536)
 def _is_verbish(t: str) -> bool:
     if t in _FA_FINITE_VERBS:
         return True
@@ -4344,25 +4362,9 @@ def _unknown_share(alpha_toks: list[str]) -> float:
         conn = fts_conn_ready()
         if conn is None:
             return 0.0
-        from .normalize import normalize as _norm
-        unknown = 0
-        vocab = _vocab_df()
-        for t in alpha_toks:
-            nt = _norm(t)
-            if vocab is not None:
-                dfv = vocab.get(nt, 0)
-            else:
-                dfv = _DF_CACHE.get(nt)
-                if dfv is None:
-                    if len(_DF_CACHE) > 20000:
-                        _DF_CACHE.clear()
-                    row = conn.execute(
-                        "SELECT doc FROM chunks_fts_vocab WHERE term=?",
-                        (nt,)).fetchone()
-                    dfv = int(row[0]) if row else 0
-                    _DF_CACHE[nt] = dfv
-            if dfv <= 0:
-                unknown += 1
+        nts = [_norm_cached(t) for t in alpha_toks]
+        dfs = _vocab_df_many(nts)
+        unknown = sum(1 for nt in nts if dfs.get(nt, 0) <= 0)
         return unknown / max(len(alpha_toks), 1)
     except Exception:
         return 0.0
@@ -4523,26 +4525,30 @@ _VOCAB_DF: dict[str, int] | None = None
 
 
 def _vocab_df() -> dict[str, int] | None:
-    """The whole FTS vocabulary DF table in memory, loaded once.
+    """Vocabulary DF access. The whole-vocab dict (1.9M terms,
+    ~200MB RSS) is gone: on the 512MB Railway host it fed the
+    warm-up restart loop (2026-12-19). Token DF now uses indexed
+    fts5vocab seeks behind a large LRU cache (_token_df /
+    _vocab_df_many), which measured within noise of dict hits
+    once phrase scoring moved to the prebuilt phrase table.
+    Kept returning None so every caller takes the seek path."""
+    return None
 
-    Per-term sqlite seeks (with a 20k-entry cache that cleared and
-    thrashed under repair-variant scoring) cost tens of seconds
-    per question locally and serialized on the FTS connection
-    (2026-12-18 profile: 103k executes, 58s). The vocabulary is
-    a few hundred thousand terms — one scan, then dict hits."""
-    global _VOCAB_DF
-    if _VOCAB_DF is not None:
-        return _VOCAB_DF
-    try:
-        from .retrieval import fts_conn_ready
-        conn = fts_conn_ready()
-        if conn is None:
-            return None
-        _VOCAB_DF = {t: int(d) for t, d in conn.execute(
-            "SELECT term, doc FROM chunks_fts_vocab")}
-    except Exception:
-        return None
-    return _VOCAB_DF
+
+@lru_cache(maxsize=65536)
+def _norm_cached(s: str) -> str:
+    from .normalize import normalize as _norm
+    return _norm(s)
+
+
+def _df_cache_put(cache: dict, key, value) -> None:
+    """Bounded cache insert: evict the oldest quarter instead of
+    clearing everything (clear-at-limit thrashed under repair-
+    variant scoring, 2026-12-18)."""
+    if len(cache) >= 262144:
+        for _k in list(cache)[:65536]:
+            cache.pop(_k, None)
+    cache[key] = value
 
 
 def _token_df(t: str) -> int:
@@ -4561,30 +4567,21 @@ def _token_df(t: str) -> int:
         # chunks_fts_vocab is created once by _fts_conn; running the
         # DDL on every token lookup serialized concurrent questions
         # on the schema lock (2026-12-17 speed regression)
-        from .normalize import normalize as _norm
         # ZWNJ compounds normalize to several vocab terms
         # («هک‌یماگنه» -> «هک یماگنه»); the rarest part governs
-        parts = _norm(t).split() or [_norm(t)]
+        parts = _norm_cached(t).split() or [_norm_cached(t)]
         vals = []
-        vocab = _vocab_df()
         for nt in parts:
-            if vocab is not None:
-                vals.append(vocab.get(nt, 0))
-                continue
             dfv = _DF_CACHE.get(nt)
             if dfv is None:
-                if len(_DF_CACHE) > 20000:
-                    _DF_CACHE.clear()
                 row = conn.execute(
                     "SELECT doc FROM chunks_fts_vocab WHERE term=?",
                     (nt,)).fetchone()
                 dfv = int(row[0]) if row else 0
-                _DF_CACHE[nt] = dfv
+                _df_cache_put(_DF_CACHE, nt, dfv)
             vals.append(dfv)
         out = min(vals)
-        if len(_TOKEN_DF_RAW) > 20000:
-            _TOKEN_DF_RAW.clear()
-        _TOKEN_DF_RAW[t] = out
+        _df_cache_put(_TOKEN_DF_RAW, t, out)
         return out
     except Exception:
         return 10 ** 9
@@ -4603,18 +4600,11 @@ def _vocab_df_many(terms: list[str]) -> dict[str, int]:
         else:
             out[t] = v
     if todo:
-        vocab = _vocab_df()
-        if vocab is not None:
-            for t in todo:
-                out[t] = vocab.get(t, 0)
-            return out
         try:
             from .retrieval import fts_conn_ready
             conn = fts_conn_ready()
             if conn is None:
                 raise RuntimeError("no fts")
-            if len(_DF_CACHE) > 20000:
-                _DF_CACHE.clear()
             for i in range(0, len(todo), 400):
                 part = todo[i:i + 400]
                 q = ",".join("?" * len(part))
@@ -4623,7 +4613,7 @@ def _vocab_df_many(terms: list[str]) -> dict[str, int]:
                     f"WHERE term IN ({q})", part)}
                 for t in part:
                     v = found.get(t, 0)
-                    _DF_CACHE[t] = v
+                    _df_cache_put(_DF_CACHE, t, v)
                     out[t] = v
         except Exception:
             for t in todo:
@@ -4852,10 +4842,19 @@ def _phrase_df(phrase: str) -> int:
     value when the library is too small to judge)."""
     # cache keyed by the normalized phrase: raw variants of one
     # phrase («می‌شود»/«میشود») used to each pay an FTS query
-    from .normalize import normalize as _norm0
-    phrase = _norm0(phrase)
+    phrase = _norm_cached(phrase)
     if phrase in _PHRASE_DF_CACHE:
         return _PHRASE_DF_CACHE[phrase]
+    # prebuilt phrase table (exact FTS-derived values): one seek
+    # instead of a posting-list scan
+    try:
+        from .retrieval import phrase_df_lookup
+        _tv = phrase_df_lookup(phrase)
+        if _tv is not None:
+            _df_cache_put(_PHRASE_DF_CACHE, phrase, _tv)
+            return _tv
+    except Exception:
+        pass
     for _attempt in range(5):
         try:
             if not _lib_big():
@@ -4880,7 +4879,7 @@ def _phrase_df(phrase: str) -> int:
         # scoring nondeterministic across calls (2026-12-17);
         # neutral huge value, like _token_df, and retry next call
         return 10 ** 9
-    _PHRASE_DF_CACHE[phrase] = val
+    _df_cache_put(_PHRASE_DF_CACHE, phrase, val)
     return val
 
 _PHRASE_UPTO_CACHE: dict[tuple, int] = {}
@@ -4908,6 +4907,14 @@ def _phrase_df_upto(phrase: str, cap: int) -> int:
     key = (phrase, cap)
     if key in _PHRASE_UPTO_CACHE:
         return _PHRASE_UPTO_CACHE[key]
+    try:
+        from .retrieval import phrase_df_lookup
+        _tv = phrase_df_lookup(phrase)
+        if _tv is not None:
+            _df_cache_put(_PHRASE_DF_CACHE, phrase, _tv)
+            return min(_tv, cap)
+    except Exception:
+        pass
     val = None
     for _attempt in range(5):
         try:
@@ -4929,8 +4936,8 @@ def _phrase_df_upto(phrase: str, cap: int) -> int:
     if val is None:
         return cap  # transient failure: neutral, never cached
     if val < cap:
-        _PHRASE_DF_CACHE[phrase] = val  # exact
-    _PHRASE_UPTO_CACHE[key] = val
+        _df_cache_put(_PHRASE_DF_CACHE, phrase, val)  # exact
+    _df_cache_put(_PHRASE_UPTO_CACHE, key, val)
     return val
 
 
@@ -6613,7 +6620,12 @@ _CLEAN_TLS = _threading.local()
 _FULL_CLEAN_IDS: set = set()
 
 
+_FORCE_CHEAP = [False]  # deadline degradation: cheap-clean everything
+
+
 def _clean_mode_for(chunk_id: str) -> str:
+    if _FORCE_CHEAP[0]:
+        return "cheap"
     if _FULL_CLEAN_IDS and chunk_id not in _FULL_CLEAN_IDS:
         return "cheap"
     # No cumulative-spent brake here: spent sums parallel
@@ -6631,6 +6643,46 @@ def _clean_budget_reset() -> None:
     with _CLEAN_BUDGET_LOCK:
         _CLEAN_BUDGET["spent"] = 0.0
     _FULL_CLEAN_IDS.clear()
+    _FORCE_CHEAP[0] = False
+
+
+# --- per-question deadline (2026-12-19 queue lock) -------------------------
+# A heavy question on Railway's slow CPU ran >27 min and wedged the
+# whole job queue for over an hour. Every question now carries a
+# wall-clock budget; stage checks degrade gracefully (skip widening,
+# cheap display cleaning, extractive answer) instead of running
+# forever. Degraded answers are never written to the answer cache.
+_DEADLINE_TLS = _threading.local()
+
+
+def _deadline_past(frac: float) -> bool:
+    import time as _time
+    end = getattr(_DEADLINE_TLS, "end", None)
+    start = getattr(_DEADLINE_TLS, "start", None)
+    if end is None or start is None:
+        return False
+    return _time.perf_counter() > start + (end - start) * frac
+
+
+def _mark_degraded(result: dict) -> dict:
+    result = dict(result)
+    result["_degraded"] = True
+    return result
+
+
+_DEGRADED = [False]  # shared: gate threads note degradations too
+
+
+def _note_degraded() -> None:
+    """Record that a real degradation happened (widen skipped,
+    cheap cleaning forced, LLM skipped). Only noted degradations
+    — or blowing the whole budget — keep an answer out of the
+    cache; a merely slow-but-complete answer still caches."""
+    _DEGRADED[0] = True
+
+
+def _was_degraded() -> bool:
+    return _DEGRADED[0]
 
 
 def _clean_budget_exhausted() -> bool:
@@ -7135,6 +7187,28 @@ def _passage_items(ch: Chunk) -> list[tuple[str, bool]]:
         cheap = _ITEMS_CHEAP_CACHE.get(ch.chunk_id)
         if cheap is not None:
             return list(cheap)
+    # Persistent display cache (library DB): cleaning is a pure
+    # function of chunk+library+logic+mode, so a chunk cleaned by
+    # any earlier question or boot never cleans again. This is
+    # what makes repeat/heavy questions survivable on Railway's
+    # slow CPU (2026-12-19).
+    _libver = None
+    try:
+        from .store import get_display_items, library_version
+        _libver = library_version()
+        _persisted = get_display_items(
+            ch.chunk_id, _mode, _libver,
+            globals().get("_ANSWER_LOGIC_VERSION", 0))
+        if _persisted is not None:
+            if _mode == "cheap":
+                _ITEMS_CHEAP_CACHE[ch.chunk_id] = _persisted
+            else:
+                _ITEMS_CACHE[ch.chunk_id] = _persisted
+            return list(_persisted)
+    except Exception:
+        _libver = None
+    import time as _time
+    _t_items0 = _time.perf_counter()
     _prev_mode = getattr(_CLEAN_TLS, "mode", None)
     _CLEAN_TLS.mode = _mode
     try:
@@ -7155,16 +7229,41 @@ def _passage_items(ch: Chunk) -> list[tuple[str, bool]]:
             if len(_ITEMS_CACHE) > 1024:
                 _ITEMS_CACHE.clear()
             _ITEMS_CACHE[ch.chunk_id] = items
+            _persist_items(ch.chunk_id, _mode, _libver, items,
+                           _t_items0)
             return list(items)
     if _mode == "cheap":
         if len(_ITEMS_CHEAP_CACHE) > 1024:
             _ITEMS_CHEAP_CACHE.clear()
         _ITEMS_CHEAP_CACHE[ch.chunk_id] = items
+        _persist_items(ch.chunk_id, _mode, _libver, items, _t_items0)
         return list(items)
     if len(_ITEMS_CACHE) > 1024:
         _ITEMS_CACHE.clear()
     _ITEMS_CACHE[ch.chunk_id] = items
+    _persist_items(ch.chunk_id, _mode, _libver, items, _t_items0)
     return list(items)
+
+
+def _persist_items(chunk_id: str, mode: str, libver, items: list,
+                   t0: float) -> None:
+    """Write cleaned items to the persistent display cache. A
+    cleaning that ran past ~15s may have hit _display_sentences'
+    20s wall brake and produced a timing-dependent result; such
+    results stay process-local so a later question can redo them
+    at full quality."""
+    if libver is None:
+        return
+    import time as _time
+    if _time.perf_counter() - t0 > 15.0:
+        return
+    try:
+        from .store import put_display_items
+        put_display_items(chunk_id, mode, libver,
+                          globals().get("_ANSWER_LOGIC_VERSION", 0),
+                          items)
+    except Exception:
+        pass
 
 
 def _passage_items_fresh(ch: Chunk) -> list[tuple[str, bool]]:
@@ -7546,6 +7645,29 @@ def _merged_sentences(ch: Chunk) -> dict:
     cached = _PASSAGE_CHEAP_CACHE.get(ch.chunk_id)
     if cached is not None and _cheap_build:
         return cached
+    # persistent passage cache: assembly is a pure function of the
+    # window chunks' cleaned items; a passage built by any earlier
+    # question/boot is reused (cache-hit grounding rebuilt 12
+    # passages for 9s locally, 2026-12-19)
+    _plibver = None
+    try:
+        from .store import get_passage, library_version
+        _plibver = library_version()
+        _logic = globals().get("_ANSWER_LOGIC_VERSION", 0)
+        _persisted = get_passage(ch.chunk_id, "full", _plibver, _logic)
+        if _persisted is None and _cheap_build:
+            _persisted = get_passage(ch.chunk_id, "cheap", _plibver,
+                                     _logic)
+        if _persisted is not None:
+            if _cheap_build:
+                _PASSAGE_CHEAP_CACHE[ch.chunk_id] = _persisted
+            else:
+                _PASSAGE_CACHE[ch.chunk_id] = _persisted
+            return _persisted
+    except Exception:
+        _plibver = None
+    import time as _time
+    _t_pass0 = _time.perf_counter()
     from .store import get_chunks_range
     idx = ch.chunk_index
     n = _PASSAGE_NEIGHBORS
@@ -8053,14 +8175,41 @@ def _merged_sentences(ch: Chunk) -> dict:
         if len(_PASSAGE_CACHE) > 512:
             _PASSAGE_CACHE.clear()
         _PASSAGE_CACHE[ch.chunk_id] = out
+    # persist only when every window chunk's items are themselves
+    # persisted (a neighbour cleaned under the 20s wall brake must
+    # not freeze a degraded assembly into the persistent cache)
+    if _plibver is not None and _time.perf_counter() - _t_pass0 <= 25.0:
+        try:
+            from .store import get_display_items, put_passage
+            _logic = globals().get("_ANSWER_LOGIC_VERSION", 0)
+            _all_persisted = True
+            for _c in _todo:
+                _m = _clean_mode_for(_c.chunk_id)
+                if get_display_items(_c.chunk_id, _m, _plibver,
+                                     _logic) is None:
+                    # cheap-empty chunks persist under full via the
+                    # _passage_items fallback; accept either mode
+                    if get_display_items(_c.chunk_id, "full", _plibver,
+                                         _logic) is None:
+                        _all_persisted = False
+                        break
+            if _all_persisted:
+                put_passage(ch.chunk_id,
+                            "cheap" if _cheap_build else "full",
+                            _plibver, _logic, out)
+        except Exception:
+            pass
     return out
 
 
+@lru_cache(maxsize=512)
 def _validate_display_text(text: str) -> str:
     """Final reader-view validation of an assembled display text:
     split it as the reader's splitter will, repair or drop every
     defective piece, and repeat until stable — item-level gates
-    cannot see defects that only appear when items join."""
+    cannot see defects that only appear when items join.
+    Memoized: validation is deterministic per text+library, and
+    grounding + web rendering validate the same passages."""
     for _ in range(3):
         pieces = []
         changed = False
@@ -8517,7 +8666,13 @@ _RETRIEVAL_SEM = _threading.Semaphore(1)
 # extractive answers draw on the cleaned cited sentences; chunks
 # with no readable sentence are gated out before generation;
 # source footnote brackets no longer read as citations.
-_ANSWER_LOGIC_VERSION = 107
+# v108: Railway performance/stability fix (2026-12-19) — prebuilt
+# FTS+phrase-table asset, persistent display cache, seek-based
+# token DF (no 200MB vocab dict), per-question deadline with
+# graceful degradation. Answer/display algorithms unchanged;
+# phrase values are exact FTS-derived, so results must match
+# v107 wherever the deadline does not bite.
+_ANSWER_LOGIC_VERSION = 108
 
 def _cache_key(query: str, mode: str) -> str:
     import hashlib
@@ -8671,29 +8826,49 @@ def _ground_citations(query: str, result: dict) -> dict:
     return result
 
 
-def answer_question(query: str, mode: str = "fast") -> dict:
+def answer_question(query: str, mode: str = "fast",
+                    deadline_s: float | None = None) -> dict:
     """Returns {"answer", "hits", "related", "found"}.
     mode='fast': top sources, one concise LLM pass.
     mode='deep': wider retrieval (query expansion + more sources) and a
     two-pass LLM answer (evidence map, then structured composition).
-    Identical repeat questions replay from the answer cache."""
+    Identical repeat questions replay from the answer cache.
+    deadline_s bounds the fresh pipeline's wall clock (default:
+    ANSWER_DEADLINE_S env, else 240s fast / 420s deep); past stage
+    fractions the pipeline degrades instead of wedging the queue."""
     import time as _time
     t0 = _time.perf_counter()
     _clean_budget_reset()
-    cached = _from_cache(query, mode)
-    if cached is not None:
-        cached = _ground_citations(query, cached)
-        print(f"timing mode={mode} cache=hit total={_time.perf_counter() - t0:.2f}s",
-              flush=True)
-        return cached
-    # First cache-miss after boot waits for retrieval warm-up (FTS
-    # build + dummy searches) instead of paying those costs inside
-    # its own search stage; later questions pass straight through.
-    from .retrieval import wait_warm
-    wait_warm()
-    result = _ground_citations(query, _answer_question_fresh(query, mode))
-    _to_cache(query, mode, result)
-    return result
+    if deadline_s is None:
+        try:
+            deadline_s = float(os.getenv("ANSWER_DEADLINE_S", "") or 0) \
+                or (420.0 if mode == "deep" else 240.0)
+        except Exception:
+            deadline_s = 420.0 if mode == "deep" else 240.0
+    _DEADLINE_TLS.start = t0
+    _DEADLINE_TLS.end = t0 + max(30.0, float(deadline_s))
+    _DEGRADED[0] = False
+    try:
+        cached = _from_cache(query, mode)
+        if cached is not None:
+            cached = _ground_citations(query, cached)
+            print(f"timing mode={mode} cache=hit total={_time.perf_counter() - t0:.2f}s",
+                  flush=True)
+            return cached
+        # First cache-miss after boot waits for retrieval warm-up (FTS
+        # build + dummy searches) instead of paying those costs inside
+        # its own search stage; later questions pass straight through.
+        from .retrieval import wait_warm
+        wait_warm()
+        result = _ground_citations(query, _answer_question_fresh(query, mode))
+        if not result.pop("_degraded", False):
+            _to_cache(query, mode, result)
+        else:
+            print("deadline: degraded answer not cached", flush=True)
+        return result
+    finally:
+        _DEADLINE_TLS.start = None
+        _DEADLINE_TLS.end = None
 
 def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     deep = mode == "deep"
@@ -8711,6 +8886,8 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
         stages = " ".join(f"{k}={v:.2f}s" for k, v in _st.items())
         print(f"timing mode={mode} cache=miss {stages} "
               f"total={_time.perf_counter() - _t0:.2f}s", flush=True)
+        if _was_degraded() or _deadline_past(1.0):
+            result = _mark_degraded(result)
         return result
 
     # 1) Understand the question (intent, criteria, key words fa/ar,
@@ -8839,7 +9016,8 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     _had_toc = len(_non_toc) < len(pool)
     if _non_toc:
         pool = _non_toc
-    if not _non_toc or (len(pool) < 3 and _had_toc):
+    if (not _non_toc or (len(pool) < 3 and _had_toc)) \
+            and not _deadline_past(0.5):
         _tw = _time.perf_counter()
         _w = _widen(set(seen))
         _mark("widen", _tw)
@@ -8850,6 +9028,8 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
                                              for syn in _SYNONYMS.get(t, [])})
         elif not _non_toc:
             pool = []
+    elif not _non_toc:
+        pool = []  # deadline: never judge a TOC-only pool
     if not pool:
         return _done({"answer": NOT_FOUND, "hits": [], "related": [],
                       "found": False})
@@ -8877,7 +9057,11 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
             # program). Cost is bounded: it runs only on
             # would-be refusals.
             _tw = _time.perf_counter()
-            _w = _widen(set(seen) | {ch.id for ch, _ in pool})
+            if _deadline_past(0.5):
+                _note_degraded()
+                _w = []
+            else:
+                _w = _widen(set(seen) | {ch.id for ch, _ in pool})
             _mark("widen", _tw)
             if _w:
                 _pool2 = _diversify(_w, limit=36 if deep else 28,
@@ -8902,6 +9086,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
         # foreign-query semantic scores can push the answering
         # chapter below rank 8 (نماز مسافر chapter, 2026-12-16).
         hits = pool[:24 if deep else 12]
+        _twgt = _time.perf_counter()
         if anchors:
             # weight the whole pool BEFORE slicing: slicing first
             # excluded the answering chapter at pool ranks 12-20
@@ -8940,23 +9125,44 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
             # semantic similarity to the question breaks the
             # tie toward the chapter that is actually about it
             try:
-                from .embeddings import sentence_scores as _ss4
                 # a chunk whose opening is off-topic (سرگردانی
                 # opens with دعا, its نماز شب ruling sits later)
-                # must be judged by its best cited sentence,
-                # not its first 600 chars
+                # must be judged by its best sentence, not its
+                # first 600 chars. The chunk's own display
+                # sentences carry that ruling; building the full
+                # merged passage (neighbour cleaning for every
+                # pool chunk) just to score relevance cost ~49s
+                # of a 53s رجعت answer (2026-12-19). Embeddings
+                # for the whole pool run in one batched pass.
+                from .embeddings import embed_texts as _emb4, \
+                    _embed_query as _eq4
                 _sem_of = {}
+                _all_sents: list[str] = []
+                _spans: list[tuple[str, int, int]] = []
                 for ch, _sc in pool:
+                    # deadline: once half the budget is gone, the
+                    # remaining pool chunks clean cheaply (gates
+                    # still apply) instead of running full repair
+                    # searches past the budget (2026-12-19)
+                    if not _FORCE_CHEAP[0] and _deadline_past(0.5):
+                        _FORCE_CHEAP[0] = True
+                        _note_degraded()
+                        print("deadline: weight stage in cheap mode",
+                              flush=True)
                     try:
-                        _m4 = _merged_sentences(ch)
-                        _cs = [s for s, c in zip(
-                            _m4["sentences"], _m4["cited_flags"]) if c] \
-                            or _m4["sentences"][:6]
-                        _sem_of[ch.id] = max(
-                            (float(v) for v in _ss4(query, _cs)),
-                            default=0.0) if _cs else 0.0
+                        _cs = [s for s, _g in _passage_items(ch)][:20]
                     except Exception:
-                        _sem_of[ch.id] = 0.0
+                        _cs = []
+                    _spans.append((ch.id, len(_all_sents),
+                                   len(_all_sents) + len(_cs)))
+                    _all_sents.extend(_cs)
+                if _all_sents:
+                    _vecs = _emb4(_all_sents)
+                    _qv = _eq4(query)
+                    _sims = _vecs @ _qv
+                    for _cid, _a, _b in _spans:
+                        _sem_of[_cid] = float(_sims[_a:_b].max()) \
+                            if _b > _a else 0.0
             except Exception:
                 _sem_of = {}
             hits = sorted(
@@ -8964,6 +9170,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
                 key=lambda x: -(_weighted(x[0])
                                 + 3.0 * _sem_of.get(x[0].id, 0.0)))[
                 :24 if deep else 20]
+        _mark("weight", _twgt)
         # Nearby topics without a judge: pool chunks beyond the answer
         # set that still carry an anchor word.
         hit_ids = {ch.id for ch, _ in hits}
@@ -8989,14 +9196,36 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     # assignment in every process (2026-12-18)
     _FULL_CLEAN_IDS.clear()
     _FULL_CLEAN_IDS.update(ch.chunk_id for ch, _ in hits + related)
+    if _deadline_past(0.6):
+        # deadline degradation: cheap cleaning still applies the
+        # readability gates (never displays scrambled text); it
+        # only skips repair searches
+        _FORCE_CHEAP[0] = True
+        _note_degraded()
+        print("deadline: display stage in cheap mode", flush=True)
     _td = _time.perf_counter()
     _gate = [(ch, sc) for ch, sc in hits + related]
+
+    _dstart = getattr(_DEADLINE_TLS, "start", None)
+    _dend = getattr(_DEADLINE_TLS, "end", None)
+
+    def _gate_one(p):
+        # mid-gate deadline check: flip remaining chunks to
+        # cheap cleaning rather than overrunning the budget
+        _DEADLINE_TLS.start = _dstart
+        _DEADLINE_TLS.end = _dend
+        if not _FORCE_CHEAP[0] and _deadline_past(0.8):
+            _FORCE_CHEAP[0] = True
+            _note_degraded()
+            print("deadline: display gate in cheap mode", flush=True)
+        return _displayable(p[0])
+
     if len(_gate) > 1:
         from concurrent.futures import ThreadPoolExecutor as _TPE2
-        with _TPE2(max_workers=4) as _ex:
-            _ok = list(_ex.map(lambda p: _displayable(p[0]), _gate))
+        with _TPE2(max_workers=2) as _ex:
+            _ok = list(_ex.map(_gate_one, _gate))
     else:
-        _ok = [_displayable(ch) for ch, _ in _gate]
+        _ok = [_gate_one(p) for p in _gate]
     _nh = len(hits)
     hits = [p for p, ok in zip(_gate[:_nh], _ok[:_nh]) if ok]
     related = [p for p, ok in zip(_gate[_nh:], _ok[_nh:]) if ok]
@@ -9024,8 +9253,14 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     _malloc_trim()
     print(f"answer mode={mode} hits={len(hits)} related={len(related)}", flush=True)
     _ta = _time.perf_counter()
-    llm = _llm_answer(query, hits, mode=mode, understanding=understanding,
-                      anchors=anchors) if hits else None
+    if hits and _deadline_past(0.85):
+        print("deadline: skipping LLM answer, extractive fallback",
+              flush=True)
+        _note_degraded()
+        llm = None
+    else:
+        llm = _llm_answer(query, hits, mode=mode, understanding=understanding,
+                          anchors=anchors) if hits else None
     _mark("answer", _ta)
     _malloc_trim()
     if llm:
@@ -9036,8 +9271,10 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     # widen to the judge's related chunks, then quote the best
     # readable evidence sentence. Refusal is only for kept=0 above.
     _ms = 14 if deep else 11
+    _tex = _time.perf_counter()
     text, used = _extractive_answer(query, hits, max_sentences=_ms,
                                     judged=judged is not None)
+    _mark("extract", _tex)
     if not used and related:
         _seen_ids = {ch.id for ch, _ in hits}
         _wider = hits + [(ch, sc) for ch, sc in related if ch.id not in _seen_ids]
