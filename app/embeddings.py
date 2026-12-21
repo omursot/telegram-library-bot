@@ -35,32 +35,146 @@ def _trio_paths() -> tuple[str, str, str]:
 def _model_dir() -> str:
     return os.getenv("EMBED_ONNX_DIR") or os.path.join(os.path.dirname(db_path()), "models", "minilm")
 
+class _UnigramEncoder:
+    """Pure-Python SentencePiece-unigram encoder (Viterbi) over a
+    compact vocab asset (app/unigram_vocab.tsv: id, score, piece for
+    the fa/ar/en-relevant pieces of the XLM-R vocab, original ids).
+
+    The HF tokenizers Unigram held ~150MB of anon memory for its
+    250k-piece trie (measured 2026-12-20: session+tokenizer anon
+    292MB of the 512MB Railway cap; two concurrent fresh answers
+    peaked at 881MB anon and the process kept restarting). This
+    encoder holds ~30MB and reproduces HF ids exactly on 111/112
+    sampled library sentences (the one diff is a garbled TOC line);
+    normalization mirrors SentencePiece: per-char NFKC (no canonical
+    reordering of combining marks), ZWNJ/ZWJ -> space, whitespace
+    collapse, metaspace prefix. embed_texts consumes .ids only."""
+
+    def __init__(self, path: str):
+        self.vocab: dict[str, tuple[int, float]] = {}
+        self.min_score = -20.3647518157959
+        self.maxlen = 0
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("#"):
+                    if "min_score=" in line:
+                        try:
+                            self.min_score = float(
+                                line.split("min_score=")[1].strip())
+                        except Exception:
+                            pass
+                    continue
+                i, s, p = line.rstrip("\n").split("\t")
+                self.vocab[p] = (int(i), float(s))
+                if len(p) > self.maxlen:
+                    self.maxlen = len(p)
+        self.unk_id = 3
+        self.unk_score = self.min_score - 10.0
+
+    def _normalize(self, text: str) -> str:
+        import re as _re
+        import unicodedata as _ud
+        text = "".join(_ud.normalize("NFKC", c) for c in (text or ""))
+        text = text.replace("‌", " ").replace("‍", " ")
+        return _re.sub(r"\s+", " ", text).strip()
+
+    def encode_ids(self, text: str) -> list[int]:
+        text = self._normalize(text)
+        if not text:
+            return [0, 2]
+        s = "▁" + text.replace(" ", "▁")
+        n = len(s)
+        NEG = float("-inf")
+        best_score = [NEG] * (n + 1)
+        best_prev = [-1] * (n + 1)
+        best_pid = [-1] * (n + 1)
+        best_score[0] = 0.0
+        vocab = self.vocab
+        maxlen = self.maxlen
+        for i in range(n):
+            bs = best_score[i]
+            if bs == NEG:
+                continue
+            upper = min(maxlen, n - i)
+            for L in range(1, upper + 1):
+                hit = vocab.get(s[i:i + L])
+                if hit is not None:
+                    ns = bs + hit[1]
+                    if ns > best_score[i + L]:
+                        best_score[i + L] = ns
+                        best_prev[i + L] = i
+                        best_pid[i + L] = hit[0]
+            ns = bs + self.unk_score
+            if ns > best_score[i + 1]:
+                best_score[i + 1] = ns
+                best_prev[i + 1] = i
+                best_pid[i + 1] = self.unk_id
+        ids = []
+        pos = n
+        while pos > 0:
+            pid = best_pid[pos]
+            if pid < 0:
+                break
+            ids.append(pid)
+            pos = best_prev[pos]
+        ids.reverse()
+        merged = []
+        for x in ids:
+            if x == self.unk_id and merged and merged[-1] == self.unk_id:
+                continue
+            merged.append(x)
+        return [0] + merged[:254] + [2]
+
+    def encode_batch(self, texts: list[str]):
+        # encode_texts-compatible shim: returns objects with .ids,
+        # .attention_mask, .type_ids like HF encodings
+        class _Enc:
+            __slots__ = ("ids", "attention_mask", "type_ids")
+        all_ids = [self.encode_ids(t) for t in texts]
+        width = max((len(x) for x in all_ids), default=0)
+        out = []
+        for ids in all_ids:
+            e = _Enc()
+            e.ids = ids + [1] * (width - len(ids))
+            e.attention_mask = [1] * len(ids) + [0] * (width - len(ids))
+            e.type_ids = [0] * width
+            out.append(e)
+        return out
+
 def _get_session():
     global _session, _tokenizer
     if _session is None:
         import onnxruntime as ort
-        from tokenizers import Tokenizer
         d = _model_dir()
         opts = ort.SessionOptions()
         # Railway Free is 1 vCPU / 512MB: many ORT threads only add stack
         # and arena memory. Cap threads and disable the memory arena /
         # pattern caching, which otherwise retain hundreds of MB.
-        opts.intra_op_num_threads = max(1, min(2, os.cpu_count() or 2))
+        # BASIC graph optimization + no weight prepacking measured
+        # ~11MB lighter with outputs identical to 1e-6 (2026-12-20).
+        opts.intra_op_num_threads = 1
         opts.inter_op_num_threads = 1
         opts.enable_cpu_mem_arena = False
         opts.enable_mem_pattern = False
+        opts.graph_optimization_level = \
+            ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        opts.add_session_config_entry("session.disable_prepacking", "1")
         _session = ort.InferenceSession(os.path.join(d, "onnx", "model_quantized.onnx"),
                                         sess_options=opts, providers=["CPUExecutionProvider"])
-        # tokenizer-pruned.json: same id space/scores as tokenizer.json but
-        # pieces from scripts this library never uses (CJK, Devanagari...)
-        # replaced by placeholders; tokenization of fa/ar/en text is
-        # identical and load memory drops by ~120MB.
-        tok_path = os.path.join(d, "tokenizer-pruned.json")
-        if not os.path.exists(tok_path):
-            tok_path = os.path.join(d, "tokenizer.json")
-        _tokenizer = Tokenizer.from_file(tok_path)
-        _tokenizer.enable_truncation(max_length=256)
-        _tokenizer.enable_padding(pad_id=1, pad_token="[PAD]")
+        _vocab_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "unigram_vocab.tsv")
+        if os.path.exists(_vocab_path):
+            _tokenizer = _UnigramEncoder(_vocab_path)
+        else:
+            # Fallback (asset missing): HF tokenizers, ~150MB anon —
+            # correct but heavy; the asset ships beside this module.
+            from tokenizers import Tokenizer
+            tok_path = os.path.join(d, "tokenizer-pruned.json")
+            if not os.path.exists(tok_path):
+                tok_path = os.path.join(d, "tokenizer.json")
+            _tokenizer = Tokenizer.from_file(tok_path)
+            _tokenizer.enable_truncation(max_length=256)
+            _tokenizer.enable_padding(pad_id=1, pad_token="[PAD]")
     return _session, _tokenizer
 
 def embed_texts(texts: list[str]) -> np.ndarray:

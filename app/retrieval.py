@@ -248,11 +248,11 @@ def _fts_conn() -> sqlite3.Connection | None:
     try:
         conn = sqlite3.connect(_fts_path())
         conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA cache_size=-8000")
-        # 64MB mmap window (was 256MB): touched mmap pages count
-        # toward RSS on the 512MB host; the OS page cache still
-        # serves hot pages without the large mapping
-        conn.execute("PRAGMA mmap_size=67108864")
+        conn.execute("PRAGMA cache_size=-2000")
+        # 16MB mmap window (v109, was 64MB): touched mmap pages
+        # count toward RSS on the 512MB host; the OS page cache
+        # still serves hot pages without the large mapping
+        conn.execute("PRAGMA mmap_size=16777216")
         if _fts_schema_gen != _fts_generation:
             row = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'").fetchone()

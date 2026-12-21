@@ -19,20 +19,20 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .answer import (NOT_FOUND, _chunk_lang, _cite_label, _evidence_quote,
-                     answer_question, display_clean, merged_passage,
-                     translate_passages)
-from .store import get_chunk, log_qa
+                     _release_memory, answer_question, display_clean,
+                     merged_passage, translate_passages)
+from .store import (create_job, get_chunk, get_job, job_finish,
+                    job_start, log_qa, requeue_unfinished_jobs)
 
 app = FastAPI(title="Library Q&A", docs_url=None, redoc_url=None)
 
 _WEB_DIR = os.path.join(os.path.dirname(__file__), "..", "web")
-# Two concurrent jobs: most of a job's life is waiting on LLM calls,
-# and answer.py bounds the memory-heavy retrieval phase separately.
-# On Railway's 1 vCPU a third CPU-bound job only thrashes the other
-# two (2026-12-19: three heavy jobs wedged the queue for an hour).
-_executor = ThreadPoolExecutor(max_workers=2)
-_jobs: dict[str, dict] = {}
-_jobs_lock = threading.Lock()
+# One job at a time (v109, 2026-12-20): two concurrent fresh builds
+# plus their passage builds pushed anon memory to ~880MB on the
+# 512MB host and the process restarted mid-answer, losing jobs.
+# Jobs persist in SQLite (store.web_jobs): a restart requeues the
+# unfinished ones instead of dropping the visitor's question.
+_executor = ThreadPoolExecutor(max_workers=1)
 _hits_by_ip: dict[str, deque] = defaultdict(deque)
 _deep_by_ip: dict[str, deque] = defaultdict(deque)
 _RATE_WINDOW = 3600
@@ -79,9 +79,7 @@ def _job_deadline_s(mode: str) -> float:
 
 
 def _run_job(job_id: str, question: str, mode: str):
-    with _jobs_lock:
-        _jobs[job_id]["status"] = "running"
-        _jobs[job_id]["started"] = time.time()
+    job_start(job_id)
     try:
         import time as _time
         _tj0 = _time.perf_counter()
@@ -100,19 +98,12 @@ def _run_job(job_id: str, question: str, mode: str):
                         and not _is_title_toc_chunk(ch)]
         _tt0 = _time.perf_counter()
         _all_hits = hits + related_hits
-        if len(_all_hits) > 1:
-            from concurrent.futures import ThreadPoolExecutor as _TPE
-            with _TPE(max_workers=2) as _ex:
-                _built = list(_ex.map(
-                    lambda p: merged_passage(
-                        p[0], _evidence_quote(question, p[0])),
-                    _all_hits))
-            passages = {ch.chunk_id: p
-                        for (ch, _), p in zip(_all_hits, _built)}
-        else:
-            passages = {ch.chunk_id: merged_passage(
-                ch, _evidence_quote(question, ch))
-                for ch, _ in _all_hits}
+        # Sequential passage builds (v109): two parallel builds
+        # doubled per-job buffers on the 512MB host; passages are
+        # persisted in the passage cache, so repeats stay fast.
+        passages = {ch.chunk_id: merged_passage(
+            ch, _evidence_quote(question, ch))
+            for ch, _ in _all_hits}
         translations = translate_passages(
             [(ch, passages[ch.chunk_id]) for ch, _ in hits + related_hits])
         print(f"timing job={job_id[:8]} mode={mode} answer={_t_ans:.2f}s "
@@ -144,14 +135,14 @@ def _run_job(job_id: str, question: str, mode: str):
             log_qa(0, question, body, [ch.chunk_id for ch, _ in hits])
         except Exception:
             pass
-        with _jobs_lock:
-            _jobs[job_id].update(status="done", answer=body, sources=sources,
-                                 related=related, found=result.get("found", bool(hits)))
+        job_finish(job_id, result={
+            "answer": body, "sources": sources, "related": related,
+            "found": result.get("found", bool(hits))})
     except Exception as e:
         print(f"web job failed: {e}", flush=True)
-        with _jobs_lock:
-            _jobs[job_id].update(status="error",
-                                 error="در پردازش سؤال خطایی پیش آمد؛ کمی بعد دوباره تلاش کن.")
+        job_finish(job_id, error="در پردازش سؤال خطایی پیش آمد؛ کمی بعد دوباره تلاش کن.")
+    finally:
+        _release_memory()
 
 
 def _warm_up():
@@ -172,6 +163,12 @@ def _warm_up():
 @app.on_event("startup")
 def _startup():
     threading.Thread(target=_warm_up, daemon=True).start()
+    # Restart resilience: questions a dead process left queued or
+    # running are requeued (attempts capped in the store), so a
+    # restart delays an answer instead of losing it.
+    for _jid, _q, _m in requeue_unfinished_jobs():
+        print(f"requeue job {_jid[:8]} after restart", flush=True)
+        _executor.submit(_run_job, _jid, _q, _m)
 
 @app.get("/")
 def index():
@@ -236,36 +233,30 @@ def ask(payload: AskIn, request: Request, x_access_code: str = Header(default=""
     if not _rate_ok(_client_ip(request), mode):
         raise HTTPException(status_code=429, detail="تعداد سؤال‌ها در این ساعت زیاد شده؛ کمی بعد دوباره تلاش کن.")
     job_id = uuid.uuid4().hex
-    with _jobs_lock:
-        # keep the job table small
-        if len(_jobs) > 200:
-            for old in list(_jobs)[:100]:
-                _jobs.pop(old, None)
-        _jobs[job_id] = {"status": "queued", "mode": mode, "created": time.time()}
+    create_job(job_id, question, mode)
     _executor.submit(_run_job, job_id, question, mode)
     return {"job_id": job_id, "mode": mode}
 
 
 @app.get("/api/job/{job_id}")
 def job(job_id: str):
-    with _jobs_lock:
-        j = _jobs.get(job_id)
-        if not j:
-            # The process restarted and the job is gone: say so in
-            # the shape the UI understands instead of a bare 404
-            # the poller would spin on until its own timeout.
-            return {"status": "error",
-                    "error": "برنامه از نو راه افتاده و این سؤال گم شده؛ دوباره بپرس."}
-        # Watchdog: a job running far past its deadline is wedged;
-        # report it as failed so the user can re-ask instead of
-        # watching a spinner forever. If the worker later finishes,
-        # its result overwrites this error.
-        if j.get("status") == "running" and j.get("started"):
-            limit = _job_deadline_s(j.get("mode", "fast")) + 180
-            if time.time() - j["started"] > limit:
-                j["status"] = "error"
-                j["error"] = "پاسخ این سؤال بیش از حد طول کشید؛ دوباره بپرس."
-        return dict(j)
+    j = get_job(job_id)
+    if not j:
+        # Unknown id (never existed, or pruned after 7 days): say
+        # so in the shape the UI understands instead of a bare 404
+        # the poller would spin on until its own timeout.
+        return {"status": "error",
+                "error": "این سؤال پیدا نشد؛ دوباره بپرس."}
+    # Watchdog: a job running far past its deadline is wedged;
+    # report it as failed so the user can re-ask instead of
+    # watching a spinner forever. If the worker later finishes,
+    # its stored result overwrites this error.
+    if j.get("status") == "running" and j.get("started"):
+        limit = _job_deadline_s(j.get("mode", "fast")) + 180
+        if time.time() - j["started"] > limit:
+            job_finish(job_id, error="پاسخ این سؤال بیش از حد طول کشید؛ دوباره بپرس.")
+            j = get_job(job_id) or j
+    return j
 
 
 @app.get("/api/chunk/{chunk_id}")

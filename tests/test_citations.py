@@ -59,7 +59,9 @@ def main():
         uri="https://ahmedalhasan.org/fa/Library/BookContent/38",
         section="پرسش 160: آیه‌ی «إِنَّا عَرَضْنَا الْأَمَانَةَ عَلَى "
                 "السَّمَاوَاتِ وَالْأَرْضِ وَالْجِبَالِ»"))
-    assert "کتاب «متشابهات (جلد 4)»" in label, label
+    # v109: the site's Latin-digit volume becomes the Persian word
+    # form (owner rule: one numbering style, Persian digits/words)
+    assert "کتاب «متشابهات (جلد چهارم)»" in label, label
     assert "پرسش ۱۶۰" in label, label
 
     # one numbering style everywhere (owner rule): Persian digits, shown

@@ -37,8 +37,11 @@ def _conn():
     # Read-heavy workload: a modest page cache + mmap (file-backed,
     # evictable under the memory cap) makes scattered chunk fetches
     # much cheaper on slow volume storage.
-    c.execute("PRAGMA cache_size=-4000")
-    c.execute("PRAGMA mmap_size=33554432")
+    # v109: smaller page cache/mmap — several connections at the
+    # old sizes held tens of MB of the 512MB budget (2026-12-20
+    # restart loop); the OS page cache still serves hot pages.
+    c.execute("PRAGMA cache_size=-2000")
+    c.execute("PRAGMA mmap_size=8388608")
     return c
 
 def _db_sig() -> tuple:
@@ -463,6 +466,109 @@ def put_display_items(chunk_id: str, mode: str, libver: str,
             c.commit()
     except Exception:
         pass
+
+# --- web jobs (persisted so a process restart cannot lose a question) ---
+# v109 (2026-12-20): jobs used to live in an in-memory dict; every
+# Railway restart mid-build turned the visitor's question into
+# «برنامه از نو راه افتاده و این سؤال گم شده». Jobs now persist in
+# SQLite: on startup, unfinished jobs are requeued (attempts capped)
+# and finished results keep polling from the DB.
+_JOBS_DDL = ("CREATE TABLE IF NOT EXISTS web_jobs("
+             "job_id TEXT PRIMARY KEY, question TEXT, mode TEXT,"
+             " status TEXT, result TEXT, error TEXT,"
+             " created REAL, started REAL, finished REAL,"
+             " attempts INTEGER)")
+
+def _jobs_conn():
+    c = _conn()
+    c.execute(_JOBS_DDL)
+    return c
+
+def create_job(job_id: str, question: str, mode: str) -> None:
+    import time as _t
+    with _jobs_conn() as c:
+        c.execute("INSERT OR REPLACE INTO web_jobs(job_id, question,"
+                  " mode, status, result, error, created, started,"
+                  " finished, attempts) VALUES (?,?,?,'queued',"
+                  " NULL, NULL, ?, NULL, NULL, 0)",
+                  (job_id, question, mode, _t.time()))
+        c.commit()
+
+def job_start(job_id: str) -> None:
+    import time as _t
+    with _jobs_conn() as c:
+        c.execute("UPDATE web_jobs SET status='running', started=?,"
+                  " attempts=attempts+1 WHERE job_id=?",
+                  (_t.time(), job_id))
+        c.commit()
+
+def job_finish(job_id: str, result: dict | None = None,
+               error: str | None = None) -> None:
+    import time as _t
+    with _jobs_conn() as c:
+        if error is not None:
+            c.execute("UPDATE web_jobs SET status='error', error=?,"
+                      " finished=? WHERE job_id=?",
+                      (error, _t.time(), job_id))
+        else:
+            c.execute("UPDATE web_jobs SET status='done', result=?,"
+                      " error=NULL, finished=? WHERE job_id=?",
+                      (json.dumps(result or {}, ensure_ascii=False),
+                       _t.time(), job_id))
+        c.commit()
+
+def get_job(job_id: str) -> dict | None:
+    try:
+        with _jobs_conn() as c:
+            row = c.execute("SELECT * FROM web_jobs WHERE job_id=?",
+                            (job_id,)).fetchone()
+    except Exception:
+        return None
+    if not row:
+        return None
+    out = {"status": row["status"], "mode": row["mode"],
+           "created": row["created"], "started": row["started"],
+           "finished": row["finished"], "attempts": row["attempts"]}
+    if row["status"] == "done" and row["result"]:
+        try:
+            out.update(json.loads(row["result"]))
+        except Exception:
+            pass
+    if row["error"]:
+        out["error"] = row["error"]
+    return out
+
+def requeue_unfinished_jobs(max_attempts: int = 3) -> list[tuple]:
+    """Jobs left queued/running by a dead process: requeue them
+    (returned as (job_id, question, mode)); jobs that already used
+    their attempts are failed with a re-ask message. Also prunes
+    finished jobs older than 7 days."""
+    import time as _t
+    out = []
+    try:
+        with _jobs_conn() as c:
+            rows = c.execute(
+                "SELECT job_id, question, mode, attempts FROM web_jobs"
+                " WHERE status IN ('queued','running')"
+                " ORDER BY created").fetchall()
+            for r in rows:
+                if (r["attempts"] or 0) >= max_attempts:
+                    c.execute(
+                        "UPDATE web_jobs SET status='error', error=?,"
+                        " finished=? WHERE job_id=?",
+                        ("پاسخ این سؤال چند بار نیمه‌کاره ماند؛ دوباره بپرس.",
+                         _t.time(), r["job_id"]))
+                else:
+                    c.execute(
+                        "UPDATE web_jobs SET status='queued',"
+                        " started=NULL WHERE job_id=?", (r["job_id"],))
+                    out.append((r["job_id"], r["question"], r["mode"]))
+            c.execute("DELETE FROM web_jobs WHERE finished IS NOT NULL"
+                      " AND finished < ?", (_t.time() - 7 * 86400,))
+            c.commit()
+    except Exception as e:
+        print(f"job requeue failed: {e}", flush=True)
+    return out
 
 def get_chunks_by_ids(ids: list[str]) -> list[Chunk]:
     """Fetch chunks by id, preserving the order of `ids`; missing ids skipped."""

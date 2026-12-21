@@ -464,7 +464,19 @@ def _cite_label(i: int, ch: Chunk, pages: tuple[int, int] | None = None) -> str:
         bits = [f"مقالۀ «از انکار تا تکفیر» — {_clean_title(ch.title)}"]
     else:
         title = _clean_title(ch.title)
-        bits = [f"کتاب «{title}»" if _is_book(ch) else title]
+        if _is_book(ch):
+            # «متشابهات (جلد 4)» must read «متشابهات (جلد چهارم)»:
+            # extract the volume into the Persian word form instead
+            # of echoing the site's Latin-digit title (2026-12-20)
+            _bl, _bp = _book_display(title)
+            bits = [f"کتاب «{_bl}»" + (f" — {_bp}" if _bp else "")]
+        elif title and (len(title) > 70 or "﴿" in title
+                        or _arabic_dominant(title)):
+            # an article whose title is a verse or a long Arabic
+            # phrase still needs a named source, not a bare quote
+            bits = [f"مقاله «{title}»"]
+        else:
+            bits = [title]
     if ch.author:
         bits.append(ch.author)
     loc = []
@@ -475,11 +487,28 @@ def _cite_label(i: int, ch: Chunk, pages: tuple[int, int] | None = None) -> str:
     sec = _section_display(ch.section, qb)
     if sec and cb and sec in cb[1]:
         sec = ""  # already shown as the chapter label
+    if sec and not qb and not cb:
+        # title==section duplication («حکم خوردن خرچنگ، حکم
+        # خوردن خرچنگ», 2026-12-20): the section repeats the
+        # article title, sometimes with a repeated-heading tail
+        _tk = _sent_key(_clean_title(ch.title))
+        _sk = _sent_key(sec)
+        if _tk and (_sk == _tk or _sk.startswith(_tk)):
+            sec = ""
     if sec:
         loc.append(sec)
     label = " — ".join(bits)
     if loc:
         label += "، " + "، ".join(loc)
+    # Label sanitation (2026-12-20 live defects): Latin/Arabic-Indic
+    # digits inside titles («جلد 1», «پرسش 856» in a section tail)
+    # become Persian digits — one numbering style everywhere — and
+    # broken glyphs (U+FFFD, control chars) never reach the reader.
+    label = label.replace("�", "")
+    label = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", label)
+    label = label.translate(str.maketrans(
+        "0123456789٠١٢٣٤٥٦٧٨٩", "۰۱۲۳۴۵۶۷۸۹۰۱۲۳۴۵۶۷۸۹"))
+    label = re.sub(r"\s+", " ", label).strip()
     if ch.source_type == "url":
         label += f"\n{ch.uri}"
     # One numbering style everywhere (owner rule): Persian digits, shown
@@ -521,7 +550,7 @@ def _evidence_quote(query: str, ch: Chunk, max_chars: int = 400) -> str:
     if _hit is not None:
         return _hit
     out = _evidence_quote_fresh(query, ch, max_chars)
-    if len(_EVIDENCE_QUOTE_CACHE) > 4096:
+    if len(_EVIDENCE_QUOTE_CACHE) > 1024:
         _EVIDENCE_QUOTE_CACHE.clear()
     _EVIDENCE_QUOTE_CACHE[_qk] = out
     return out
@@ -599,6 +628,32 @@ def _evidence_quote_fresh(query: str, ch: Chunk, max_chars: int = 400) -> str:
     if q_text and not _TERMINAL_PUNCT_RE.search(q_text):
         q_text += "."
     return q_text
+
+def _hit_identity(ch: Chunk) -> tuple:
+    """The cited unit a hit represents: its پرسش chapter, else its
+    source+section. Two hits with one identity are one source."""
+    qb = _question_book(ch)
+    if qb:
+        return ("q", qb[0], qb[1])
+    return ("s", ch.source_id, (ch.section or "").strip())
+
+def _dedupe_hits(pairs: list[tuple[Chunk, float]]) -> list[tuple[Chunk, float]]:
+    """Collapse same-identity hits whose passage windows overlap
+    (chunk distance <= 2*_PASSAGE_NEIGHBORS), keeping the first
+    (best-ranked) chunk of each unit. Distant chunks of one long
+    section keep separate citations — their passages differ."""
+    out: list[tuple[Chunk, float]] = []
+    kept_idx: dict[tuple, list[int]] = {}
+    for ch, sc in pairs:
+        key = _hit_identity(ch)
+        idxs = kept_idx.get(key, [])
+        if any(abs(ch.chunk_index - k) <= 2 * _PASSAGE_NEIGHBORS
+               for k in idxs):
+            continue
+        idxs.append(ch.chunk_index)
+        kept_idx[key] = idxs
+        out.append((ch, sc))
+    return out
 
 def format_sources(query: str, hits: list[tuple[Chunk, float]]) -> str:
     lines = ["", "منابع:"]
@@ -1149,16 +1204,25 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                 # word — a passing تهران mention in a travel
                 # text plus fish sentences about هوا do not
                 # answer the weather question (2026-12-18)
-                _forms = {t}
-                if t.endswith("ی"):
-                    _forms.add(t[:-1])
-                _syns_t = _SYNONYMS.get(t, [])
+                def _forms_of(w: str) -> set:
+                    f = {w}
+                    if w.endswith("ی") and len(w) >= 4:
+                        f.add(w[:-1])
+                        f |= set(_SYNONYMS.get(w[:-1], []))
+                    f |= set(_SYNONYMS.get(w, []))
+                    return f
+                _forms = _forms_of(t)
+                _other_forms: set = set()
+                for _w in _key:
+                    if _w != t:
+                        _other_forms |= _forms_of(_w)
                 for s, _, _sc, _ov, _sim in picked:
                     _dt = _dtoks(s)
-                    if (_dt & _forms) or _syn_match(s, _syns_t):
-                        if len(_key & _dt) >= 2 or (
-                                _syn_match(s, _syns_t)
-                                and _key & _dt):
+                    if _dt & _forms:
+                        # co-occurrence: another query word in
+                        # literal or synonym form (ربا beside
+                        # بانک answers «سود بانکی», 2026-12-20)
+                        if (_key & _dt) - {t} or (_dt & _other_forms):
                             return True
                 return False
             _rare_covered = all(_rare_hit(t) for t in _rare_q)
@@ -1362,6 +1426,13 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
     for s, i, _sc, _ov, _sim in picked:
         if s in seen:
             continue
+        # a bare numeral run («۲. ۳. ۴. ۵.») is a table-of-contents
+        # tail, never an answer sentence (live روزه answer ended
+        # with one, 2026-12-20)
+        _alpha_n = len([t for t in s.split()
+                        if any(c.isalpha() for c in t)])
+        if _alpha_n < 3 and len(re.findall(r"[0-9۰-۹٠-٩]+", s)) >= 2:
+            continue
         if len(uniq) >= 2 and _sim < 0.45 and _ov < 2 \
                 and not ((set(content_tokens(s)) & set(_COND))
                          and any(_token_df(t) <= 5000
@@ -1558,6 +1629,31 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                     _kept_keys.add(_sent_key(_nxt))
                     print("coverage: appended continuation "
                           "sentence", flush=True)
+                # numbered-list completeness: a kept sentence
+                # opening an enumeration («موارد خمس عبارت‌اند
+                # از:») is completed by its numbered items, which
+                # share no query word; append the following list
+                # items (bounded) so the answer never truncates
+                # mid-list (live خمس truncation, 2026-12-20)
+                _list_open = _s.rstrip().endswith((":", "：")) or \
+                    re.match(r"\s*[0-9۰-۹٠-٩]{1,3}\s*[-.)]",
+                             _s) is not None
+                if _list_open:
+                    _j = _pos + 1
+                    _added = 0
+                    while _j < len(_mord) and _added < 6:
+                        _it = _mord[_j]
+                        if re.match(r"\s*[0-9۰-۹٠-٩]{1,3}\s*[-.)]",
+                                    _it) is None:
+                            break
+                        if _sent_key(_it) not in _kept_keys:
+                            uniq.append((_it, _i))
+                            _kept_keys.add(_sent_key(_it))
+                            _added += 1
+                        _j += 1
+                    if _added:
+                        print("coverage: appended list items",
+                              flush=True)
         except Exception as _e:
             print(f"continuation append failed: {_e}",
                   flush=True)
@@ -1614,10 +1710,15 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
         # passage validation may split/merge/repair the
         # sentence so no single passage sentence contains its
         # key, while every word is on the page the citation
-        # points to (2026-12-18 روزه نیت sentence)
+        # points to (2026-12-18 روزه نیت sentence). Coverage
+        # alone is not enough: the question's anchor words the
+        # sentence carries must themselves be on that page
+        # (olive grounding_fail: a زیتون sentence stayed cited
+        # to a passage with no زیتون, 2026-12-20)
         _st = set(content_tokens(_s))
-        return bool(_st) and len(
-            _st & _passage_toks[_j]) / len(_st) >= 0.9
+        if not _st or len(_st & _passage_toks[_j]) / len(_st) < 0.9:
+            return False
+        return _anchors_carried(query, _st, _passage_toks[_j])
 
     _verified = []
     for _s, _i in uniq:
@@ -2031,6 +2132,21 @@ def _sentence_qualifies(query: str, s: str) -> bool:
     # query-side adjective ی matches the base noun too
     q = q | {t[:-1] for t in q if t.endswith("ی") and len(t) >= 4}
     shared = q & toks
+    # adjective/base and synonym coverage (2026-12-20 سود بانکی
+    # false refusal): بانکی (df 13) is covered by بانک in the
+    # sentence, and سود by ربا — the sources answer in base and
+    # synonym wording, so coverage must count those forms or the
+    # rare-word test refuses a genuinely answered question
+    for t in q:
+        if t in shared:
+            continue
+        _forms = set()
+        if t.endswith("ی") and len(t) >= 4:
+            _forms.add(t[:-1])
+            _forms |= set(_SYNONYMS.get(t[:-1], []))
+        _forms |= set(_SYNONYMS.get(t, []))
+        if _forms & toks:
+            shared.add(t)
     # a ZWNJ compound (بیت‌کوین) matches only whole: بیت alone
     # (بیت المال) is not the compound
     for parts in compound_parts(query):
@@ -2218,6 +2334,10 @@ def _judge_pool(query: str, understanding: dict | None,
         # keyword-dense opening; a chunk with no sentence sharing
         # the question's topical words (and no cross-lingual
         # evidence quote) is demoted to related, never cited.
+        # Kept chunks are the answer's evidence from here on: mark
+        # them full-clean so deadline cheapening cannot drop their
+        # ruling sentences before the completeness guarantees run.
+        _FULL_CLEAN_IDS.update(ch.chunk_id for ch, _ in kept)
         _verified = []
         for _ch, _sc in kept:
             if _has_evidence_sentence(query, _ch, anchors):
@@ -2407,6 +2527,22 @@ def _synonym_expansions(query: str) -> list[str]:
             uniq.append(e)
     return uniq[:8]
 
+
+def _anchors_carried(query: str, sent_toks: set,
+                     passage_toks: set) -> bool:
+    """Every query anchor word the sentence carries must appear
+    (in literal, base or synonym form) in the cited passage: a
+    citation whose page lacks the very topic word the sentence
+    asserts is not grounding, however high the token coverage."""
+    for a in _anchor_tokens(query) & sent_toks:
+        forms = {a}
+        if a.endswith("ی") and len(a) >= 4:
+            forms.add(a[:-1])
+            forms |= set(_SYNONYMS.get(a[:-1], []))
+        forms |= set(_SYNONYMS.get(a, []))
+        if not (forms & passage_toks):
+            return False
+    return True
 
 def _anchor_tokens(query: str) -> set:
     from .normalize import topical_tokens
@@ -3006,6 +3142,8 @@ _PASSAGE_CAP = 5200        # chars per source passage
 _PASSAGE_NEIGHBORS = 6     # chunks considered on each side
 _PASSAGE_CACHE: dict[str, dict] = {}
 _PASSAGE_CHEAP_CACHE: dict[str, dict] = {}
+import threading as _threading_mod
+_PASSAGE_BUILD_LOCK = _threading_mod.Lock()
 _FOCUSED_SENTS_CACHE: dict[str, list] = {}
 
 
@@ -3183,7 +3321,7 @@ _AR_SUFFIX_TOKENS = {"ه", "ها", "هم", "هن", "ك", "كم", "كن", "ي",
                      "نا", "ني"}
 
 
-@lru_cache(maxsize=65536)
+@lru_cache(maxsize=8192)
 def _is_verbish(t: str) -> bool:
     if t in _FA_FINITE_VERBS:
         return True
@@ -4310,8 +4448,31 @@ def _seam_drop_raw(s: str, cheap: bool = False) -> bool:
     hard = _word_order_hard_signals(s)
     # cheap mode (global cleaning budget spent): impossible-bigram
     # and n-gram checks cost one FTS query per n-gram — skip them;
-    # hard seams + glyph damage still guard the display
-    imp, run = (0, 0) if cheap else _impossible_bigrams(s)
+    # hard seams + glyph damage still guard the display. Exception:
+    # Arabic-dominant sentences keep a capped bigram/trigram check
+    # even in cheap mode — word-reversed Arabic («السالم عليهما
+    # الحسين بن علي له فقال…») displayed live through the cheap
+    # path while every other gate passed it (2026-12-20). Phrase
+    # DF is an indexed seek now, so the capped check is cheap.
+    if cheap and _arabic_dominant(s):
+        _atoks = [t for t in (_clean_tok(x) for x in (s or "").split())
+                  if t and t.replace("‌", "").isalpha()]
+        _bg = _atoks[:17]
+        imp = sum(1 for a, b in zip(_bg, _bg[1:])
+                  if _phrase_df_upto(a + " " + b, 1) == 0)
+        run = 0
+        _nb_c = max(len(_bg) - 1, 1)
+        if imp >= 3 and imp / _nb_c >= 0.25:
+            return True
+        if imp >= 2 and len(_atoks) >= 8:
+            _tg = _atoks[:14]
+            _z = sum(1 for a, b, c in zip(_tg, _tg[1:], _tg[2:])
+                     if _phrase_df_upto(a + " " + b + " " + c, 1) == 0)
+            if _z / max(len(_tg) - 2, 1) >= 0.6:
+                return True
+        imp, run = 0, 0
+    else:
+        imp, run = (0, 0) if cheap else _impossible_bigrams(s)
     glyph = _glyph_damage_count(s)
     # impossible-bigram density, not raw count: long logical
     # sentences accumulate rare-but-valid name/number bigrams
@@ -4346,6 +4507,23 @@ def _seam_drop_raw(s: str, cheap: bool = False) -> bool:
         ng = _ngram_avg(s)
         if ng is not None and ng < 2.0 and imp >= 2:
             return True
+    # Column-interleave scramble («عرضه کردن فقط به خدای به کردن
+    # عرضه و خدا کتاب به کردن عرضه…», olive answer 2026-12-20):
+    # bigrams stay valid and the sentence's own trigrams exist in
+    # the library (it IS library text), but a rare trigram repeats
+    # inside the sentence and most trigrams occur nowhere else.
+    # Clean rare-topic sentences share the second trait, not the
+    # repetition.
+    if not cheap and len(_toks) >= 12:
+        _tri = [a + " " + b + " " + c
+                for a, b, c in zip(_toks, _toks[1:], _toks[2:])]
+        _rep = any(_tri.count(t) >= 2
+                   and _phrase_df_upto(t, 3) <= 2 for t in set(_tri))
+        if _rep:
+            _z1 = sum(1 for t in _tri
+                      if _phrase_df_upto(t, 2) <= 1)
+            if _z1 / max(len(_tri), 1) >= 0.25:
+                return True
     return False
 
 _DF_CACHE: dict[str, int] = {}
@@ -4370,7 +4548,7 @@ def _unknown_share(alpha_toks: list[str]) -> float:
         return 0.0
 
 @lru_cache(maxsize=8192)
-@lru_cache(maxsize=65536)
+@lru_cache(maxsize=8192)
 def _clean_tok(t: str) -> str:
     import unicodedata as _ud
     t = _ud.normalize("NFKC", t).replace("ـ", "")
@@ -4535,7 +4713,7 @@ def _vocab_df() -> dict[str, int] | None:
     return None
 
 
-@lru_cache(maxsize=65536)
+@lru_cache(maxsize=8192)
 def _norm_cached(s: str) -> str:
     from .normalize import normalize as _norm
     return _norm(s)
@@ -4544,9 +4722,12 @@ def _norm_cached(s: str) -> str:
 def _df_cache_put(cache: dict, key, value) -> None:
     """Bounded cache insert: evict the oldest quarter instead of
     clearing everything (clear-at-limit thrashed under repair-
-    variant scoring, 2026-12-18)."""
-    if len(cache) >= 262144:
-        for _k in list(cache)[:65536]:
+    variant scoring, 2026-12-18). Cap 32768 (was 262144): several
+    DF caches at the old cap held tens of MB anon on the 512MB
+    host (2026-12-20 restart loop); DF values are exact seeks,
+    eviction only costs a re-seek."""
+    if len(cache) >= 32768:
+        for _k in list(cache)[:8192]:
             cache.pop(_k, None)
     cache[key] = value
 
@@ -4559,10 +4740,12 @@ def _token_df(t: str) -> int:
         return raw
     try:
         if not _lib_big():
+            _DF_TRANSIENT[0] = True
             return 10 ** 9
         from .retrieval import fts_conn_ready
         conn = fts_conn_ready()
         if conn is None:
+            _DF_TRANSIENT[0] = True
             return 10 ** 9
         # chunks_fts_vocab is created once by _fts_conn; running the
         # DDL on every token lookup serialized concurrent questions
@@ -4584,6 +4767,7 @@ def _token_df(t: str) -> int:
         _df_cache_put(_TOKEN_DF_RAW, t, out)
         return out
     except Exception:
+        _DF_TRANSIENT[0] = True
         return 10 ** 9
 
 def _vocab_df_many(terms: list[str]) -> dict[str, int]:
@@ -4770,6 +4954,18 @@ def _word_order_hard_signals_raw(s: str) -> int:
             "خواهد", "نخواهد", "بشکند", "بخواند", "بگیرد", "بدهد")
            for a, b in zip(alpha, alpha[1:])):
         sig += 1
+    # Persian object marker را never follows a preposition, and
+    # the plural ها never precedes its demonstrative («از را ها
+    # آن» for «از آن‌ها», olive answer 2026-12-20): extraction
+    # word-order scrambles that bigram DF cannot see because the
+    # scrambled chunks themselves pollute the DF table
+    if any(a in ("از", "به", "در", "با", "بر", "برای", "تا",
+                 "بدون", "جز", "غیر") and b == "را"
+           for a, b in zip(alpha, alpha[1:])):
+        sig += 1
+    if any(a == "ها" and b in ("آن", "این", "آنان", "اینان")
+           for a, b in zip(alpha, alpha[1:])):
+        sig += 1
     def _ar_verb3(t: str) -> bool:
         return _ar_verb_shape(t)
     if any(a == b and a in ("عن", "في", "على", "إلى", "من", "لدى")
@@ -4855,14 +5051,16 @@ def _phrase_df(phrase: str) -> int:
             return _tv
     except Exception:
         pass
-    for _attempt in range(5):
+    for _attempt in range(25):
         try:
             if not _lib_big():
+                _DF_TRANSIENT[0] = True
                 return 10 ** 9
             from .retrieval import fts_conn_ready
             from .normalize import normalize as _norm
             conn = fts_conn_ready()
             if conn is None:
+                _DF_TRANSIENT[0] = True
                 return 10 ** 9
             val = conn.execute(
                 "SELECT count(*) FROM (SELECT 1 FROM chunks_fts "
@@ -4872,12 +5070,13 @@ def _phrase_df(phrase: str) -> int:
         except Exception:
             val = None
             import time as _time
-            _time.sleep(0.02 * (_attempt + 1))
+            _time.sleep(0.03 * (_attempt + 1))
     if val is None:
         # transient FTS failure (contention during parallel
         # cleaning): never cache it — a cached 0 made glyph/seam
         # scoring nondeterministic across calls (2026-12-17);
         # neutral huge value, like _token_df, and retry next call
+        _DF_TRANSIENT[0] = True
         return 10 ** 9
     _df_cache_put(_PHRASE_DF_CACHE, phrase, val)
     return val
@@ -4916,7 +5115,7 @@ def _phrase_df_upto(phrase: str, cap: int) -> int:
     except Exception:
         pass
     val = None
-    for _attempt in range(5):
+    for _attempt in range(25):
         try:
             if not _lib_big():
                 return cap
@@ -4932,8 +5131,9 @@ def _phrase_df_upto(phrase: str, cap: int) -> int:
         except Exception:
             val = None
             import time as _time
-            _time.sleep(0.02 * (_attempt + 1))
+            _time.sleep(0.03 * (_attempt + 1))
     if val is None:
+        _DF_TRANSIENT[0] = True
         return cap  # transient failure: neutral, never cached
     if val < cap:
         _df_cache_put(_PHRASE_DF_CACHE, phrase, val)  # exact
@@ -4951,16 +5151,41 @@ _NGRAM_CACHE: dict[str, float | None] = {}
 _SCORE_CACHES: dict[str, dict] = {}
 
 
+# Set when a DF lookup falls back to its neutral value (FTS
+# transient failure / not ready): verdicts computed from neutral
+# DFs must not be memoized, or a later recompute under healthy
+# DFs disagrees with the cached verdict (live16 pool failure:
+# a passage item judged readable during assembly, unreadable
+# at check time, 2026-12-20).
+_DF_TRANSIENT = [False]
+_DF_DEPTH = [0]
+
 def _memo(name: str, fn, s: str):
+    # Cap is small (6000, quarter-eviction): at 60000 entries x ~10
+    # caches keyed by full sentence strings, these memos alone held
+    # >100MB anon during fresh builds and fed the 512MB restart
+    # loop (2026-12-20 live measurement: anon peak 881MB). Scores
+    # are pure functions; eviction only costs recompute.
     c = _SCORE_CACHES.get(name)
     if c is None:
         c = _SCORE_CACHES[name] = {}
     v = c.get(s)
     if v is None:
-        if len(c) > 60000:
-            c.clear()
-        v = fn(s)
-        c[s] = v
+        if len(c) >= 6000:
+            for _k in list(c)[:1500]:
+                c.pop(_k, None)
+        # only the outermost memo computation resets the flag:
+        # nested memos must not clear a transient trip recorded
+        # by an inner computation of the same verdict
+        if _DF_DEPTH[0] == 0:
+            _DF_TRANSIENT[0] = False
+        _DF_DEPTH[0] += 1
+        try:
+            v = fn(s)
+        finally:
+            _DF_DEPTH[0] -= 1
+        if not _DF_TRANSIENT[0]:
+            c[s] = v
     return v
 
 
@@ -5024,10 +5249,17 @@ def _is_reversed_text(s: str) -> bool:
 def _ngram_avg(s: str) -> float | None:
     if s in _NGRAM_CACHE:
         return _NGRAM_CACHE[s]
-    val = _ngram_avg_compute(s)
-    if len(_NGRAM_CACHE) > 65536:
-        _NGRAM_CACHE.clear()
-    _NGRAM_CACHE[s] = val
+    if _DF_DEPTH[0] == 0:
+        _DF_TRANSIENT[0] = False
+    _DF_DEPTH[0] += 1
+    try:
+        val = _ngram_avg_compute(s)
+    finally:
+        _DF_DEPTH[0] -= 1
+    if not _DF_TRANSIENT[0]:
+        if len(_NGRAM_CACHE) > 8192:
+            _NGRAM_CACHE.clear()
+        _NGRAM_CACHE[s] = val
     return val
 
 @lru_cache(maxsize=8192)
@@ -5502,7 +5734,7 @@ def _repair_word_order_segments(s: str, _once: bool = False) -> str | None:
                     cands.append(" ".join(rev_head[1:]) + " "
                                  + " ".join(tail))
                 cands.append(" ".join(head) + " "
-                             + " ".join(reversed(tail)))
+                                       + " ".join(reversed(tail)))
             if len(head) >= 6:
                 # truncation: keep the clean head, drop the
                 # scrambled tail («…بشکند یا در اگر البته کند»)
@@ -6624,6 +6856,14 @@ _FORCE_CHEAP = [False]  # deadline degradation: cheap-clean everything
 
 
 def _clean_mode_for(chunk_id: str) -> str:
+    # Quality floor (2026-12-20 live v108): deadline cheap-cleaning
+    # dropped the very sentences completeness guarantees need (the
+    # «صاع» amount sentence vanished from cheap-cleaned hits on the
+    # slow host). The answer's own hits therefore always clean
+    # fully; deadline degradation may only cheapen neighbours and
+    # pool chunks, never the cited evidence itself.
+    if chunk_id in _FULL_CLEAN_IDS:
+        return "full"
     if _FORCE_CHEAP[0]:
         return "cheap"
     if _FULL_CLEAN_IDS and chunk_id not in _FULL_CLEAN_IDS:
@@ -6718,6 +6958,11 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
             .replace("\ufffe", "").replace("\uffff", "") \
             .replace("االله", "الله").replace("هللا", "الله") \
             .replace("با ید", "باید").replace("با \u064aد", "باید")
+        # broken-glyph sanitation: U+FFFD never reaches the reader,
+        # and Urdu-script variant letters that read as broken
+        # glyphs become their Persian letters
+        s = s.replace("\ufffd", "").translate(str.maketrans({
+            "\u06be": "ه", "\u06d2": "ی", "\u06c1": "ه", "\u06c2": "ه"}))
         s = re.sub(r"\s([0-9۰-۹٠-٩]{1,3})\s*\.\s", r" (\1) ", s)
         # a leading footnote parenthetical («( [150] ) قبل از
         # نماز ظهر…») is page furniture, not a citation heading:
@@ -7409,6 +7654,45 @@ def _frag_tok(tok: str) -> str:
     return tok.strip("،.:؛؟!«»()ـ‌").replace("‌", "")
 
 @lru_cache(maxsize=8192)
+def _is_continuation_head(s: str) -> bool:
+    """A passage-opening sentence that is really the continuation
+    of a sentence begun in the previous chunk (2026-12-20 live
+    text audit): a subordinate clause («تا نور در قلب‌ها
+    پرتوافشان شود…»), a conjunction+verb tail («و نیت کند برای
+    یکی از آن دو…»), or a prepositional phrase running into a
+    subjunctive/future verb with no subject of its own («در بین
+    اعضای خانواده‌اش بچرخاند…», «به آخر وقت خواهد بود»). Such a
+    sentence may sit inside a passage (merged with its head), but
+    a displayed text must never OPEN with it: the head cleanup
+    prepends the previous sentence or drops it. Complete
+    PP-headed sentences («در حدیث مفضل روایت شده است…», «در خصوص
+    مسایل مربوط به روزه…») keep their place."""
+    toks = [_frag_tok(t) for t in (s or "").split()]
+    toks = [t for t in toks if t]
+    if len(toks) < 3:
+        return False
+    t0 = toks[0]
+    if t0 in ("تا", "که", "زیرا", "بلکه"):
+        return True
+    if t0 == "و" and _is_verbish(toks[1]):
+        return True
+    if t0 in ("در", "به", "از", "با", "برای", "بر", "تا"):
+        # first verbish token within the opening words
+        for k in range(1, min(7, len(toks))):
+            t = toks[k]
+            if t in _FRAG_COPULA or t in ("شد", "شده", "بود", "است",
+                                          "هستند", "بودند"):
+                return False  # a finite main verb: complete clause
+            tz = t.replace("‌", "")
+            subj = (tz.startswith("ب") and len(tz) >= 4
+                    and (tz.endswith("د") or tz.endswith("ند"))) or \
+                t in ("خواهد", "خواهند", "باشد", "باشند",
+                      "شود", "شوند", "کند", "کنند", "دهد",
+                      "دهند", "گردد", "گردند")
+            if subj or _is_verbish(t):
+                return subj
+    return False
+
 def _is_fragment_head(s: str) -> bool:
     """A sentence that is really the tail of the previous page's last
     sentence: it opens with a one-letter fragment («ی که…», «ر دهند…»),
@@ -7634,6 +7918,17 @@ def _merged_sentences(ch: Chunk) -> dict:
     cached = _PASSAGE_CACHE.get(ch.chunk_id)
     if cached is not None:
         return cached
+    # Display verdicts read phrase/token DF tables; building a
+    # passage while the FTS asset is still loading makes those
+    # verdicts transient-dependent (an item kept during assembly
+    # fails the same gate at check time — live16 pool,
+    # 2026-12-20). Warm first: assembly is a pure function only
+    # once the tables are ready.
+    try:
+        from .retrieval import wait_warm
+        wait_warm()
+    except Exception:
+        pass
     # a passage assembled while the global cleaning budget was
     # spent may lack sentences the cheap gates dropped; it must
     # not poison later full-budget questions (2026-12-18: the
@@ -7666,8 +7961,27 @@ def _merged_sentences(ch: Chunk) -> dict:
             return _persisted
     except Exception:
         _plibver = None
+    # Serialize passage builds: display verdicts read DF tables,
+    # and concurrent builds contending on FTS queries made those
+    # verdicts transient-dependent (an item kept during assembly
+    # failed the same gate at check time — live16 pool,
+    # 2026-12-20). One build at a time keeps verdicts stable;
+    # builds are cache-served after the first.
+    with _PASSAGE_BUILD_LOCK:
+        cached = _PASSAGE_CACHE.get(ch.chunk_id)
+        if cached is not None:
+            return cached
+        cached = _PASSAGE_CHEAP_CACHE.get(ch.chunk_id)
+        if cached is not None and _cheap_build:
+            return cached
+        return _merged_sentences_build(ch, _cheap_build, _plibver)
+
+
+def _merged_sentences_build(ch: Chunk, _cheap_build: bool,
+                            _plibver) -> dict:
     import time as _time
     _t_pass0 = _time.perf_counter()
+    _DF_TRANSIENT[0] = False
     from .store import get_chunks_range
     idx = ch.chunk_index
     n = _PASSAGE_NEIGHBORS
@@ -7951,6 +8265,24 @@ def _merged_sentences(ch: Chunk) -> dict:
             if merged:
                 items[0] = (merged, items[0][1], items[0][2], items[0][3])
                 break
+        if _is_continuation_head(first):
+            # the passage opens mid-sentence: complete it from the
+            # previous chunk's last sentence when that reads clean,
+            # else drop the continuation (never pop the only cited
+            # sentence — evidence preservation wins there)
+            if prev_items:
+                joined = prev_items[-1][0].rstrip() + " " + \
+                    first.lstrip()
+                if _sentence_readable(joined) \
+                        and not _is_fragment_head(joined) \
+                        and not _is_continuation_head(joined):
+                    items[0] = (joined, items[0][1], items[0][2],
+                                items[0][3])
+                    break
+            if items[0][3] and not any(c for _, _, _, c in items[1:]):
+                break
+            items.pop(0)
+            continue
         if _is_fragment_head(first):
             if items[0][3] and not any(c for _, _, _, c in items[1:]):
                 # the only cited sentence: repair it in place
@@ -8034,7 +8366,20 @@ def _merged_sentences(ch: Chunk) -> dict:
     for _s, _o, _g, _c in items:
         _k = _sent_key(_s)
         _drop = False
-        if len(_k) >= 25:
+        # Widened 2026-12-20: exact duplicates of substantial
+        # sentences drop anywhere in the passage (live dups sat
+        # 13-24 sentences apart, beyond the old window+origin
+        # limits); shorter ones still need proximity so legitimately
+        # repeated short rulings survive.
+        if len(_k) >= 40:
+            for _pi in range(len(_deduped)):
+                _p = _deduped[_pi]
+                if _sent_key(_p[0]) == _k:
+                    if _c and not _p[3]:
+                        _deduped[_pi] = (_p[0], _p[1], _p[2], True)
+                    _drop = True
+                    break
+        if not _drop and len(_k) >= 25:
             for _pi in range(max(0, len(_deduped) - 10), len(_deduped)):
                 _p = _deduped[_pi]
                 if _sent_key(_p[0]) == _k and abs(_o - _p[1]) <= 2:
@@ -8045,13 +8390,32 @@ def _merged_sentences(ch: Chunk) -> dict:
         if not _drop:
             _deduped.append((_s, _o, _g, _c))
     items = _deduped
-    while len(items) > 1 and (_is_fragment_head(items[0][0])
-                              or _is_verbless_head_fragment(items[0][0])):
+    # TOC-tail trim (2026-12-20 live: two passages ended in
+    # question-index listings): a trailing sentence that is a
+    # listing, not prose — several numbered-item markers or
+    # پرسش references AND unreadable as a sentence — is trimmed.
+    # Numbered fiqh مسائل are readable prose and stay.
+    while len(items) > 1 and not items[-1][3]:
+        _tail = items[-1][0]
+        _marks = len(re.findall(r"[0-9۰-۹٠-٩]{1,3}\s*[-.)]", _tail))
+        _qrefs = len(re.findall(r"پرسش|سؤال|سوال", _tail))
+        if (_marks >= 3 or _qrefs >= 2) and not _sentence_readable(_tail):
+            items.pop()
+            continue
+        break
+    # never pop a cited head here: head cleanup above already
+    # completed it from the previous chunk when possible, and
+    # dropping evidence would break grounding downstream
+    while len(items) > 1 and not items[0][3] and (
+            _is_fragment_head(items[0][0])
+            or _is_continuation_head(items[0][0])
+            or _is_verbless_head_fragment(items[0][0])):
         items.pop(0)
     # a passage must never open on a fragment («7ا حجة الموعود
     # اليماي (.»): repair the head sentence, or drop it — a chunk
     # left with nothing is excluded by the display gate
     while items and (_is_fragment_head(items[0][0])
+                     or _is_continuation_head(items[0][0])
                      or _is_verbless_head_fragment(items[0][0])):
         _h = items[0][0]
         _fixed = _repair_broken_tokens(_h) or _best_word_order_repair(_h) \
@@ -8141,6 +8505,120 @@ def _merged_sentences(ch: Chunk) -> dict:
             break
         items.pop()
 
+    # Sentence-level final pass (2026-12-20 local re-audit):
+    # overlap joins can glue two sentences into one item, hiding
+    # an adjacent duplicate and a verbless imprint head
+    # («مؤسسۀ آموزش عالی…») from the item-level gates. Expand to
+    # sentences, dedupe and clean the head there, then regroup.
+    if items:
+        _sents: list = []
+        for _s, _o, _g, _c in items:
+            _parts = [p.strip() for p in split_sentences(_s)
+                      if p.strip()]
+            if not _parts:
+                _parts = [_s]
+            for _pi, _p in enumerate(_parts):
+                _sents.append((_p, _o, _g and _pi == 0, _c))
+        _kept_s: list = []
+        for _p, _o, _g, _c in _sents:
+            _k = _sent_key(_p)
+            _dup_at = None
+            if len(_k) >= 40:
+                for _qi, _qp in enumerate(_kept_s):
+                    if _sent_key(_qp[0]) == _k:
+                        _dup_at = _qi
+                        break
+            if _dup_at is None and len(_k) >= 25:
+                for _qi in range(max(0, len(_kept_s) - 10),
+                                 len(_kept_s)):
+                    if _sent_key(_kept_s[_qi][0]) == _k:
+                        _dup_at = _qi
+                        break
+            if _dup_at is not None:
+                if _c and not _kept_s[_dup_at][3]:
+                    _q0 = _kept_s[_dup_at]
+                    _kept_s[_dup_at] = (_q0[0], _q0[1], _q0[2], True)
+                continue
+            _kept_s.append((_p, _o, _g, _c))
+
+        def _imprint_head(_p: str) -> bool:
+            if not any(w in _p for w in ("مؤسسه", "موسسه",
+                                         "انتشارات", "چاپخانه",
+                                         "ناشر", "چاپ ")):
+                return False
+            return not any(_is_verbish(t) for t in _p.split())
+
+        while len(_kept_s) > 1:
+            _h = _kept_s[0]
+            if not (_is_fragment_head(_h[0])
+                    or _is_continuation_head(_h[0])
+                    or _is_verbless_head_fragment(_h[0])
+                    or _imprint_head(_h[0])):
+                break
+            if _h[3] and not any(c for _, _, _, c in _kept_s[1:]):
+                break  # only cited sentence: evidence wins
+            _kept_s.pop(0)
+        _regrouped: list = []
+        for _p, _o, _g, _c in _kept_s:
+            if _regrouped and _regrouped[-1][1] == _o \
+                    and _regrouped[-1][3] == _c and not _g:
+                _r0 = _regrouped[-1]
+                _joined = _r0[0] + " " + _p
+                # a regrouped multi-sentence item must itself
+                # pass the readability gate (joining can create
+                # a composite the item gates never judged —
+                # live16 pool failure, 2026-12-20); otherwise
+                # keep the sentences as separate items
+                if _sentence_readable(_joined) \
+                        and not _seam_drop(_joined) \
+                        and _glyph_damage_count(_joined) == 0 \
+                        and not _is_furniture_sentence(_joined) \
+                        and not _is_footer_junk(_joined) \
+                        and not _is_sentence_junk(_joined):
+                    _regrouped[-1] = (_joined, _o, _r0[2], _c)
+                    continue
+            _regrouped.append((_p, _o, _g, _c))
+        # Final item validation: regrouping joins sentences whose
+        # composite can fail the readability gate even when each
+        # incremental join passed (seam signals accumulate across
+        # Q&A boundaries, and verdicts computed before the phrase
+        # tables warmed can differ — live16 pool, 2026-12-20).
+        # Split any failing item back into its clean sentences.
+        _final_items: list = []
+        for _p, _o, _g, _c in _regrouped:
+            _ok_item = False
+            for _round in range(3):
+                _DF_TRANSIENT[0] = False
+                _ok_item = _sentence_readable(_p) \
+                    and not _seam_drop(_p) \
+                    and _glyph_damage_count(_p) == 0 \
+                    and not _is_furniture_sentence(_p) \
+                    and not _is_footer_junk(_p) \
+                    and not _is_sentence_junk(_p)
+                if not _DF_TRANSIENT[0]:
+                    break
+                # verdict computed under transient DF fallbacks:
+                # recompute now that the first pass warmed the
+                # DF caches
+            if _ok_item:
+                _final_items.append((_p, _o, _g, _c))
+                continue
+            _subs = [x.strip() for x in split_sentences(_p)
+                     if x.strip()]
+            _kept_subs = [x for x in _subs
+                          if _sentence_readable(x)
+                          and not _seam_drop(x)
+                          and _glyph_damage_count(x) == 0
+                          and not _is_furniture_sentence(x)
+                          and not _is_footer_junk(x)
+                          and not _is_sentence_junk(x)]
+            if not _kept_subs and _c:
+                _kept_subs = _subs[:1]  # cited evidence wins
+            for _si, _x in enumerate(_kept_subs):
+                _final_items.append(
+                    (_x, _o, _g or _si > 0, _c))
+        items = _final_items
+
     # evidence-flag invariant: a passage built around a cited
     # chunk must still carry one of that chunk's sentences flagged
     # (assembly merges/drops transfer the flag, but a fuller twin
@@ -8178,7 +8656,12 @@ def _merged_sentences(ch: Chunk) -> dict:
     # persist only when every window chunk's items are themselves
     # persisted (a neighbour cleaned under the 20s wall brake must
     # not freeze a degraded assembly into the persistent cache)
-    if _plibver is not None and _time.perf_counter() - _t_pass0 <= 25.0:
+    # never persist a passage whose verdicts were computed under
+    # transient DF fallbacks: it would poison every later check
+    # with a sentence set healthy verdicts reject (live16 pool
+    # flakiness, 2026-12-20)
+    if _plibver is not None and not _DF_TRANSIENT[0] \
+            and _time.perf_counter() - _t_pass0 <= 25.0:
         try:
             from .store import get_display_items, put_passage
             _logic = globals().get("_ANSWER_LOGIC_VERSION", 0)
@@ -8224,7 +8707,8 @@ def _validate_display_text(text: str) -> str:
             _fixed, _ = _clean_display_pieces(_p)
             if _fixed and _display_pieces_clean(_fixed):
                 pieces.append(_fixed)
-        while len(pieces) > 1 and _is_fragment_head(pieces[0]):
+        while len(pieces) > 1 and (_is_fragment_head(pieces[0])
+                                   or _is_continuation_head(pieces[0])):
             pieces.pop(0)
             changed = True
         new_text = " ".join(pieces)
@@ -8626,6 +9110,26 @@ import threading as _threading
 # their LLM waits, which is where most of the time goes.
 _RETRIEVAL_SEM = _threading.Semaphore(1)
 
+# One fresh answer build at a time, end to end (2026-12-20 live
+# v108: two concurrent fresh builds plus their passage builds
+# pushed anon memory to ~880MB on the 512MB host and the process
+# restarted 30-170s into fresh answers). Cache hits bypass this
+# semaphore; queued fresh builds start their deadline clock when
+# the build starts, not while waiting.
+_HEAVY_SEM = _threading.Semaphore(1)
+
+def _release_memory() -> None:
+    """Return freed heap arenas to the OS after a heavy build so
+    the next job starts from the warm baseline instead of the
+    previous job's high-water mark (glibc keeps freed arenas)."""
+    try:
+        import gc as _gc
+        _gc.collect()
+        import ctypes as _ct
+        _ct.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
 # Bump when answer/selection logic changes in a way that must not
 # replay answers computed by the old logic (the library content hash
 # alone would keep serving them). v2: English nav-header chunks
@@ -8672,7 +9176,30 @@ _RETRIEVAL_SEM = _threading.Semaphore(1)
 # graceful degradation. Answer/display algorithms unchanged;
 # phrase values are exact FTS-derived, so results must match
 # v107 wherever the deadline does not bite.
-_ANSWER_LOGIC_VERSION = 108
+# v109: memory/restart fix (2026-12-20) — pure-Python Unigram
+# encoder (HF tokenizer held ~149MB anon), bounded score/DF
+# caches, one fresh build at a time, smaller SQLite page caches,
+# web jobs persisted in SQLite (a restart no longer loses the
+# question), deadline quality floors (hits always full-clean;
+# widen/LLM shed later), one citation per source unit, label
+# sanitation (book volume in Persian words, Persian digits, no
+# broken glyphs), continuation-head and Arabic-scramble gates,
+# wider passage dedupe, TOC-tail trim.
+# v110: local re-audit fixes (2026-12-20) — adjective/base and
+# synonym coverage in the evidence gate («سود بانکی» answered in
+# بانک/ربا wording), current-market-price refusal guard,
+# sentence-level passage dedupe/head cleanup (adjacent duplicate
+# sentences and imprint heads hidden inside glued items),
+# title==section label dedupe.
+# v111: column-interleave scramble gate (repeated rare trigram +
+# self-only trigram share) and stricter union grounding (a cited
+# sentence's discriminating words must appear in its passages).
+# v112: Persian grammar hard seams (را after a preposition,
+# ها before its demonstrative) and anchor-word grounding.
+# v113-118: deterministic display verdicts — DF-transient
+# verdicts are never memoized (nested-memo depth guard), passage
+# builds wait for the FTS tables, regrouped items re-validate.
+_ANSWER_LOGIC_VERSION = 123
 
 def _cache_key(query: str, mode: str) -> str:
     import hashlib
@@ -8764,9 +9291,17 @@ def _ground_citations(query: str, result: dict) -> dict:
             # paraphrase tolerance: 0.7 coverage let a sentence
             # stay cited to a passage missing the very phrase
             # it asserts (2026-12-18 زیتون battery); 0.9 keeps
-            # split/merge tolerance without that gap
+            # split/merge tolerance without that gap. The
+            # sentence's discriminating and anchor words must
+            # also be in the passage (2026-12-20 olive
+            # grounding_fail: a زیتون sentence stayed cited to
+            # a passage with no زیتون in it)
             st = set(content_tokens(sent))
-            return bool(st) and len(st & toks) / len(st) >= 0.9
+            if not st or len(st & toks) / len(st) < 0.9:
+                return False
+            _spec = {t for t in st
+                     if _token_df(t) <= _specific_df_cap()}
+            return _spec <= toks and _anchors_carried(query, st, toks)
 
         def _carries_verbatim(i: int, sent: str) -> bool:
             keys, _t = _passage(i)
@@ -8799,7 +9334,15 @@ def _ground_citations(query: str, result: dict) -> dict:
             for c in cites:
                 _union_toks |= _passage(c)[1]
             _st = set(content_tokens(sent))
-            if _st and len(_st & _union_toks) / len(_st) >= 0.7:
+            # union tolerance must not carry a sentence whose
+            # discriminating words appear in none of its cited
+            # passages (olive grounding_fail, 2026-12-20): every
+            # specific token of the sentence must be in the union
+            _spec_st = {t for t in _st
+                        if _token_df(t) <= _specific_df_cap()}
+            if _st and len(_st & _union_toks) / len(_st) >= 0.9 \
+                    and _spec_st <= _union_toks \
+                    and _anchors_carried(query, _st, _union_toks):
                 out_sents.append(sent)
                 continue
             # re-citation must be verbatim: token coverage
@@ -8826,6 +9369,29 @@ def _ground_citations(query: str, result: dict) -> dict:
     return result
 
 
+def _is_market_price_question(query: str) -> bool:
+    """«قیمت طلا امروز چقدر است؟» asks for a live market quote no
+    book contains. Narrow on purpose: needs قیمت + a currency/
+    commodity noun + a present-time word, and no ruling intent
+    (حکم/زکات/محاسبه/معامله…), so «قیمت طلا و زکات آن چگونه
+    محاسبه می‌شود؟» still answers from the fiqh chapters."""
+    q = query or ""
+    toks = set(content_tokens(q))
+    if "قیمت" not in toks and "قیمت" not in q:
+        return False
+    if not (toks & {"امروز", "الان", "اکنون", "چقدر", "لحظه‌ای",
+                    "لحظه", "فعلی"} or "چقدر" in q):
+        return False
+    if not (toks & {"طلا", "بیت‌کوین", "بیتکوین", "دلار", "یورو",
+                    "ارز", "سکه", "نفت", "سهام", "بورس", "نقره",
+                    "پوند", "درهم", "دینار"} or "بیت" in q):
+        return False
+    if toks & {"حکم", "جایز", "حلال", "حرام", "زکات", "خمس",
+               "محاسبه", "معامله", "معاملات", "ربا", "خرید",
+               "فروش", "شرعی", "واجب", "مکروه", "مستحب"}:
+        return False
+    return True
+
 def answer_question(query: str, mode: str = "fast",
                     deadline_s: float | None = None) -> dict:
     """Returns {"answer", "hits", "related", "found"}.
@@ -8848,6 +9414,14 @@ def answer_question(query: str, mode: str = "fast",
     _DEADLINE_TLS.start = t0
     _DEADLINE_TLS.end = t0 + max(30.0, float(deadline_s))
     _DEGRADED[0] = False
+    # Current-market-price questions («قیمت طلا امروز چقدر است؟»)
+    # are unanswerable from books by construction; topical fiqh
+    # sentences about gold/sales once "answered" one on the
+    # unjudged path (2026-12-20). Refuse before cache/retrieval.
+    # Ruling questions about price (زکات/محاسبه/حکم…) are exempt.
+    if _is_market_price_question(query):
+        return {"answer": NOT_FOUND, "hits": [], "related": [],
+                "found": False}
     try:
         cached = _from_cache(query, mode)
         if cached is not None:
@@ -8860,7 +9434,19 @@ def answer_question(query: str, mode: str = "fast",
         # its own search stage; later questions pass straight through.
         from .retrieval import wait_warm
         wait_warm()
-        result = _ground_citations(query, _answer_question_fresh(query, mode))
+        # One fresh build at a time (memory cap); the deadline clock
+        # restarts when the build actually starts so queue waiting
+        # never degrades the answer.
+        with _HEAVY_SEM:
+            _DEADLINE_TLS.start = _time.perf_counter()
+            _DEADLINE_TLS.end = _DEADLINE_TLS.start + max(
+                30.0, float(deadline_s))
+            _DEGRADED[0] = False
+            try:
+                result = _ground_citations(
+                    query, _answer_question_fresh(query, mode))
+            finally:
+                _release_memory()
         if not result.pop("_degraded", False):
             _to_cache(query, mode, result)
         else:
@@ -8994,13 +9580,20 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
         return [(ch, sc) for ch, sc in pairs
                 if not _is_title_toc_chunk(ch) and not _is_nav_chunk(ch.text)]
     def _widen(seen_ids: set) -> list[tuple[Chunk, float]]:
+        # Past 70% of the budget, widen with the cheap specs only
+        # (base + anchor pairs): recall of the answering chapter
+        # outranks the deadline (a skipped widen on the slow host
+        # turned answerable questions incomplete, 2026-12-20),
+        # but expansion phrasings are the first thing to shed.
+        _reduced = _deadline_past(0.7)
         specs = [(query, 48 if deep else 36)]
         _atoks = sorted(anchors)
         for _i in range(len(_atoks)):
             for _j in range(_i + 1, len(_atoks)):
                 specs.append((f"{_atoks[_i]} {_atoks[_j]}", 16))
-        for _e in expansions:
-            specs.append((_e, 16))
+        if not _reduced:
+            for _e in expansions:
+                specs.append((_e, 16))
         out: list[tuple[Chunk, float]] = []
         try:
             with _RETRIEVAL_SEM:
@@ -9017,7 +9610,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     if _non_toc:
         pool = _non_toc
     if (not _non_toc or (len(pool) < 3 and _had_toc)) \
-            and not _deadline_past(0.5):
+            and not _deadline_past(0.85):
         _tw = _time.perf_counter()
         _w = _widen(set(seen))
         _mark("widen", _tw)
@@ -9057,7 +9650,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
             # program). Cost is bounded: it runs only on
             # would-be refusals.
             _tw = _time.perf_counter()
-            if _deadline_past(0.5):
+            if _deadline_past(0.85):
                 _note_degraded()
                 _w = []
             else:
@@ -9144,7 +9737,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
                     # remaining pool chunks clean cheaply (gates
                     # still apply) instead of running full repair
                     # searches past the budget (2026-12-19)
-                    if not _FORCE_CHEAP[0] and _deadline_past(0.5):
+                    if not _FORCE_CHEAP[0] and _deadline_past(0.75):
                         _FORCE_CHEAP[0] = True
                         _note_degraded()
                         print("deadline: weight stage in cheap mode",
@@ -9196,7 +9789,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     # assignment in every process (2026-12-18)
     _FULL_CLEAN_IDS.clear()
     _FULL_CLEAN_IDS.update(ch.chunk_id for ch, _ in hits + related)
-    if _deadline_past(0.6):
+    if _deadline_past(0.8):
         # deadline degradation: cheap cleaning still applies the
         # readability gates (never displays scrambled text); it
         # only skips repair searches
@@ -9246,6 +9839,17 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
               f"related; pool widen added {len(related)}",
               flush=True)
     _mark("display", _td)
+    # One source, one citation (2026-12-20 live: پرسش ۸۵۶ shown
+    # three times, one Arabic article five times): collapse hits
+    # that are the same cited unit — same پرسش chapter, or same
+    # source+section within passage-window reach (their merged
+    # passages would overlap almost entirely). Runs before
+    # generation so citation numbers stay aligned.
+    hits = _dedupe_hits(hits)
+    _hit_keys = {_hit_identity(ch) for ch, _ in hits}
+    related = _dedupe_hits(
+        [(ch, sc) for ch, sc in related
+         if _hit_identity(ch) not in _hit_keys])
     # Owner's source priority orders the final set (and its citation
     # numbers): Persian first, books before articles, Ahmed's books first.
     hits = _order_by_priority(hits)
@@ -9253,7 +9857,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     _malloc_trim()
     print(f"answer mode={mode} hits={len(hits)} related={len(related)}", flush=True)
     _ta = _time.perf_counter()
-    if hits and _deadline_past(0.85):
+    if hits and _deadline_past(0.92):
         print("deadline: skipping LLM answer, extractive fallback",
               flush=True)
         _note_degraded()
@@ -9270,7 +9874,10 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     # back to the extractive cited answer over the kept hits, then
     # widen to the judge's related chunks, then quote the best
     # readable evidence sentence. Refusal is only for kept=0 above.
-    _ms = 14 if deep else 11
+    # degraded (deadline) extractive answers get a wider sentence
+    # cap: completeness appends already exceed the cap, but the
+    # base pick must not starve them on the slow host
+    _ms = 14 if deep else (14 if _was_degraded() else 11)
     _tex = _time.perf_counter()
     text, used = _extractive_answer(query, hits, max_sentences=_ms,
                                     judged=judged is not None)
