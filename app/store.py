@@ -184,6 +184,25 @@ def put_cached_answer(cache_key: str, payload: dict):
     except Exception:
         pass
 
+def qa_cache_logic_purge(version: int) -> bool:
+    """Drop every cached answer when the answer-logic version
+    changes (deploy-time invalidation, v110). Returns True
+    when a purge happened; a same-version restart keeps the
+    cache."""
+    try:
+        with _conn() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS qa_cache (cache_key TEXT PRIMARY KEY, payload TEXT)")
+            c.execute("CREATE TABLE IF NOT EXISTS qa_cache_meta (k TEXT PRIMARY KEY, v TEXT)")
+            row = c.execute("SELECT v FROM qa_cache_meta WHERE k='logic'").fetchone()
+            if row is not None and row[0] == str(version):
+                return False
+            c.execute("DELETE FROM qa_cache")
+            c.execute("INSERT OR REPLACE INTO qa_cache_meta (k, v) VALUES ('logic', ?)",
+                      (str(version),))
+            return True
+    except Exception:
+        return False
+
 def log_qa(user_id: int, question: str, answer: str, chunk_ids: list[str]):
     init_db()
     with _conn() as c:

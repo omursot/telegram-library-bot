@@ -396,6 +396,40 @@ def phrase_df_lookup(phrase_norm: str) -> int | None:
     except Exception:
         return None
 
+def phrase_df_many(phrases: list[str]) -> dict[str, int]:
+    """Batch phrase_df_lookup: one IN query per 400 phrases
+    (display cleaning asks for every bigram of a chunk; per-
+    phrase seeks dominated its cost, 2026-12-21). Only
+    precomputed phrases come back; misses stay uncached so
+    the caller's exact fallback still runs for them."""
+    global _phrase_table_gen, _phrase_table_ok
+    out: dict[str, int] = {}
+    conn = fts_conn_ready()
+    if conn is None:
+        return out
+    if _phrase_table_gen != _fts_generation:
+        try:
+            _phrase_table_ok = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table'"
+                " AND name='phrase_df'").fetchone() is not None
+        except Exception:
+            _phrase_table_ok = False
+        _phrase_table_gen = _fts_generation
+    if not _phrase_table_ok:
+        return out
+    todo = [p for p in dict.fromkeys(phrases) if p]
+    try:
+        for i in range(0, len(todo), 400):
+            part = todo[i:i + 400]
+            q = ",".join("?" * len(part))
+            for ph, df in conn.execute(
+                    f"SELECT phrase, df FROM phrase_df "
+                    f"WHERE phrase IN ({q})", part):
+                out[ph] = int(df)
+    except Exception:
+        return out
+    return out
+
 def _token_df(conn, token: str, total: int) -> int:
     key = (total, token)
     df = _df_cache.get(key)

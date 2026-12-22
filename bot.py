@@ -30,12 +30,31 @@ from app.store import get_chunk, get_mode, list_sources, log_qa, recent_qa, set_
 load_dotenv()
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 
+# Library asset release shipped with this code (v110: +«لمن الملك اليوم»,
+# 8,061 sources / 456,952 chunks). Railway dashboard variables still
+# point at the v3 assets and cannot be edited from here, so a stale
+# (older-release) LIBRARY_DB_URL / EMBEDDINGS_URL / FTS_URL is ignored
+# in favour of the matching asset below; a same-or-newer dashboard
+# variable still wins. Bump _ASSET_RELEASE with every library change
+# so code, library, embeddings and FTS always swap together.
+_ASSET_RELEASE = 5
+_ASSET_BASE = ("https://github.com/omursot/telegram-library-bot"
+               f"/releases/download/v{_ASSET_RELEASE}")
+
+def _asset_url(env_name: str, filename: str) -> str:
+    import re
+    env = os.getenv(env_name, "")
+    m = re.search(r"/releases/download/v(\d+)/", env)
+    if env and (m is None or int(m.group(1)) >= _ASSET_RELEASE):
+        return env
+    return f"{_ASSET_BASE}/{filename}"
+
 def ensure_library_db():
     """On hosts with an empty volume (Railway first deploy), download the
     prebuilt library.db from LIBRARY_DB_URL (e.g. a GitHub release asset)."""
     from app.store import db_path
     path = db_path()
-    url = os.getenv("LIBRARY_DB_URL", "")
+    url = _asset_url("LIBRARY_DB_URL", "library.db")
     marker = path + ".url"
     if os.path.exists(path) and os.path.getsize(path) > 0:
         # Re-download when the configured library URL changes (repaired
@@ -107,7 +126,7 @@ def ensure_semantic_assets():
     from app.store import db_path
     base_dir = os.path.dirname(os.path.abspath(db_path()))
     jobs = []
-    emb_url = os.getenv("EMBEDDINGS_URL", "")
+    emb_url = _asset_url("EMBEDDINGS_URL", "embeddings.npz")
     if emb_url:
         # EMBEDDINGS_PATH may point at ephemeral storage (Railway: /tmp) so
         # the volume only holds library.db.
@@ -180,7 +199,7 @@ def ensure_fts_db():
     falls back to a rebuild on mismatch, so a stale or corrupt
     download degrades to the old behaviour instead of breaking
     search. Built by app/ftsbuild.py."""
-    url = os.getenv("FTS_URL", "")
+    url = _asset_url("FTS_URL", "fts_asset.db")
     if not url:
         return
     from app.retrieval import _fts_path
