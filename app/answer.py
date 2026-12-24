@@ -82,7 +82,8 @@ def _is_book(ch: Chunk) -> bool:
     if ch.source_type == "pdf" or ch.page is not None:
         return True
     uri = ch.uri or ""
-    return "/Library/" in uri or "/d/ledger/" in uri
+    return "/Library/" in uri or "/d/ledger/" in uri \
+        or "/BookContent/" in uri
 
 # --- پرسش chapter sources -> their book -----------------------------------
 # Thousands of sources are single chapters of two Q&A books and carry
@@ -1524,6 +1525,11 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
     def _bonus(s: str) -> float:
         toks = set(content_tokens(s))
         b = 0.7 if toks & set(_COND) else 0.0
+        # table-of-contents listings («فصل بیست‌وهفتم کتاب…»)
+        # are navigation, never answer evidence (v112 فتح مکه)
+        if re.search(r"فصل(\s+\S+){1,3}\s+کتاب", s) or (
+                s.count("فصل") >= 2 and "کتاب" in s):
+            b -= 100.0
         if any(_token_df(t) <= 1000 for t in (q & _dtoks(s))):
             b += 1.5  # specific-topic evidence (نجران، فطره)
         # sentences carrying the topic's synonym vocabulary
@@ -1574,6 +1580,20 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
         if s.rstrip().endswith("؟") or s.lstrip().startswith(
                 ("پرسش", "سؤال", "سوال")):
             b -= 1.5
+        # a sentence carrying only the question's generic word
+        # («صلح» in an آمریکا sentence for صلح امام حسن, live
+        # v111) is off-topic filler when the question also
+        # names a specific topic the sentence never mentions
+        _spec_q = {t for t in q if _token_df(t) <= 5000}
+        if _spec_q:
+            _forms = set(_spec_q)
+            for t in _spec_q:
+                _forms |= {x for x in _SYNONYMS.get(t, [])
+                           if " " not in x}
+            if not (_dtoks(s) & _forms):
+                b -= 1.5
+            elif len(q & _dtoks(s)) >= 2:
+                b += 0.8
         return b
     picked.sort(key=lambda p: -(p[2] + _bonus(p[0])))
     # near-duplicate sentences (the same پرسش in web + PDF
@@ -2435,11 +2455,19 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
         return NOT_FOUND, []
     # present in hit order for readability
     uniq.sort(key=lambda p: p[1])
-    # renumber citations so the source list contains only sources actually used
+    # renumber citations so the source list contains only sources
+    # actually used; order the used sources by the owner's
+    # priority (Persian before Arabic, books before articles) —
+    # the rescue pool is hits+related, so pool order alone put
+    # Arabic hits ahead of Persian related sources (9 live v111
+    # fa-after-ar order violations)
     used_order = []
     for _, i in uniq:
         if i not in used_order:
             used_order.append(i)
+    used_order.sort(key=lambda i: (
+        0 if _chunk_lang(hits[i][0]) == "fa" else 1,
+        _type_rank(hits[i][0])))
     renum = {old: n + 1 for n, old in enumerate(used_order)}
     out = []
     has_cross = False
@@ -2500,7 +2528,8 @@ def _is_transient_llm_error(e: Exception, allow_timeout: bool = True) -> bool:
 
 def _llm_chat(client, model, system, user, max_tokens,
               timeout: float = 30.0, retries: int = 0,
-              retry_timeouts: bool = True):
+              retry_timeouts: bool = True,
+              retry_429_once: bool = False):
     """One chat completion with a per-stage timeout budget. A single
     60s client timeout let one slow Gemini call dominate a whole
     answer (fast runs of 105-125s); each stage now caps its own wait
@@ -2522,6 +2551,17 @@ def _llm_chat(client, model, system, user, max_tokens,
             # hole (live v109/v110 judge/translate stages). Every
             # caller has a deterministic fallback — fail fast.
             if getattr(e, "status_code", None) == 429:
+                # compose is the one stage whose fallback
+                # (thin extractive) cost completeness live
+                # (v111: 50/62 extractive, 10 incomplete): one
+                # bounded backoff retry there, while the
+                # deadline still has room, trades ~8s for a
+                # composed answer. Judge/understand/translate
+                # keep failing fast to deterministic fallbacks.
+                if retry_429_once and attempt == 0 \
+                        and not _deadline_past(0.7):
+                    _time.sleep(8.0)
+                    continue
                 raise
             if attempt < retries and _is_transient_llm_error(e, retry_timeouts):
                 _time.sleep(2.0)
@@ -3414,9 +3454,11 @@ _SYNONYMS = {
     "میگو": ["شاه‌میگو", "روبيان", "خرچنگ"],
     "طلا": ["دینار", "مثقال", "ذهب"],
     "روزه": ["امساک", "مبطلات", "نیت", "صوم", "صیام"],
-    "بداء": ["تغییر", "محو", "اثبات", "تقدیر", "البداء"],
+    "بداء": ["تغییر", "محو", "اثبات", "تقدیر", "البداء", "احتمال"],
     "غدیر": ["ولایت", "امامت", "علی", "الغدير"],
-    "فتح": ["بت", "بت‌ها", "الفتح"],
+    "فتح": ["بت", "بت‌ها", "حق آمد", "ابوسفیان", "بت‌شکنی"],
+    "ولایت": ["علی", "امام", "رکوع", "انگشتر"],
+    "مهدی": ["احمد", "احمدالحسن", "یمانی"],
     "نماز": ["صلاة", "صلاه", "رکعت", "شفع", "وتر", "نافله",
              "تهجد"],
     "زکات": ["زكاة", "زکاة"],
@@ -3462,6 +3504,10 @@ _SYNONYMS = {
     # the وصیت hadith's own wording: «بازدارنده از گمراهی»
     # (عاصم من الضلال) — the completeness fact of وصیت answers
     "وصیت": ["الوصية", "گمراهی", "ضلال", "بازدارنده", "عاصم"],
+    # identity topics whose answering sentence names the
+    # present-day referent in source vocabulary
+    "ذوالقرنین": ["قائم", "مهدی", "ذوالقرنين"],
+    "صلح": ["زمینه", "زمینه‌سازی"],
 }
 
 
@@ -3629,7 +3675,8 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
                 "پاسخ کامل باشد: اول حکم یا پاسخ اصلی، بعد شرایط و استثناهایی که در منابع آمده است؛ "
                 "اگر سؤال چند بخش دارد به هر بخش جداگانه پاسخ بده و اگر بخشی در منابع نیست صریح بگو که در منابع موجود پیدا نشد. "
                 "عددها، مقدارها و شرط‌ها را دقیقاً همان‌طور که در منبع آمده بیاور و چیزی از خودت اضافه نکن.",
-                f"{q_block}\nمتن منابع:\n{context}", 1000, timeout=30.0)
+                f"{q_block}\nمتن منابع:\n{context}", 1000, timeout=30.0,
+                retry_429_once=True)
         checked = _check_citations(text, len(hits))
         if checked is None and hits:
             # One retry with an explicit citation demand: a rejected
@@ -9357,6 +9404,11 @@ def _is_fragment_head(s: str) -> bool:
             and t0.replace("‌", "").startswith(("می", "نمی")):
         return True  # verb-tail fragment («می‌شود.»); nouns like
         # «میقات» merely begin with می and are not verb tails
+    # a leading enumeration («3- وجاء في تعليق السيد الشيرازي…»,
+    # live v111 قبله head) is a footnote/list tail, not a
+    # sentence opening
+    if re.match(r"^[0-9۰-۹٠-٩]{1,3}\s*[-.)]\s*\S", s or ""):
+        return True
     # a bare item number («7 : آیا…») is the tail of «پرسش 7:»
     if re.fullmatch(r"[0-9۰-۹٠-٩]{1,3}", t0) and len(toks) > 1 \
             and toks[1].startswith((":", "：", "-", "–")):
@@ -10697,6 +10749,9 @@ def _validate_display_text_raw(text: str) -> str:
                                    or _is_continuation_head(pieces[0])):
             pieces.pop(0)
             changed = True
+        while len(pieces) > 1 and _is_incomplete_tail(pieces[-1]):
+            pieces.pop()
+            changed = True
         new_text = " ".join(pieces)
         if not changed or new_text == text:
             return new_text
@@ -11084,6 +11139,16 @@ def _displayable(ch: Chunk) -> bool:
         ok = bool(m["sentences"]) and any(m["cited_flags"]) \
             and not _is_fragment_head(m["sentences"][0])
         if ok:
+            # cited sentences must yield a quotable clean piece:
+            # a footer/nav tail chunk (live16 نشانه‌های یمانی,
+            # 2026-12-24) passed merged-sentence checks yet its
+            # evidence quote cleaned to empty
+            _cited = [s for s, c in zip(m["sentences"],
+                                        m["cited_flags"]) if c]
+            ok = any(_display_pieces_clean(s)
+                     or _clean_display_pieces(s)[0]
+                     for s in _cited)
+        if ok:
             # topic-list passage («پیک صفحه» dash-separated index,
             # live v110): most sentences are list items, not prose
             _sents = m["sentences"]
@@ -11310,7 +11375,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 141
+_ANSWER_LOGIC_VERSION = 142
 
 _CACHE_PURGED = [False]
 
@@ -11781,7 +11846,12 @@ def _substance_score(query: str, result: dict,
     relative to its evidence and must be rescued."""
     failures = []
     hits = result.get("hits") or []
-    ans = (result.get("answer") or "").strip()
+    # judge the reader-view answer: the final cleaner can drop
+    # duplicate/scrambled sentences carrying the very facet a
+    # floor is checking (صلح زمینه sentence cleaned away,
+    # 6,163 -> 1,358 chars, live-class v112)
+    ans = _clean_answer_text(
+        (result.get("answer") or "").strip())
     if not result.get("found"):
         return 0, failures
     if not hits:
@@ -11902,7 +11972,9 @@ def _substance_score(query: str, result: dict,
             continue
         _qual_toks = [set(content_tokens(s)) for s in _qual_ev]
         _ev_syn = {t for t in _syns
-                   if any(t in _qt for _qt in _qual_toks)}
+                   if any(t in _qt for _qt in _qual_toks)
+                   or any(t in _et and (_anchors & _et)
+                          for _et in _ev_toks)}
         if _ev_syn and not (_ev_syn & ans_toks_all):
             failures.append(f"synonym_missing:{_a}")
     # enumeration completeness: a شرایط question whose
@@ -11998,7 +12070,15 @@ def _substance_score(query: str, result: dict,
                        if _token_df(t) <= cap}
     if spec_union and len(q_hits) >= 2:
         ans_toks = set(content_tokens(ans))
-        if len(ans_toks & spec_union) / len(spec_union) < 0.50:
+        # covering <50% of every specific token in all qualifying
+        # evidence is normal for a long multi-claim answer (وصیت
+        # 3,209 chars, ولایت 3,017): as a hard failure it blocked
+        # caching forever and re-triggered rescue on every ask
+        # (live v111 وصیت regenerated 59-95s each time). It is a
+        # completeness failure only when the answer is also
+        # short or claim-thin.
+        if len(ans_toks & spec_union) / len(spec_union) < 0.50 \
+                and (len(ans) < 1500 or claims <= 3):
             failures.append("specific_coverage")
     # --- question-facet completeness (live v110: long answers that
     # never addressed a part of the question passed every floor —
@@ -12085,6 +12165,24 @@ def _substance_score(query: str, result: dict,
             if not (_forms & ans_toks_all):
                 failures.append("clause_missing")
                 break
+    # thin-answer floor (live v111: 10 incomplete answers were
+    # mostly short extractive/thin-LLM texts — اخلاص 173 chars,
+    # غدیر 280, فتح مکه 264 — that passed every facet floor
+    # because the missing facet left no trace to judge). A short
+    # answer against rich evidence must be rescued/widened.
+    if len(_ans_plain.strip()) < 700 and (
+            len(q_hits) >= 2 or claims <= 2
+            or len(_qual_ev) >= 3 or len(hits) >= 3):
+        failures.append("thin_answer")
+    # arabic off-topic head: a Persian question whose answer
+    # opens with an Arabic fragment carrying none of the
+    # question's anchors («3- وجاء في تعليق السيد الشيرازي…»,
+    # live v111 قبله) starts mid-discussion, not with the answer
+    if _head_sents and not _arabic_dominant(_q) \
+            and _arabic_dominant(_head_sents[0]) \
+            and not (_anchors & set(content_tokens(
+                _head_sents[0]))):
+        failures.append("unclean_head")
     score = claims + 2 * len(covered_q)
     if ev_has_qty and "quantity_missing" not in failures:
         score += 2
@@ -12115,6 +12213,7 @@ def _extractive_rescue(query: str, result: dict,
             if ch.id not in _seen:
                 _seen.add(ch.id)
                 _pool.append((ch, sc))
+        _pool = _order_by_priority(_pool)
         text, used = _extractive_answer(
             query, _pool, max_sentences=14, judged=judged)
         if not used:
@@ -12127,6 +12226,58 @@ def _extractive_rescue(query: str, result: dict,
         return _ground_citations(query, cand)
     except Exception as e:
         print(f"extractive rescue failed: {e}", flush=True)
+        return None
+
+
+def _wide_rescue(query: str, result: dict):
+    """Second completeness rescue over a freshly widened pool.
+
+    The judged hits+related can simply not contain the missing
+    facet sentence (فتح مکه answered from مروان narrative, the
+    بت sentence never in the pool; ذوالقرنین kept 4 hits and
+    311 chars, live v111). Re-search with the question, its
+    synonym expansions and anchor pairs, then extract over the
+    diversified pool. Adopted by the caller only when it scores
+    stronger than the current answer."""
+    try:
+        anchors = _anchor_tokens(query)
+        specs = [(query, 36)]
+        for _e in _synonym_expansions(query)[:4]:
+            specs.append((_e, 16))
+        _atoks = sorted(anchors, key=_token_df)[:4]
+        for _i in range(len(_atoks)):
+            for _j in range(_i + 1, len(_atoks)):
+                specs.append((f"{_atoks[_i]} {_atoks[_j]}", 16))
+        pool: list[tuple[Chunk, float]] = []
+        _seen: set = set()
+        with _RETRIEVAL_SEM:
+            for alt in search_many(specs):
+                for ch, sc in alt:
+                    if ch.id not in _seen:
+                        _seen.add(ch.id)
+                        pool.append((ch, sc))
+        pool = [(ch, sc) for ch, sc in pool
+                if not _is_nav_chunk(ch.text)
+                and not _is_title_toc_chunk(ch)]
+        pool = _diversify(
+            pool, limit=28, per_source=3,
+            protect_terms={syn for t in anchors
+                           for syn in _SYNONYMS.get(t, [])})
+        pool = _order_by_priority(pool)
+        if not pool:
+            return None
+        text, used = _extractive_answer(
+            query, pool, max_sentences=14, judged=True)
+        if not used:
+            return None
+        used_ids = {ch.id for ch, _ in used}
+        cand = {"answer": text, "hits": used,
+                "related": [(ch, sc) for ch, sc in pool
+                            if ch.id not in used_ids][:5],
+                "found": True}
+        return _ground_citations(query, cand)
+    except Exception as e:
+        print(f"wide rescue failed: {e}", flush=True)
         return None
 
 
@@ -12270,7 +12421,9 @@ def _clean_answer_text_raw(text: str) -> str:
                         s = _fixed
                 if not _sentence_readable(s) or _seam_drop(s) \
                         or _glyph_damage_count(s) != 0 \
-                        or _has_paren_tail(s):
+                        or _has_paren_tail(s) \
+                        or (_arabic_dominant(s)
+                            and _word_order_hard_signals(s) >= 2):
                     _skip_quote[0] += max(
                         0, s.count("«") - s.count("»"))
                     continue
@@ -12663,6 +12816,75 @@ def answer_question(query: str, mode: str = "fast",
                                       "hits": [], "related": [],
                                       "found": False}
                             _fail = []
+                _syn_missing = any(
+                    not ({x for x in _SYNONYMS.get(_a, [])
+                          if " " not in x}
+                         & set(content_tokens(
+                             _clean_answer_text(
+                                 result.get("answer") or ""))))
+                    for _a in _anchor_tokens(query)
+                    if _SYNONYMS.get(_a))
+                print(f"substance: wide-check fail={_fail} "
+                      f"syn_missing={_syn_missing} "
+                      f"len={len(result.get('answer') or '')} "
+                      f"cleanlen={len(_clean_answer_text(result.get('answer') or ''))}",
+                      flush=True)
+                if result.get("found") and (
+                        (_fail and len(_clean_answer_text(
+                            result.get("answer") or "")) < 3500)
+                        or (any(f in _fail for f in (
+                            "virtue_missing", "clause_missing",
+                            "condition_missing", "identity_missing",
+                            "interpretation_thin"))
+                            and len(_clean_answer_text(
+                                result.get("answer") or ""))
+                            < 4500)
+                        or (_syn_missing and len(_clean_answer_text(
+                            result.get("answer") or "")) < 2000)
+                        or len(_clean_answer_text(
+                            result.get("answer") or "")) < 700):
+                    _wide = _wide_rescue(query, result)
+                    print(f"substance: wide rescue "
+                          f"{'candidate' if _wide else 'none'} "
+                          f"len={len((_wide or {}).get('answer') or '')}",
+                          flush=True)
+                    if _wide is not None:
+                        _wstats = _wide.pop("_ground_stats", {})
+                        _wscore, _wfail = _substance_score(
+                            query, _wide, _wstats)
+                        print(f"substance: wide score={_wscore} "
+                              f"fail={_wfail} cleanlen="
+                              f"{len(_clean_answer_text(_wide.get('answer') or ''))}",
+                              flush=True)
+                        _collapse = (
+                            len(_clean_answer_text(
+                                _wide.get("answer") or ""))
+                            < 0.6 * len(_clean_answer_text(
+                                result.get("answer") or ""))
+                            and len(_clean_answer_text(
+                                result.get("answer") or ""))
+                            >= 700
+                            and len(_wfail) >= len(_fail))
+                        if not _collapse and (
+                                _wscore > _score or (
+                                len(_wide.get("answer") or "")
+                                > len(result.get("answer") or "")
+                                and len(_wfail) <= len(_fail) + 1) or (
+                                len(_clean_answer_text(
+                                    _wide.get("answer") or ""))
+                                > 1.5 * len(_clean_answer_text(
+                                    result.get("answer") or ""))
+                                and _wscore >= 0.5 * _score) or (
+                                len(_wfail) < len(_fail)
+                                and len(_clean_answer_text(
+                                    _wide.get("answer") or ""))
+                                >= len(_clean_answer_text(
+                                    result.get("answer") or "")))):
+                            print(f"substance: wide rescue "
+                                  f"adopted score={_wscore} "
+                                  f"fail={_wfail}", flush=True)
+                            result, _stats = _wide, _wstats
+                            _score, _fail = _wscore, _wfail
                 if result.get("found") and not (
                         result.get("answer") or "").strip():
                     # never return an empty found answer (رجعت
@@ -12694,7 +12916,16 @@ def answer_question(query: str, mode: str = "fast",
         result = _ensure_related(query, result)
         _degraded = result.pop("_degraded", False)
         _fail = result.pop("_substance_fail", [])
-        if not _degraded and not _fail:
+        # a complete multi-claim answer whose only remaining
+        # failure is coverage-grade must cache, or every repeat
+        # re-pays the full pipeline (وصیت loop, live v111);
+        # empty/fragment/thin answers still never cache
+        _cacheable_warn = bool(_fail) and set(_fail) <= {
+            "specific_coverage", "evidence_coverage"} and len(
+            result.get("answer") or "") >= 1500 and len(
+            re.findall(r"\[[0-9۰-۹٠-٩]+\]",
+                       result.get("answer") or "")) >= 4
+        if not _degraded and (not _fail or _cacheable_warn):
             _to_cache(query, mode, result)
         else:
             print(f"cache: not caching (degraded={_degraded} "
@@ -13231,11 +13462,19 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     text, used = _extractive_answer(query, hits, max_sentences=_ms,
                                     judged=judged is not None)
     _mark("extract", _tex)
-    if not used and related:
+    if related and (not used or len(text or "") < 700):
+        # thin extractive over judged hits only was the live
+        # v111 incomplete shape (اخلاص 173, غدیر 280 chars):
+        # widen to related and keep the fuller answer
         _seen_ids = {ch.id for ch, _ in hits}
-        _wider = hits + [(ch, sc) for ch, sc in related if ch.id not in _seen_ids]
-        text, used = _extractive_answer(query, _wider, max_sentences=_ms,
-                                        judged=judged is not None)
+        _wider = _order_by_priority(
+            hits + [(ch, sc) for ch, sc in related
+                    if ch.id not in _seen_ids])
+        _text2, _used2 = _extractive_answer(
+            query, _wider, max_sentences=max(_ms, 14),
+            judged=judged is not None)
+        if _used2 and len(_text2 or "") > len(text or ""):
+            text, used = _text2, _used2
     if not used:
         for ch, sc in hits + related:
             _quote = _evidence_quote(query, ch)

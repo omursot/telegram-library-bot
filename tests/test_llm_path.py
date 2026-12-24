@@ -513,6 +513,56 @@ def test_v111_watchdog_20261224():
     print("V111 WATCHDOG 2026-12-24 PASSED")
 
 
+def test_v112_completeness_gates():
+    """Live v111 completeness defects (2026-12-24): thin
+    extractive/thin-LLM answers passed every floor (اخلاص 173
+    chars, غدیر 280, فتح مکه 264), وصیت never cached because
+    specific_coverage failed forever on a complete answer,
+    قبله opened with an Arabic enumeration fragment, Arabic
+    sources preceded Persian ones, and «لمن الملك اليوم» was
+    labelled مقاله. Root gates, not these questions."""
+    warm_retrieval()
+    # enumeration fragment head
+    assert A._is_fragment_head(
+        "3- وجاء في تعليق السيد الشيرازي علی شرائع الإسلام "
+        "علی هذه المسألة بالذات.")
+    # BookContent web books cite as کتاب, not مقاله
+    _pool = search("لمن الملك اليوم النزاع على الحاكمية", 24)
+    _book = [ch for ch, _ in _pool
+             if "/BookContent/" in (ch.uri or "")]
+    if _book:
+        assert A._is_book(_book[0])
+        assert "کتاب" in _cite_label(1, _book[0]), \
+            _cite_label(1, _book[0])
+    # thin answer against rich evidence fails substance
+    q = "تفسیر سوره اخلاص چیست؟"
+    _hits = search(q, 12)[:6]
+    _score, fails = _substance_score(
+        q, {"answer": "خداوند یکتاست و صمد است [۱].",
+            "hits": _hits, "related": [], "found": True},
+        {"kept_cited": 1, "dropped_cited": 0,
+         "cited_hits": {0}})
+    assert "thin_answer" in fails, fails
+    # a long multi-claim answer does not fail specific_coverage
+    # (the وصیت cache loop): coverage-grade only
+    _long = " ".join(
+        f"وصیت پیامبر بازدارنده از گمراهی است و در بخش "
+        f"{A._fa_num(i + 1)} نام احمد و مهدی اول در آن آمده "
+        f"است [{A._fa_num(i % 3 + 1)}]."
+        for i in range(30))
+    assert len(_long) >= 1500
+    _score, fails = _substance_score(
+        "وصیت پیامبر چیست؟",
+        {"answer": _long, "hits": search("وصیت پیامبر", 12)[:6],
+         "related": [], "found": True},
+        {"kept_cited": 30, "dropped_cited": 0,
+         "cited_hits": {0, 1, 2}})
+    assert "specific_coverage" not in fails, fails
+    assert "thin_answer" not in fails, fails
+    print("V112 COMPLETENESS GATES PASSED")
+
+
+
 if __name__ == "__main__":
     test_renumber_paraphrase()
     test_uncited_claim_gate()
@@ -522,4 +572,5 @@ if __name__ == "__main__":
     test_adversarial_pipeline()
     test_v111_gates()
     test_v111_watchdog_20261224()
+    test_v112_completeness_gates()
     print("LLM PATH GATE PASSED")
