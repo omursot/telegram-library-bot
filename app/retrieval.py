@@ -629,7 +629,16 @@ def _title_tokens() -> list[tuple[str, str, frozenset, int]]:
         is_ar = 0 if any(c in (title or "") for c in "پچگژیک") else 1
         rows.append((sid, title or "", frozenset(ttoks), is_ar))
     _title_tokens_cache = (total, rows)
+    globals()["_title_toks_cache"] = (total, {sid: tt for sid, _, tt, _ in rows})
     return rows
+
+
+_title_toks_cache = None
+
+
+def _title_toks_map() -> dict:
+    _title_tokens()
+    return _title_toks_cache[1] if _title_toks_cache else {}
 
 def search(query: str, top_k: int = 6) -> list[tuple[Chunk, float]]:
     return search_many([(query, top_k)])[0]
@@ -671,10 +680,14 @@ def search_many(specs: list[tuple[str, int]]) -> list[list[tuple[Chunk, float]]]
                 seen.add(cid)
                 want.append(cid)
     fetched_all = {c.id: c for c in get_chunks_by_ids(want)} if want else {}
+    # title-guided injection only for the first phrasings: it scans
+    # every source title and scores whole books, and repeating it
+    # per expansion phrasing dominated the expansions stage live;
+    # the base + first expansions already surface title books
     return [_gate(q, candidate_ids, cand_scores, dict(sem), fetched_all,
-                  top_k, total)
-            for (q, top_k), sem, (candidate_ids, cand_scores)
-            in zip(specs, sem_list, cand)]
+                  top_k, total, title_inject=(i < 3))
+            for i, ((q, top_k), sem, (candidate_ids, cand_scores))
+            in enumerate(zip(specs, sem_list, cand))]
 
 def _candidate_ids(query: str, fts, sem_hits,
                    total: int) -> tuple[list[str], dict[str, float]]:
@@ -719,7 +732,7 @@ def _candidate_ids(query: str, fts, sem_hits,
 
 def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
           sem_scores: dict, fetched_all: dict, top_k: int,
-          total: int) -> list[tuple[Chunk, float]]:
+          total: int, title_inject: bool = True) -> list[tuple[Chunk, float]]:
     if not candidate_ids:
         return []
     fetched = {cid: fetched_all[cid] for cid in candidate_ids[:250]
@@ -740,7 +753,7 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
     _qtoks = content_tokens(query)
     _bigrams = {" ".join(_qtoks[i:i + 2]) for i in range(len(_qtoks) - 1)}
     if _qset_boost or _bigrams:
-        _title_toks = {sid: ttoks for sid, _, ttoks, _ in _title_tokens()}
+        _title_toks = _title_toks_map()
         def _boosted(cid: str) -> float:
             ch = fetched.get(cid)
             base = cand_scores.get(cid, 0.0)
@@ -898,7 +911,7 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
         # title matches must not resurrect it (Bitcoin via قیمت).
         compound_blocked = bool(compounds) and not any(
             parts <= set(content_tokens(ch.text)) for ch, _ in gated for parts in compounds)
-        if title_q and not df0_tokens and not compound_blocked:
+        if title_inject and title_q and not df0_tokens and not compound_blocked:
             # Rank title matches by rarity-weighted overlap (a chapter
             # titled «فصل پنجم: نماز مسافر» must beat books that merely
             # share the common token نماز), then Arabic-titled sources

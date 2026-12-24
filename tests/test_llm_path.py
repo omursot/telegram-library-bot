@@ -281,6 +281,238 @@ def test_adversarial_pipeline():
     print("LLM PATH ADVERSARIAL PIPELINE PASSED")
 
 
+def test_v111_gates():
+    """v111: live-v110 defect classes stay gated."""
+    warm_retrieval()
+    # mid-word passage heads
+    assert A._is_fragment_head("ری که از یکدیگر باز بودند و زانوانش را راند.")
+    assert A._is_fragment_head("ای و قصد طلاق داشته باشد، طلاق واقع نمی‌شود.")
+    assert not A._is_fragment_head("او همان کسی است که داوود را منصوب کرد.")
+    # spaced-letter damage is not display-clean
+    assert not A._display_pieces_clean(
+        "در رکعت دوم نیز بعد از قرائت حمد یک سوره می‌خواند و ک ی ف یت نماز را بیان می‌کند.")
+    # translation meta-preamble stripped
+    tr = A._clean_translation(
+        "در ادامه، ترجمه روان و سلیس متن ارائه شده است:\n\nمهریه باید معین باشد.")
+    assert tr == "مهریه باید معین باشد.", tr
+    # facet completeness: lone Arabic quote for a Persian
+    # interpretation question, and a نماز شب answer missing the
+    # virtue/quantity facets, must fail substance
+    pool = search("تفسیر آیه ولایت چیست؟", 6)
+    _score, fails = _substance_score(
+        "تفسیر آیه ولایت چیست؟",
+        {"answer": "«بل هي مفصولة عن هذه الآية بآيات عديدة أجنبية عنها.» [۱]",
+         "hits": pool[:1], "related": [], "found": True},
+        {"kept_cited": 1, "dropped_cited": 0, "cited_hits": {0}})
+    assert "answer_language" in fails, fails
+    assert "interpretation_thin" in fails, fails
+    pool2 = search("نماز شب چند رکعت است؟", 6)
+    _score, fails = _substance_score(
+        "نماز شب چند رکعت است و چگونه خوانده می‌شود و فضیلت آن چیست؟",
+        {"answer": "اگر اذان صبح شود و چهار رکعت از نماز شب را خوانده باشد، "
+                   "نافله را مختصر به پایان می‌رساند [۱].",
+         "hits": pool2[:2], "related": [], "found": True},
+        {"kept_cited": 1, "dropped_cited": 0, "cited_hits": {0}})
+    assert "virtue_missing" in fails, fails
+    # explanatory-gloss answer heads (live v110 polar-star head
+    # «یعنی وی راهنما به سوی امام مهدی می‌باشد», 2026-12-23; the
+    # extractive head «بر اساس منابع: یعنی آن حضرت را
+    # می‌شناساند…» survived prepared v111): یعنی/چراکه gloss the
+    # previous sentence, so they are continuation heads, and the
+    # «بر اساس منابع:» furniture must not shield them from the
+    # final answer gate. Mid-answer glosses stay.
+    assert A._is_gloss_head("یعنی آن حضرت را می شناساند")
+    assert A._is_gloss_head(
+        "چرا که بر محور چرخش زمین قرار گرفته است")
+    assert not A._is_gloss_head(
+        "بنابراین او همۀ نشانه‌ها را جمع می‌نماید")
+    assert not A._is_gloss_head(
+        "ستارۀ قطبی تنها ستارۀ پایدار در آسمان است")
+    _cleaned = A._clean_answer_text(
+        "بر اساس منابع: یعنی آن حضرت را می شناساند [۱]؛ "
+        "ستارۀ قطبی تنها ستارۀ پایدار در آسمان است و حرکتی "
+        "ندارد [۱]. یعنی مهدی اول و یمانی [۲].")
+    assert _cleaned.startswith(
+        "بر اساس منابع: ستارۀ قطبی تنها"), _cleaned
+    assert "یعنی مهدی اول" in _cleaned, _cleaned
+    _cleaned2 = A._clean_answer_text(
+        "نماز شب یازده رکعت است [۱]. یعنی هشت رکعت نافله و "
+        "دو رکعت شفع و یک رکعت وتر [۱].")
+    assert "یعنی هشت رکعت" in _cleaned2, _cleaned2
+    # the whole dependent-gloss family, not one wording
+    # (2026-12-24 head audit): چون که / از آنجا که openers and
+    # a comma-joined gloss clause survived the cleaner, and a
+    # parenthetical tail («( می‌باشد», live v110 head) passed
+    # as a complete sentence
+    for _bad_head in (
+            "چون که او همان ستارۀ قطبی است [۱]. "
+            "ستارۀ قطبی تنها ستارۀ پایدار در آسمان است [۱].",
+            "از آنجا که او راهنماست [۱]. "
+            "ستارۀ قطبی تنها ستارۀ پایدار در آسمان است [۱].",
+            "وی راهنما به سوی امام مهدی ( می‌باشد [۱]. "
+            "ستارۀ قطبی تنها ستارۀ پایدار در آسمان است [۱].",
+            "و نیز از طریق رؤیاهایی که مؤمنان می‌بینند [۱]. "
+            "ستارۀ قطبی تنها ستارۀ پایدار در آسمان است [۱]."):
+        _c = A._clean_answer_text(_bad_head)
+        assert _c.startswith("ستارۀ قطبی تنها"), _c
+    _c = A._clean_answer_text(
+        "یعنی وی راهنما به سوی امام مهدی است، ستارۀ قطبی تنها "
+        "ستارۀ پایدار در آسمان است و حرکتی ندارد [۱].")
+    assert _c == ("ستارۀ قطبی تنها ستارۀ پایدار در آسمان است "
+                  "و حرکتی ندارد [۱]."), _c
+    # but a comma remainder that is itself a relative tail must
+    # not become the new head: the whole gloss sentence goes
+    _c = A._clean_answer_text(
+        "و نیز از طریق رؤیاهایی که مؤمنان در آنان، این معصومین "
+        "را می‌بینند و بر کنند [۱]. ستارۀ قطبی تنها ستارۀ "
+        "پایدار در آسمان است [۱].")
+    assert _c.startswith("ستارۀ قطبی تنها"), _c
+    # a lone gloss sentence cannot be cleaned into a complete
+    # one, so the substance floor must reject it (rescue /
+    # rebuild) instead of serving and caching it; a cleaned
+    # multi-sentence answer passes the head floor
+    _pool3 = search("ستاره قطبی چیه؟", 6)
+    _score, fails = _substance_score(
+        "ستاره قطبی چیه؟",
+        {"answer": "یعنی وی راهنما به سوی امام مهدی می‌باشد [۱].",
+         "hits": _pool3[:2], "related": [], "found": True},
+        {"kept_cited": 1, "dropped_cited": 0, "cited_hits": {0}})
+    assert "unclean_head" in fails, fails
+    _score, fails = _substance_score(
+        "ستاره قطبی چیه؟",
+        {"answer": "یعنی وی راهنما است [۱]. ستارۀ قطبی تنها "
+                   "ستارۀ پایدار در آسمان است و بر امام مهدی "
+                   "دلالت دارد [۱].",
+         "hits": _pool3[:2], "related": [], "found": True},
+        {"kept_cited": 2, "dropped_cited": 0, "cited_hits": {0}})
+    assert "unclean_head" not in fails, fails
+    # citation labels always name the source kind: a doubt page
+    # titled with the asker's question (live v110 source [۷])
+    # and a short Persian article title (related topics) used
+    # to print bare, with no کتاب/مقاله at all
+    from app.store import Chunk as _Chunk
+
+    def _ch(**kw):
+        base = dict(chunk_id="c", source_id="sx", title="",
+                    author="", source_type="url", uri="",
+                    page=None, section="", chunk_index=0,
+                    text="متن")
+        base.update(kw)
+        return _Chunk(**base)
+    _lbl = _cite_label(7, _ch(
+        title="دلایلی ک وجود ایشون رو اثبات میکنه چیه ؟",
+        uri="https://ahmedalhasan.com/fa/d/doubt/"
+            "what-are-the-reasons-that-prove-their-existence"))
+    assert _lbl.splitlines()[0] == (
+        "[۷] پاسخ به شبهه «دلایلی ک وجود ایشون رو اثبات "
+        "میکنه چیه ؟»"), _lbl
+    _lbl = _cite_label(0, _ch(
+        title="کنفرانس نقد الحاد و خدا ناباوری",
+        uri="https://varesin.org/کنفرانس-نقد-الحاد"))
+    assert _lbl.splitlines()[0] == (
+        "مقاله «کنفرانس نقد الحاد و خدا ناباوری»"), _lbl
+    _lbl = _cite_label(1, _ch(title="نویسنده: شیخ علاء سالم",
+                              uri="https://varesin.org/x"))
+    assert _lbl.splitlines()[0] == "[۱] اثر شیخ علاء سالم", _lbl
+    print("V111 GATES PASSED")
+
+
+def test_v111_watchdog_20261224():
+    """Live v110 قبله defects (2026-12-24): related=0, scrambled
+    head («سپس در سوم: وقت نماز دیگری…»), answer ending inside a
+    never-closed quotation. Root gates, not this question."""
+    warm_retrieval()
+    scrambled = ("اگر برای یک نماز جهت قبله را با تلاش بیابد و "
+                 "نماز بخواند، سپس در سوم: وقت نماز دیگری وارد "
+                 "شود و نمازگزار به صحت جهت قبله شک کند، باید از "
+                 "نو جستوجو کند، در غیر این صورت به همان جهت "
+                 "قبلی نماز میخواند.")
+    assert A._has_interleaved_heading(scrambled)
+    assert A._seam_drop(scrambled)
+    repaired = A._repair_interleaved_heading(scrambled)
+    assert repaired and "سپس در وقت نماز دیگری" in repaired, repaired
+    assert not A._seam_drop(repaired)
+    # legitimate enumerations and chapter references stay
+    for clean in (
+            "سوم: اگر برای یک نماز جهت قبله را بیابد و نماز "
+            "بخواند، سپس در وقت نماز دیگری وارد شود، باید از نو "
+            "جست‌وجو کند.",
+            "شرایط نماز سه است: اول: طهارت، دوم: وقت، سوم: قبله.",
+            "در مقدمهٔ سوم: قبله بیان شده است و حکم آن روشن است.",
+            "در بخش سوم: قبله و جهت آن بررسی می‌شود."):
+        assert not A._has_interleaved_heading(clean), clean
+    # the answer cleaner repairs the head sentence in place and
+    # keeps its citation before the final period
+    _c = A._clean_answer_text(
+        "بر اساس منابع: " + scrambled[:-1] + " [۱]. "
+        "مراد از قبله جهت کعبه است نه خود ساختمان آن [۲].")
+    assert "در سوم:" not in _c, _c
+    assert "سپس در وقت نماز دیگری" in _c, _c
+    assert "[۱]." in _c, _c
+    # never-closed quotation tail: cut back to the sentence
+    # that opened it, never fabricate a closing quote
+    _tail = ("مراد از قبله جهت کعبه است نه خود ساختمان و اگر "
+             "ساختمان از بین رفت باید در جهت کعبه نماز گزارد [۲]. "
+             "و در تعلیق شیرازی بر شرائع تصریح شده است: «رکن "
+             "عراقی، رکنی است که حجرالاسود در آن قرار دارد، سپس "
+             "مغربی، سپس یمانی. اهل یمن متوجه رکن یمانی هستند، "
+             "و اهل شام به رکن شامی.")
+    _c = A._clean_answer_text(_tail)
+    assert _c.endswith("نماز گزارد [۲]."), _c
+    assert "«" not in _c, _c
+    # a balanced quotation is untouched
+    _quoted = ("امام فرمود: «قبله جهت کعبه است و نماز به سوی آن "
+               "واجب است» [۱]. این حکم در منابع آمده است [۱].")
+    assert A._clean_answer_text(_quoted) == _quoted
+    # a lone quoted sentence keeps its grounded text
+    _c = A._clean_answer_text(
+        "«رکن عراقی رکنی است که حجرالاسود در آن قرار دارد.")
+    assert _c == ("رکن عراقی رکنی است که حجرالاسود در آن قرار "
+                  "دارد."), _c
+    # substance floors: lone scrambled head and lone dangling
+    # tail fail instead of being served and cached
+    _pool = search("قبله در شرائع الإسلام چیست؟", 6)
+    _score, fails = _substance_score(
+        "قبله در شرائع الإسلام چیست؟",
+        {"answer": scrambled[:-1] + " [۱].", "hits": _pool[:2],
+         "related": [], "found": True},
+        {"kept_cited": 1, "dropped_cited": 0, "cited_hits": {0}})
+    # the cleaner repairs the head, so it must not fail as head
+    assert "unclean_head" not in fails, fails
+    _score, fails = _substance_score(
+        "قبله در شرائع الإسلام چیست؟",
+        {"answer": "نماز به سوی قبله واجب است و", "hits": _pool[:2],
+         "related": [], "found": True},
+        {"kept_cited": 1, "dropped_cited": 0, "cited_hits": {0}})
+    assert "unclean_tail" in fails, fails
+    # related invariant: empty related refills from the library,
+    # never duplicating a cited unit; a related list that only
+    # duplicates the hits refills too
+    q = "قبله در شرائع الإسلام چطور بیان شده و حکم نماز به سوی آن چیست؟"
+    _hits = search(q, 12)[:4]
+    _res = A._ensure_related(q, {
+        "answer": "مراد از قبله جهت کعبه است [۱].",
+        "hits": _hits, "related": [], "found": True})
+    assert _res["related"], "related refill must not stay empty"
+    _hit_keys = {A._hit_identity(ch) for ch, _ in _hits}
+    _hit_labels = {A._label_key(ch) for ch, _ in _hits}
+    for ch, _sc in _res["related"]:
+        assert A._hit_identity(ch) not in _hit_keys
+        assert A._label_key(ch) not in _hit_labels
+        assert A._displayable(ch)
+    _res2 = A._ensure_related(q, {
+        "answer": "مراد از قبله جهت کعبه است [۱].",
+        "hits": _hits, "related": _hits[:2], "found": True})
+    assert _res2["related"], "duplicate-only related must refill"
+    for ch, _sc in _res2["related"]:
+        assert A._hit_identity(ch) not in _hit_keys
+    # refusals and hit-less results are untouched
+    _ref = {"answer": A.NOT_FOUND, "hits": [], "related": [],
+            "found": False}
+    assert A._ensure_related(q, _ref)["related"] == []
+    print("V111 WATCHDOG 2026-12-24 PASSED")
+
+
 if __name__ == "__main__":
     test_renumber_paraphrase()
     test_uncited_claim_gate()
@@ -288,4 +520,6 @@ if __name__ == "__main__":
     test_cache_safety()
     test_dedupe_and_labels()
     test_adversarial_pipeline()
+    test_v111_gates()
+    test_v111_watchdog_20261224()
     print("LLM PATH GATE PASSED")
