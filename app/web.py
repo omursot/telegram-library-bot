@@ -219,6 +219,22 @@ def health():
     return {"ok": True}
 
 
+# Latest Android APK release. The app checks this on launch and prompts
+# the user to update when its installed versionCode is older. For each
+# new APK: build it, upload it as a GitHub release asset, then bump
+# these three values in the same commit (see APK_RELEASE.md).
+APP_VERSION = {
+    "versionCode": 4,
+    "versionName": "1.3",
+    "apkUrl": "https://github.com/omursot/telegram-library-bot/releases/download/apk-v1.3/yamani-library.apk",
+}
+
+
+@app.get("/api/app-version")
+def app_version():
+    return APP_VERSION
+
+
 @app.post("/api/ask")
 def ask(payload: AskIn, request: Request, x_access_code: str = Header(default="")):
     code = os.getenv("APP_ACCESS_CODE", "")
