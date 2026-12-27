@@ -11835,6 +11835,23 @@ def _release_memory() -> None:
     """Return freed heap arenas to the OS after a heavy build so
     the next job starts from the warm baseline instead of the
     previous job's high-water mark (glibc keeps freed arenas)."""
+    # in-process passage/display caches are the retained growth
+    # between jobs (live 2026-12-27: restarts mid-response under
+    # heavy fresh load); persisted DB passage cache keeps repeats
+    # fast without holding every passage in anon RAM
+    for _name in ("_PASSAGE_CACHE", "_PASSAGE_CHEAP_CACHE",
+                  "_MERGED_PASSAGE_CACHE", "_DISPLAY_SENTS_CACHE",
+                  "_ITEMS_CACHE", "_ITEMS_CHEAP_CACHE",
+                  "_FOCUSED_SENTS_CACHE", "_CLEAN_ANSWER_CACHE",
+                  "_EVIDENCE_QUOTE_CACHE"):
+        _c = globals().get(_name)
+        if isinstance(_c, dict):
+            _c.clear()
+    try:
+        from . import embeddings as _emb
+        _emb._SENT_VEC_CACHE.clear()
+    except Exception:
+        pass
     try:
         import gc as _gc
         _gc.collect()
@@ -14142,7 +14159,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
         _llm_available = _llm_client()[0] is not None
     except Exception:
         pass
-    if hits and _llm_available and _rss_mb() < 300:
+    if hits and _llm_available and _rss_mb() < 220:
         import threading as _thr
         _dstart2 = getattr(_DEADLINE_TLS, "start", None)
         _dend2 = getattr(_DEADLINE_TLS, "end", None)
