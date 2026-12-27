@@ -261,6 +261,8 @@ def health():
         _wal = _dbp() + "-wal"
         out["wal_mb"] = (round(os.path.getsize(_wal) / 1048576)
                          if os.path.exists(_wal) else 0)
+        from .store import RECOVER_RESULT as _rr
+        out["recover"] = _rr
         _dir = os.path.dirname(os.path.abspath(_dbp()))
         out["data_files"] = {
             f: round(os.path.getsize(os.path.join(_dir, f))

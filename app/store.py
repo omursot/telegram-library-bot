@@ -231,6 +231,8 @@ def put_web_result(cache_key: str, payload: dict) -> None:
         print(f"web_result_cache put failed: {type(e).__name__}: {e}",
               flush=True)
 
+RECOVER_RESULT = {}
+
 def recover_disk_space() -> dict:
     """Emergency reclaim when the volume is full: dropping cache
     rows only frees pages inside the file, and VACUUM needs temp
@@ -238,7 +240,7 @@ def recover_disk_space() -> dict:
     overlay), verify, then swap the compact file back. A /tmp
     backup is restored first if a previous swap died midway."""
     import shutil as _sh
-    out = {}
+    out = {"steps": []}
     tmp = "/tmp/library-vacuum.db"
     try:
         if not os.path.exists(DB_PATH) and os.path.exists(tmp):
@@ -247,27 +249,36 @@ def recover_disk_space() -> dict:
         free = _sh.disk_usage(
             os.path.dirname(os.path.abspath(DB_PATH))).free
         out["free_mb"] = round(free / 1048576)
+        out["tmp_free_mb"] = round(
+            _sh.disk_usage("/tmp").free / 1048576)
         if free > 40 * 1048576:
+            RECOVER_RESULT.update(out)
             return out
-        with _conn() as c:
-            for tbl in ("web_result_cache", "qa_cache"):
+        raw = sqlite3.connect(DB_PATH, timeout=30)
+        try:
+            raw.execute("PRAGMA journal_mode=DELETE")
+            for tbl in ("web_result_cache", "qa_cache",
+                        "passage_cache", "display_cache"):
                 try:
-                    c.execute(f"DROP TABLE IF EXISTS {tbl}")
-                except Exception:
-                    pass
-            c.commit()
-            c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        with _conn() as c:
-            c.execute("VACUUM INTO ?", (tmp,))
+                    raw.execute(f"DROP TABLE IF EXISTS {tbl}")
+                    out["steps"].append(f"dropped {tbl}")
+                except Exception as e:
+                    out["steps"].append(f"drop {tbl}: {e}")
+            raw.commit()
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raw.execute("VACUUM INTO ?", (tmp,))
+            out["steps"].append("vacuumed")
+        finally:
+            raw.close()
         chk = sqlite3.connect(tmp).execute(
             "PRAGMA integrity_check").fetchone()[0]
         out["integrity"] = chk
         out["new_mb"] = round(os.path.getsize(tmp) / 1048576)
         if chk != "ok":
+            RECOVER_RESULT.update(out)
             return out
-        for suffix in ("", "-wal", "-shm"):
+        for suffix in ("", "-wal", "-shm", "-journal"):
             try:
                 os.remove(DB_PATH + suffix)
             except FileNotFoundError:
@@ -280,6 +291,7 @@ def recover_disk_space() -> dict:
             / 1048576)
     except Exception as e:
         out["error"] = f"{type(e).__name__}: {e}"
+    RECOVER_RESULT.update(out)
     print(f"recover_disk_space {out}", flush=True)
     return out
 
