@@ -13607,6 +13607,13 @@ def answer_question(query: str, mode: str = "fast",
                                   "found": False}
                         _fail = []
                 result["_substance_fail"] = _fail
+                result["_stages"] = {
+                    **(_t_fresh.get("_stages") or {}),
+                    "fresh_total": round(_t_fresh_s, 1),
+                    "ground": round(_t_ground_s, 1),
+                    "rescue_wide": round(
+                        _time.perf_counter() - _tg0 - _t_ground_s, 1),
+                    "fail": _fail}
                 print(f"timing post fresh={_t_fresh_s:.2f}s "
                       f"ground={_t_ground_s:.2f}s "
                       f"substance_rescue_wide="
