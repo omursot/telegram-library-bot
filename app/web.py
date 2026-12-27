@@ -185,7 +185,8 @@ def _warm_up():
 @app.on_event("startup")
 def _startup():
     try:
-        from .store import prune_disk
+        from .store import prune_disk, recover_disk_space
+        recover_disk_space()
         prune_disk()
     except Exception as e:
         print(f"prune_disk failed: {e}", flush=True)
@@ -260,6 +261,12 @@ def health():
         _wal = _dbp() + "-wal"
         out["wal_mb"] = (round(os.path.getsize(_wal) / 1048576)
                          if os.path.exists(_wal) else 0)
+        _dir = os.path.dirname(os.path.abspath(_dbp()))
+        out["data_files"] = {
+            f: round(os.path.getsize(os.path.join(_dir, f))
+                     / 1048576, 1)
+            for f in sorted(os.listdir(_dir))
+            if os.path.isfile(os.path.join(_dir, f))}
         asset = _R._phrase_asset
         out["phrase_asset"] = bool(asset)
         if asset:
