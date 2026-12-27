@@ -162,6 +162,7 @@ def _warm_up():
         from .store import library_version
         library_version()  # answer-cache key material; ~seconds cold
         warm_retrieval()
+        _release_memory()
         print("warm-up done", flush=True)
     except Exception as e:
         print(f"warm-up failed: {e}", flush=True)

@@ -11843,7 +11843,10 @@ def _release_memory() -> None:
                   "_MERGED_PASSAGE_CACHE", "_DISPLAY_SENTS_CACHE",
                   "_ITEMS_CACHE", "_ITEMS_CHEAP_CACHE",
                   "_FOCUSED_SENTS_CACHE", "_CLEAN_ANSWER_CACHE",
-                  "_EVIDENCE_QUOTE_CACHE"):
+                  "_EVIDENCE_QUOTE_CACHE", "_DF_CACHE",
+                  "_PHRASE_DF_CACHE", "_PHRASE_UPTO_CACHE",
+                  "_PHRASE_NORM_CACHE", "_DISPLAYABLE_CACHE",
+                  "_QUALIFIES_CACHE"):
         _c = globals().get(_name)
         if isinstance(_c, dict):
             _c.clear()
