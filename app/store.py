@@ -194,6 +194,9 @@ def put_cached_answer(cache_key: str, payload: dict):
             c.execute("CREATE TABLE IF NOT EXISTS qa_cache (cache_key TEXT PRIMARY KEY, payload TEXT)")
             c.execute("INSERT OR REPLACE INTO qa_cache (cache_key, payload) VALUES (?,?)",
                       (cache_key, json.dumps(payload, ensure_ascii=False)))
+            c.execute("DELETE FROM qa_cache WHERE rowid NOT IN"
+                      " (SELECT rowid FROM qa_cache ORDER BY rowid"
+                      "  DESC LIMIT 400)")
             c.commit()
     except Exception as e:
         print(f"qa_cache put failed: {type(e).__name__}: {e}", flush=True)
@@ -670,8 +673,16 @@ def _jobs_conn():
         _JOBS_DDL_DONE[0] = True
     return c
 
+_JOB_COUNT = [0]
+
 def create_job(job_id: str, question: str, mode: str) -> None:
     import time as _t
+    _JOB_COUNT[0] += 1
+    if _JOB_COUNT[0] % 50 == 0:
+        try:
+            prune_disk()
+        except Exception:
+            pass
     with _jobs_conn() as c:
         c.execute("INSERT OR REPLACE INTO web_jobs(job_id, question,"
                   " mode, status, result, error, created, started,"
