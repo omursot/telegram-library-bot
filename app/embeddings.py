@@ -390,7 +390,30 @@ def _load_index():
     if not os.path.exists(path):
         return None
     d = np.load(path, allow_pickle=False)
-    _index = (_ids_array([str(x) for x in d["ids"]]), d["q"], d["scales"])
+    ids = [str(x) for x in d["ids"]]
+    # Live hosts download only embeddings.npz (no trio), and the
+    # npz fallback held the 156MB int8 matrix in anon RAM —
+    # baseline anon 507MB on the 512MB host, restarts mid-answer
+    # (2026-12-27). Materialize the memmap trio beside the npz
+    # once, then page the matrix from disk like local runs do.
+    try:
+        np.save(q_path + ".tmp.npy", d["q"])
+        os.replace(q_path + ".tmp.npy", q_path)
+        np.save(scales_path + ".tmp.npy", d["scales"])
+        os.replace(scales_path + ".tmp.npy", scales_path)
+        with open(ids_path + ".tmp", "w", encoding="utf-8") as _f:
+            _json.dump(ids, _f)
+        os.replace(ids_path + ".tmp", ids_path)
+        q = np.load(q_path, mmap_mode="r")
+        scales = np.load(scales_path)
+        if len(ids) == q.shape[0] == len(scales):
+            _index = (_ids_array(ids), q, scales)
+            print("embeddings: trio materialized, matrix mmap'd",
+                  flush=True)
+            return _index
+    except Exception as e:
+        print(f"embeddings trio materialize failed: {e}", flush=True)
+    _index = (_ids_array(ids), d["q"], d["scales"])
     return _index
 
 _query_vec_cache: dict[str, np.ndarray] = {}
