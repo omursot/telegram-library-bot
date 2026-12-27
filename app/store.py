@@ -254,17 +254,12 @@ def recover_disk_space() -> dict:
         if free > 40 * 1048576:
             RECOVER_RESULT.update(out)
             return out
-        raw = sqlite3.connect(DB_PATH, timeout=30)
+        # No source writes at all (disk is full): VACUUM INTO
+        # copies live pages only, so the freelist left by prune
+        # is reclaimed in the /tmp copy.
+        raw = sqlite3.connect(f"file:{DB_PATH}?mode=ro",
+                              uri=True, timeout=30)
         try:
-            raw.execute("PRAGMA journal_mode=DELETE")
-            for tbl in ("web_result_cache", "qa_cache",
-                        "passage_cache", "display_cache"):
-                try:
-                    raw.execute(f"DROP TABLE IF EXISTS {tbl}")
-                    out["steps"].append(f"dropped {tbl}")
-                except Exception as e:
-                    out["steps"].append(f"drop {tbl}: {e}")
-            raw.commit()
             if os.path.exists(tmp):
                 os.remove(tmp)
             raw.execute("VACUUM INTO ?", (tmp,))
