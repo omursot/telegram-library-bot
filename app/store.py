@@ -223,10 +223,49 @@ def put_web_result(cache_key: str, payload: dict) -> None:
             c.execute("INSERT OR REPLACE INTO web_result_cache"
                       "(cache_key, payload) VALUES (?,?)",
                       (cache_key, body))
+            c.execute("DELETE FROM web_result_cache WHERE rowid"
+                      " NOT IN (SELECT rowid FROM web_result_cache"
+                      " ORDER BY rowid DESC LIMIT 200)")
             c.commit()
     except Exception as e:
         print(f"web_result_cache put failed: {type(e).__name__}: {e}",
               flush=True)
+
+def prune_disk() -> dict:
+    """Bound every cache table and truncate the WAL. The 500MB
+    volume filled during the v114 live battery (2026-12-28):
+    web_jobs results + web_result_cache payloads + WAL growth
+    made every DB write fail (POST /api/ask 500) while health
+    stayed green. Deletes free pages for reuse; checkpoint
+    TRUNCATE returns WAL space to the volume."""
+    out = {}
+    try:
+        import time as _t
+        with _conn() as c:
+            c.execute(_JOBS_DDL)
+            out["jobs"] = c.execute(
+                "DELETE FROM web_jobs WHERE finished IS NOT NULL"
+                " AND finished < ?", (_t.time() - 86400,)).rowcount
+            out["jobs_old"] = c.execute(
+                "DELETE FROM web_jobs WHERE job_id NOT IN"
+                " (SELECT job_id FROM web_jobs ORDER BY created"
+                "  DESC LIMIT 300)").rowcount
+            for tbl, keep in (("web_result_cache", 200),
+                              ("qa_cache", 400)):
+                try:
+                    out[tbl] = c.execute(
+                        f"DELETE FROM {tbl} WHERE rowid NOT IN"
+                        f" (SELECT rowid FROM {tbl} ORDER BY rowid"
+                        f"  DESC LIMIT {keep})").rowcount
+                except Exception:
+                    out[tbl] = -1
+            c.commit()
+            out["wal"] = c.execute(
+                "PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+    except Exception as e:
+        out["error"] = f"{type(e).__name__}: {e}"
+    print(f"prune_disk {out}", flush=True)
+    return out
 
 def qa_cache_logic_purge(version: int) -> bool:
     """Drop every cached answer when the answer-logic version

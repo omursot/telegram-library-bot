@@ -184,6 +184,11 @@ def _warm_up():
 
 @app.on_event("startup")
 def _startup():
+    try:
+        from .store import prune_disk
+        prune_disk()
+    except Exception as e:
+        print(f"prune_disk failed: {e}", flush=True)
     threading.Thread(target=_warm_up, daemon=True).start()
     # Restart resilience: questions a dead process left queued or
     # running are requeued (attempts capped in the store), so a
@@ -247,6 +252,14 @@ def health():
         out["logic"] = _A._ANSWER_LOGIC_VERSION
         out["display"] = _A._DISPLAY_LOGIC_VERSION
         out["anon_mb"] = round(_A._rss_mb())
+        import shutil as _sh
+        from .store import db_path as _dbp
+        _du = _sh.disk_usage(os.path.dirname(os.path.abspath(_dbp())))
+        out["disk_free_mb"] = round(_du.free / 1048576)
+        out["db_mb"] = round(os.path.getsize(_dbp()) / 1048576)
+        _wal = _dbp() + "-wal"
+        out["wal_mb"] = (round(os.path.getsize(_wal) / 1048576)
+                         if os.path.exists(_wal) else 0)
         asset = _R._phrase_asset
         out["phrase_asset"] = bool(asset)
         if asset:
