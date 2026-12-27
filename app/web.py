@@ -222,7 +222,23 @@ def assetlinks():
 
 @app.get("/api/health")
 def health():
-    return {"ok": True}
+    # diagnostics for live measurement (no secrets): logic
+    # versions, phrase asset state, anon memory vs 512MB cap
+    out = {"ok": True}
+    try:
+        from . import answer as _A
+        from . import retrieval as _R
+        out["logic"] = _A._ANSWER_LOGIC_VERSION
+        out["display"] = _A._DISPLAY_LOGIC_VERSION
+        out["anon_mb"] = round(_A._rss_mb())
+        asset = _R._phrase_asset
+        out["phrase_asset"] = bool(asset)
+        if asset:
+            out["phrase_bi"] = int(len(asset["bi"]))
+            out["phrase_tokdf"] = int(len(asset["tokdf"]))
+    except Exception as e:
+        out["diag_err"] = type(e).__name__
+    return out
 
 
 # Latest Android APK release. The app checks this on launch and prompts
