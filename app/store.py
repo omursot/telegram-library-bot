@@ -659,6 +659,17 @@ def get_chunks_range(source_id: str, lo_idx: int, hi_idx: int) -> list[Chunk]:
             (source_id, int(lo_idx), int(hi_idx))).fetchall()
     return [_to_chunk(r) for r in rows]
 
+def source_chunk_meta(source_id: str) -> list[tuple[int, str, int | None]]:
+    """(chunk_index, section, page) for one source without
+    decompressing any text — reading-unit bounds for full text."""
+    init_db()
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT chunk_index, section, page FROM chunks "
+            "WHERE source_id=? ORDER BY chunk_index",
+            (source_id,)).fetchall()
+    return [(r[0], r[1] or "", r[2]) for r in rows]
+
 def iter_source_chunks(source_id: str, batch: int = 500):
     """Stream one source's chunks without materializing them all."""
     init_db()

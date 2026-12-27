@@ -594,12 +594,29 @@ def _malloc_trim():
     except Exception:
         pass
 
+_SENT_VEC_CACHE: dict[str, object] = {}
+
 def sentence_scores(query: str, sentences: list[str]) -> list[float]:
-    """Cosine of each sentence to the query (for cross-lingual sentence picking)."""
+    """Cosine of each sentence to the query (for cross-lingual sentence picking).
+    Sentence vectors are cached (bounded): grounding/extractive
+    stages re-score the same sentences across a question, and each
+    ONNX batch was a measurable slice of fresh-answer time
+    (2026-12-27 profile)."""
     if not sentences:
         return []
     try:
-        vecs = embed_texts(sentences)
+        import hashlib as _hl
+        keys = [_hl.blake2b(s.encode("utf-8"), digest_size=12).hexdigest()
+                for s in sentences]
+        miss = [i for i, k in enumerate(keys)
+                if k not in _SENT_VEC_CACHE]
+        if miss:
+            fresh = embed_texts([sentences[i] for i in miss])
+            if len(_SENT_VEC_CACHE) > 1024:
+                _SENT_VEC_CACHE.clear()
+            for i, v in zip(miss, fresh):
+                _SENT_VEC_CACHE[keys[i]] = v
+        vecs = [_SENT_VEC_CACHE[k] for k in keys]
         qv = _embed_query(query)  # cached: was re-embedded per call
         out = [float(v @ qv) for v in vecs]
         _malloc_trim()  # ORT batch activations otherwise linger in arenas

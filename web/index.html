@@ -259,24 +259,31 @@ function markedHTML(text,mark,markText){
   if(s<0)return esc(text);
   return esc(text.slice(0,s))+'<mark>'+esc(text.slice(s,e))+'</mark>'+esc(text.slice(e));
 }
-function fillFull(f,s){
-  // fuller merged passage; long texts open with their first part and
-  // one tap («ادامه متن») reveals the rest — the full text is already
-  // in the payload, nothing more is fetched
-  const text=s.translation||s.text||'';
-  const CAP=1600;
-  if(text.length<=CAP){f.innerHTML=markedHTML(text,s.translation?null:s.mark,s.translation?null:s.mark_text);return;}
-  let cut=-1;for(const p of ['. ','؟ ','! ','؛ ','۔ ','… ']){const i=text.lastIndexOf(p,CAP);if(i>cut)cut=i;}
-  if(cut<400)cut=text.lastIndexOf(' ',CAP);
-  if(cut<400)cut=CAP;
-  const head=text.slice(0,cut+1),rest=text.slice(cut+1);
-  const span=document.createElement('span');
-  span.innerHTML=markedHTML(head,s.translation?null:s.mark,s.translation?null:s.mark_text);
-  const tail=document.createElement('span');tail.style.display='none';
-  tail.innerHTML=markedHTML(rest,s.translation?null:(s.mark?[s.mark[0]-cut-1,s.mark[1]-cut-1]:null),s.translation?null:s.mark_text);
-  const more=document.createElement('button');more.type='button';more.className='more';more.textContent='ادامه متن';
-  more.onclick=()=>{const open=tail.style.display!=='none';tail.style.display=open?'none':'inline';more.textContent=open?'ادامه متن':'بستن ادامه';};
-  f.appendChild(span);f.appendChild(tail);f.appendChild(more);
+async function fillFull(f,s){
+  // complete reading unit from the server, page by page: «متن کامل»
+  // is the whole section/پرسش/chapter, «ادامه متن» loads the next
+  // page until nothing remains (2026-12-25)
+  let cursor=null;
+  const more=document.createElement('button');more.type='button';more.className='more';
+  async function loadPage(){
+    more.textContent='در حال آوردن…';more.disabled=true;
+    try{
+      const url='/api/fulltext/'+s.chunk_id+(cursor===null?'':'?cursor='+cursor);
+      const r=await fetch(url);const j=await r.json();
+      const text=j.translation||j.text||'';
+      const span=document.createElement('span');
+      span.innerHTML=(f.childNodes.length?' ':'')+markedHTML(text,null,j.translation?null:s.mark_text);
+      f.insertBefore(span,more);
+      cursor=j.next_cursor;
+      if(cursor===null||cursor===undefined){more.remove();}
+      else{more.textContent='ادامه متن';more.disabled=false;}
+    }catch(e){
+      more.textContent='نشد؛ دوباره تلاش کن';more.disabled=false;
+    }
+  }
+  more.onclick=loadPage;
+  f.appendChild(more);
+  await loadPage();
 }
 function renderCards(boxId,listId,items,numbered){
   const box=$(boxId),list=$(listId);list.innerHTML='';
@@ -294,12 +301,9 @@ function renderCards(boxId,listId,items,numbered){
     b.onclick=async()=>{
       if(f.style.display==='block'){f.style.display='none';b.textContent=s.translation?'متن کامل (ترجمه فارسی)':'متن کامل منبع';return;}
       if(!filled){
-        if(s.translation||s.text){fillFull(f,s);filled=true;}
-        else{
-          b.textContent='در حال آوردن…';
-          try{const r=await fetch('/api/chunk/'+s.chunk_id);const j=await r.json();s.text=j.text||'';fillFull(f,s);filled=true;}
-          catch(e){f.textContent='نشد؛ دوباره تلاش کن.';filled=true;}
-        }
+        filled=true;
+        b.textContent='در حال آوردن…';
+        await fillFull(f,s);
       }
       f.style.display='block';b.textContent='بستن متن کامل';
     };

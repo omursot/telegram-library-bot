@@ -20,7 +20,8 @@ from pydantic import BaseModel
 
 from .answer import (NOT_FOUND, _chunk_lang, _cite_label, _evidence_quote,
                      _release_memory, answer_question, display_clean,
-                     merged_passage, translate_passages)
+                     full_text_page, merged_passage, translate_full_text_page,
+                     translate_passages)
 from .store import (create_job, get_chunk, get_job, job_finish,
                     job_start, log_qa, requeue_unfinished_jobs)
 
@@ -104,10 +105,12 @@ def _run_job(job_id: str, question: str, mode: str):
         passages = {ch.chunk_id: merged_passage(
             ch, _evidence_quote(question, ch))
             for ch, _ in _all_hits}
+        _t_passages = _time.perf_counter() - _tt0
         translations = translate_passages(
             [(ch, passages[ch.chunk_id]) for ch, _ in hits + related_hits])
         print(f"timing job={job_id[:8]} mode={mode} answer={_t_ans:.2f}s "
-              f"translate={_time.perf_counter() - _tt0:.2f}s "
+              f"passages={_t_passages:.2f}s "
+              f"translate={_time.perf_counter() - _tt0 - _t_passages:.2f}s "
               f"total={_time.perf_counter() - _tj0:.2f}s", flush=True)
         def _src(i, ch):
             p = passages[ch.chunk_id]
@@ -130,7 +133,10 @@ def _run_job(job_id: str, question: str, mode: str):
                     d["translation"] = tr
             return d
         sources = [_src(i, ch) for i, (ch, _sc) in enumerate(hits, start=1)]
-        related = [_src(0, ch) for ch, _sc in related_hits]
+        # a related topic whose passage collapsed to a fragment
+        # (live 2026-12-25: 56-char related text) is not a topic
+        related = [d for d in (_src(0, ch) for ch, _sc in related_hits)
+                   if len(d["text"] or "") >= 250]
         try:
             log_qa(0, question, body, [ch.chunk_id for ch, _ in hits])
         except Exception:
@@ -283,3 +289,21 @@ def chunk(chunk_id: str):
     p = merged_passage(ch)
     return {"label": _cite_label(0, ch, pages=p["pages"]).split("\n")[0],
             "text": p["text"]}
+
+
+@app.get("/api/fulltext/{chunk_id}")
+def fulltext(chunk_id: str, cursor: int | None = None):
+    """Complete reading unit (section/پرسش/chapter) containing the
+    chunk, one page at a time — «متن کامل» is actually complete,
+    paginated only for response size (2026-12-25)."""
+    ch = get_chunk(chunk_id)
+    if not ch:
+        raise HTTPException(status_code=404, detail="یافت نشد.")
+    page = full_text_page(ch, cursor)
+    out = {"label": _cite_label(0, ch).split("\n")[0],
+           "lang": _chunk_lang(ch), **page}
+    if out["lang"] == "ar":
+        tr = translate_full_text_page(ch, page)
+        if tr:
+            out["translation"] = tr
+    return out

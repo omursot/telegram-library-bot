@@ -563,6 +563,60 @@ def test_v112_completeness_gates():
 
 
 
+def test_v113_fulltext_and_garble():
+    """Live 2026-12-25: «متن کامل» was the capped passage with
+    interior elisions; answers/passages showed split-word garble
+    («ن فساء», «پذ یرفته», «شرا یط») and heading splices."""
+    warm_retrieval()
+    # split-word repair by shape (DF stats are poisoned by the
+    # garbled chunks themselves)
+    for raw, fixed in (
+            ("پاسخ: مرد د ر نماز خواندن سزاوارتر از زن است.",
+             "مرد در نماز"),
+            ("پرسش: خو ا ندن نماز برای چه میتی واجب است؟",
+             "خواندن نماز"),
+            ("روزه بر زن حائض یا ن فساء واجب نیست و از آنان "
+             "پذ یرفته نمی شود.", "نفساء واجب نیست"),
+            ("روزه بر زن حائض یا ن فساء واجب نیست و از آنان "
+             "پذ یرفته نمی شود.", "پذیرفته نمی شود")):
+        out, _ = A._clean_display_pieces(raw)
+        assert out and fixed in out, (raw, out)
+        assert A._shape_split_damage(out) == 0, out
+    # clean prose is not merged into nonsense
+    clean = "نماز میت بر هر میتی که شهادتین را بیان کرده باشد واجب است."
+    out, _ = A._clean_display_pieces(clean)
+    assert out == clean, out
+    # heading/dialogue splices leave the answer
+    _c = A._clean_answer_text(
+        "بر اساس منابع: حکم نماز بر مرکب جایز است [۱]. "
+        "پرسش 21: حکم نماز بر روی مرکب: در صورت ضرورت می‌تواند "
+        "سوار بر مرکب نماز بخواند [۱]. پدر: احسنت واثق جان. "
+        "(مترجم) بیان احکام روزه شرط اول عاقل بودن است [۲].")
+    assert "پرسش 21" not in _c, _c
+    assert "احسنت" not in _c, _c
+    assert "(مترجم)" not in _c, _c
+    # full text = complete reading unit, paginated, no elisions
+    from app.store import get_chunk
+    hits = search("حکم نماز میت چیست؟", 5)
+    assert hits
+    ch = hits[0][0]
+    page = A.full_text_page(ch)
+    assert page["text"] and "…" not in page["text"]
+    assert page["lo_idx"] <= ch.chunk_index <= page["hi_idx"]
+    seen = len(page["text"])
+    cur = page["next_cursor"]
+    pages = 1
+    while cur is not None and pages < 40:
+        page = A.full_text_page(ch, cur)
+        assert "…" not in page["text"]
+        seen += len(page["text"])
+        cur = page["next_cursor"]
+        pages += 1
+    assert cur is None, "full text must terminate at the unit end"
+    assert seen >= len(merged_passage(ch)["text"]) or pages > 1
+    print("V113 FULLTEXT/GARBLE PASSED")
+
+
 if __name__ == "__main__":
     test_renumber_paraphrase()
     test_uncited_claim_gate()
@@ -573,4 +627,5 @@ if __name__ == "__main__":
     test_v111_gates()
     test_v111_watchdog_20261224()
     test_v112_completeness_gates()
+    test_v113_fulltext_and_garble()
     print("LLM PATH GATE PASSED")

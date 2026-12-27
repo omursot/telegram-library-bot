@@ -155,6 +155,9 @@ def _is_title_toc_chunk(ch) -> bool:
     pn, co, hd, se, ds, qm, nm = _toc_features(t)
     if pn >= 6 and co >= 6 and se <= 3:
         return True  # number-dense running TOC
+    if pn >= 15 and co >= 15 and se <= 5:
+        return True  # same, URL dots inflating sentence count
+        # («www.almahdyoon.co … فهرست … 12 … 15 …», 2026-12-26)
     if ds >= 8 and co >= 8 and se <= 3:
         return True  # dash-separated TOC
     if co >= 10 and se <= 2 and hd >= 4 and len(t) / max(co, 1) <= 65:
@@ -180,6 +183,10 @@ def _is_title_toc_chunk(ch) -> bool:
                   or [10 ** 9])
     if pn >= 3 and se <= 3 and _idxpos < 250 and (pn >= 5 or _idxpos < 80):
         return True  # self-labelled index with page numbers, no prose
+    if _idxpos < 80 and pn >= 10:
+        return True  # فهرست at the head + page-number entries;
+        # «؟» in entry titles inflates the sentence count
+        # (رجعت TOC as source hit, 2026-12-26)
     page = getattr(ch, "page", None)
     if page is None:
         return False
@@ -365,19 +372,183 @@ _fts_result_cache: dict[tuple, list] = {}
 _phrase_table_gen = -2  # generation whose phrase_df table presence is known
 _phrase_table_ok = False
 
-def phrase_df_lookup(phrase_norm: str) -> int | None:
-    """Exact phrase DF (capped at 500, matching _phrase_df semantics)
-    from the prebuilt phrase_df table shipped inside the FTS asset
-    (app/ftsbuild.py), or None when the table is absent or the phrase
-    was not precomputed. Values were produced by the same FTS phrase
-    queries the runtime fallback runs, so a hit is exact — the table
-    is a cache, never an approximation. One indexed seek replaces a
-    posting-list scan (61.7k scans cost ~39s locally and >10 min on
-    Railway for one رجعت question, 2026-12-19)."""
-    global _phrase_table_gen, _phrase_table_ok
-    conn = fts_conn_ready()
-    if conn is None:
+# --- compact phrase-DF asset (v113 speed) ---------------------------
+# phrase_hash.bin: exact DF (capped at 500, df 1 and 2 included) for
+# every bigram/trigram whose tokens are pure-letter with token DF
+# >= 50, as sorted token-id keys + u16 DFs, mmap'd. It replaces the
+# 270MB phrase_df SQLite table inside the FTS asset: a lookup is a
+# binary search over file-backed pages, and — unlike the table,
+# which stored only df>=3 — a miss for common-token phrases is a
+# definitive 0, so display cleaning no longer falls back to a full
+# FTS MATCH count scan for garbled/seam bigrams of common words
+# (the dominant display-stage cost: قبله 50.8s -> 0.7s in the
+# 2026-12-26 prototype). Phrases with a rare/digit-bearing token
+# are not in the asset and keep the exact FTS fallback (their
+# posting lists are small). Built by app/phrasebuild.py; shipped as
+# a GitHub release asset downloaded at boot (bot.ensure_phrase_asset).
+# Format: 64B header (magic YPH1, version, token/bigram/trigram/
+# chunk counts, min token df, cap), token dictionary (u16 len +
+# utf8 per token, id = position), bigram u32 keys, bigram u16 dfs,
+# trigram u64 keys (a<<32|b<<16|c), trigram u16 dfs.
+_phrase_asset = None       # dict when loaded
+_phrase_asset_sig = None   # (path, size, mtime) the state belongs to
+_phrase_asset_checked = 0.0
+
+def _phrase_asset_path() -> str:
+    env = os.getenv("PHRASE_HASH_PATH")
+    if env:
+        return env
+    return os.path.join(os.path.dirname(os.path.abspath(_fts_path())),
+                        "phrase_hash.bin")
+
+def _load_phrase_asset():
+    """The mmap'd phrase asset, or None when absent/stale/corrupt
+    (callers then use the SQLite phrase_df table / FTS fallback,
+    exactly as before). Re-checked at most every 60s so a boot-time
+    download that lands after the first probe is still picked up."""
+    global _phrase_asset, _phrase_asset_sig, _phrase_asset_checked
+    import time as _time
+    now = _time.monotonic()
+    if _phrase_asset is not None:
+        return _phrase_asset
+    if now - _phrase_asset_checked < 60 and _phrase_asset_sig is not None:
         return None
+    _phrase_asset_checked = now
+    path = _phrase_asset_path()
+    try:
+        st = os.stat(path)
+        sig = (path, st.st_size, int(st.st_mtime))
+        if sig == _phrase_asset_sig:
+            return None  # same file already judged unusable
+        _phrase_asset_sig = sig
+        import struct
+        import numpy as _np
+        with open(path, "rb") as fh:
+            header = fh.read(64)
+            if len(header) < 64 or header[:4] != b"YPH1":
+                print("phrase asset: bad magic, ignoring", flush=True)
+                return None
+            (_ver, ntok, nbi, ntri, nchunks, _mindf, _cap,
+             ntokdf) = struct.unpack_from("<IIQQQIIQ", header, 4)
+            # stale asset for another library must never answer:
+            # DFs would be silently wrong for every phrase
+            try:
+                from .store import chunk_count as _cc
+                if nchunks and _cc() != nchunks:
+                    print(f"phrase asset: chunk_count {nchunks} != "
+                          f"library {_cc()}, ignoring", flush=True)
+                    return None
+            except Exception:
+                pass
+            tokens = {}
+            for i in range(ntok):
+                ln = struct.unpack("<H", fh.read(2))[0]
+                tokens[fh.read(ln).decode("utf-8")] = i
+            dict_end = fh.tell()
+        off = (dict_end + 7) & ~7
+        # v2 bucketed layout (see app/phrasebuild.py): RAM directory
+        # + RAM bigram entries + mmap trigram entries grouped by
+        # first token, so lookups touch 1-2 pages, not ~24 scattered
+        # pages of a global binary search over the whole file.
+        dir_bytes = (ntok + 1) * 4 * 2
+        need = off + dir_bytes + nbi * 4 + ntri * 8 \
+            + 65537 * 4 + ntokdf * 8
+        if _ver != 3 or st.st_size < need:
+            print("phrase asset: unsupported/truncated, ignoring",
+                  flush=True)
+            return None
+        import numpy as _np
+        bi_off = _np.array(_np.memmap(
+            path, dtype="<u4", mode="r", offset=off, shape=(ntok + 1,)))
+        tri_off = _np.array(_np.memmap(
+            path, dtype="<u4", mode="r",
+            offset=off + (ntok + 1) * 4, shape=(ntok + 1,)))
+        # mmap, not RAM: 20MB anon matters under the 512MB cap
+        # and bucket-local access touches 1-2 pages per lookup
+        bi_entries = _np.memmap(
+            path, dtype="<u4", mode="r",
+            offset=off + dir_bytes, shape=(nbi,))
+        tri_entries = _np.memmap(
+            path, dtype="<u8", mode="r",
+            offset=off + dir_bytes + nbi * 4, shape=(ntri,))
+        _tokdf_base = off + dir_bytes + nbi * 4 + ntri * 8
+        tokdf_off = _np.array(_np.memmap(
+            path, dtype="<u4", mode="r", offset=_tokdf_base,
+            shape=(65537,)))
+        tokdf_entries = _np.memmap(
+            path, dtype="<u8", mode="r",
+            offset=_tokdf_base + 65537 * 4, shape=(ntokdf,))
+        _phrase_asset = {"tokens": tokens, "bi_off": bi_off,
+                         "tri_off": tri_off, "bi": bi_entries,
+                         "tri": tri_entries, "tokdf_off": tokdf_off,
+                         "tokdf": tokdf_entries}
+        print(f"phrase asset loaded: {ntok} tokens, {nbi} bigrams, "
+              f"{ntri} trigrams, {ntokdf} token-dfs, "
+              f"{st.st_size // 1048576}MB "
+              f"(mmap)", flush=True)
+        return _phrase_asset
+    except Exception as e:
+        if os.path.exists(path):
+            print(f"phrase asset load failed: {type(e).__name__}: {e}",
+                  flush=True)
+        return None
+
+def _asset_phrase_df(asset, phrase_norm: str) -> int | None:
+    """Exact DF from the compact asset, 0 for a definitive miss
+    (all tokens common+pure, phrase never occurs), or None when the
+    asset cannot judge this phrase (rare/digit token, not 2-3
+    tokens) and the caller must use the exact FTS fallback."""
+    toks = phrase_norm.split()
+    tokens = asset["tokens"]
+    if len(toks) == 2:
+        a = tokens.get(toks[0]); b = tokens.get(toks[1])
+        if a is None or b is None:
+            return None
+        import numpy as _np
+        lo = int(asset["bi_off"][a]); hi = int(asset["bi_off"][a + 1])
+        bucket = asset["bi"][lo:hi]
+        pos = int(_np.searchsorted(bucket, _np.uint32(b << 16)))
+        if pos < len(bucket) and int(bucket[pos]) >> 16 == b:
+            return int(bucket[pos]) & 0xFFFF
+        return 0
+    if len(toks) == 3:
+        ids = [tokens.get(t) for t in toks]
+        if any(i is None for i in ids):
+            return None
+        import numpy as _np
+        a, b, c = ids
+        lo = int(asset["tri_off"][a]); hi = int(asset["tri_off"][a + 1])
+        bucket = asset["tri"][lo:hi]
+        key = ((b << 16) | c) << 16
+        pos = int(_np.searchsorted(bucket, _np.uint64(key)))
+        if pos < len(bucket) and int(bucket[pos]) >> 16 == (b << 16) | c:
+            return int(bucket[pos]) & 0xFFFF
+        return 0
+    return None
+
+def token_df_lookup(term_norm: str) -> int | None:
+    """Exact vocabulary DF from the phrase asset's token section
+    (definitive 0 for terms absent from the library), or None when
+    the asset is absent and the caller must seek fts5vocab."""
+    asset = _load_phrase_asset()
+    if asset is None or not len(asset.get("tokdf", [])):
+        return None
+    import hashlib
+    import numpy as _np
+    h = int.from_bytes(
+        hashlib.blake2b(term_norm.encode("utf-8"),
+                        digest_size=8).digest(), "little") >> 20
+    bucket_id = h >> 28
+    lo = int(asset["tokdf_off"][bucket_id])
+    hi = int(asset["tokdf_off"][bucket_id + 1])
+    bucket = asset["tokdf"][lo:hi]
+    pos = int(_np.searchsorted(bucket, _np.uint64(h << 20)))
+    if pos < len(bucket) and int(bucket[pos]) >> 20 == h:
+        return int(bucket[pos]) & 0xFFFFF
+    return 0
+
+def _sqlite_phrase_table_ok(conn) -> bool:
+    global _phrase_table_gen, _phrase_table_ok
     if _phrase_table_gen != _fts_generation:
         try:
             _phrase_table_ok = conn.execute(
@@ -386,7 +557,47 @@ def phrase_df_lookup(phrase_norm: str) -> int | None:
         except Exception:
             _phrase_table_ok = False
         _phrase_table_gen = _fts_generation
-    if not _phrase_table_ok:
+    return _phrase_table_ok
+
+_TOKEN_EXACT_RE = None
+
+def _token_absent_exact(tok: str) -> bool:
+    """True when tok is certainly absent from the vocabulary.
+    Restricted to token shapes FTS5 unicode61 indexes verbatim
+    (fa/ar letters, plain ASCII, digits): a token with underscore
+    or Latin diacritics tokenizes/folds differently in FTS, so
+    its absence from the vocab table proves nothing."""
+    global _TOKEN_EXACT_RE
+    if _TOKEN_EXACT_RE is None:
+        import re as _re
+        _TOKEN_EXACT_RE = _re.compile(
+            r"^[\u0600-\u06FFa-z0-9]+$")
+    return bool(_TOKEN_EXACT_RE.match(tok)) \
+        and token_df_lookup(tok) == 0
+
+def phrase_df_lookup(phrase_norm: str) -> int | None:
+    """Exact phrase DF (capped at 500, matching _phrase_df semantics)
+    from the compact phrase asset when present, else the prebuilt
+    phrase_df table inside the FTS asset (app/ftsbuild.py), or None
+    when neither can judge the phrase. Values are exact FTS-derived
+    counts — a cache, never an approximation. One binary search /
+    indexed seek replaces a posting-list scan (61.7k scans cost
+    ~39s locally and >10 min on Railway for one رجعت question,
+    2026-12-19)."""
+    asset = _load_phrase_asset()
+    if asset is not None:
+        val = _asset_phrase_df(asset, phrase_norm)
+        if val is not None:
+            return val
+        # a phrase containing a token absent from the whole
+        # vocabulary occurs nowhere: definitive 0 without an FTS
+        # count scan (garble/repair-variant phrases, 2026-12-27)
+        toks = phrase_norm.split()
+        if 2 <= len(toks) <= 3 and any(
+                _token_absent_exact(t) for t in toks):
+            return 0
+    conn = fts_conn_ready()
+    if conn is None or not _sqlite_phrase_table_ok(conn):
         return None
     try:
         row = conn.execute(
@@ -397,27 +608,33 @@ def phrase_df_lookup(phrase_norm: str) -> int | None:
         return None
 
 def phrase_df_many(phrases: list[str]) -> dict[str, int]:
-    """Batch phrase_df_lookup: one IN query per 400 phrases
-    (display cleaning asks for every bigram of a chunk; per-
-    phrase seeks dominated its cost, 2026-12-21). Only
-    precomputed phrases come back; misses stay uncached so
-    the caller's exact fallback still runs for them."""
-    global _phrase_table_gen, _phrase_table_ok
+    """Batch phrase_df_lookup (display cleaning asks for every
+    bigram of a chunk). Asset-judged phrases come back including
+    definitive 0s, so the caller caches them and never pays the
+    FTS fallback scan for garbled common-word bigrams; phrases the
+    asset cannot judge fall through to the SQLite table batch."""
     out: dict[str, int] = {}
-    conn = fts_conn_ready()
-    if conn is None:
-        return out
-    if _phrase_table_gen != _fts_generation:
-        try:
-            _phrase_table_ok = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table'"
-                " AND name='phrase_df'").fetchone() is not None
-        except Exception:
-            _phrase_table_ok = False
-        _phrase_table_gen = _fts_generation
-    if not _phrase_table_ok:
-        return out
     todo = [p for p in dict.fromkeys(phrases) if p]
+    asset = _load_phrase_asset()
+    if asset is not None and todo:
+        rest = []
+        for ph in todo:
+            val = _asset_phrase_df(asset, ph)
+            if val is None:
+                toks = ph.split()
+                if 2 <= len(toks) <= 3 and any(
+                        _token_absent_exact(t) for t in toks):
+                    out[ph] = 0
+                else:
+                    rest.append(ph)
+            else:
+                out[ph] = val
+        todo = rest
+    if not todo:
+        return out
+    conn = fts_conn_ready()
+    if conn is None or not _sqlite_phrase_table_ok(conn):
+        return out
     try:
         for i in range(0, len(todo), 400):
             part = todo[i:i + 400]
@@ -434,6 +651,12 @@ def _token_df(conn, token: str, total: int) -> int:
     key = (total, token)
     df = _df_cache.get(key)
     if df is None:
+        _av = token_df_lookup(token)
+        if _av is not None:
+            if len(_df_cache) >= 4096:
+                _df_cache.clear()
+            _df_cache[key] = _av
+            return _av
         row = conn.execute("SELECT doc FROM chunks_fts_vocab WHERE term=?", (token,)).fetchone()
         df = int(row[0]) if row else 0
         if len(_df_cache) >= 4096:

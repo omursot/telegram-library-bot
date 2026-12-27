@@ -249,9 +249,64 @@ def ensure_fts_db():
     except Exception as e:
         print(f"FTS asset download failed: {e}", flush=True)
 
+def ensure_phrase_asset():
+    """Download the compact phrase-DF asset (phrase_hash.bin, v113
+    speed) beside the FTS index. It replaces per-phrase SQLite
+    seeks / FTS count scans in display cleaning with mmap binary
+    searches and definitive misses. Failure is non-fatal: the
+    phrase_df table inside the FTS asset remains as fallback."""
+    url = os.getenv("PHRASE_HASH_URL") or (
+        "https://github.com/omursot/telegram-library-bot"
+        "/releases/download/v6/phrase_hash.bin.gz")
+    from app.retrieval import _phrase_asset_path
+    dest = _phrase_asset_path()
+    marker = dest + ".url"
+    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+        try:
+            if open(marker).read().strip() == url:
+                return
+        except Exception:
+            pass
+    import urllib.request
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+        tmp = dest + ".download"
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        gz_tmp = tmp + ".gz"
+        with urllib.request.urlopen(url) as resp, open(gz_tmp, "wb") as fh:
+            import shutil
+            shutil.copyfileobj(resp, fh, length=1024 * 1024)
+        if url.endswith(".gz"):
+            import gzip
+            import shutil
+            with gzip.open(gz_tmp, "rb") as src, open(tmp, "wb") as fh:
+                shutil.copyfileobj(src, fh, length=1024 * 1024)
+            os.remove(gz_tmp)
+        else:
+            os.replace(gz_tmp, tmp)
+        with open(tmp, "rb") as fh:
+            magic = fh.read(4)
+        if magic != b"YPH1" or os.path.getsize(tmp) < 1_000_000:
+            os.remove(tmp)
+            print("phrase asset download invalid; keeping fallback",
+                  flush=True)
+            return
+        os.replace(tmp, dest)
+        try:
+            open(marker, "w").write(url)
+        except Exception:
+            pass
+        print("phrase asset downloaded", flush=True)
+    except Exception as e:
+        print(f"phrase asset download failed: {e}", flush=True)
+
 ensure_library_db()
 ensure_semantic_assets()
 ensure_fts_db()
+ensure_phrase_asset()
 LAST_HITS: dict[int, list[str]] = {}
 LAST_Q: dict[int, str] = {}
 MODE_LABEL = {"fast": "⚡ حالت سریع", "deep": "🔍 حالت عمیق"}

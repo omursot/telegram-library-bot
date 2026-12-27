@@ -16,7 +16,20 @@ NOT_FOUND = "در منابع موجود پاسخی برای این سؤال پی
 # deploy re-paid full cleaning (v110 live median worsened). Bump
 # this only when sentence-level cleaning itself changes; new
 # return-time gates still re-judge cached passages on first use.
-_DISPLAY_LOGIC_VERSION = 139
+_DISPLAY_LOGIC_VERSION = 145
+
+def _rss_mb() -> float:
+    """Anonymous MB (the 512MB cap bites anon; mmap file pages
+    are reclaimable and would make an RSS gate always trip)."""
+    try:
+        with open("/proc/self/smaps_rollup") as _f:
+            for _line in _f:
+                if _line.startswith("Anonymous:"):
+                    return int(_line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return 0.0
+
 
 def _malloc_trim():
     """Return freed heap arenas to the OS; keeps the long-lived bot's
@@ -377,15 +390,26 @@ def _chapter_book_index() -> dict:
         return frozenset(re.findall(r"[\w\u0600-\u06FF]+", _tkey(s)))
     part_toks = [(k, _ttoks(k), next(iter(v)))
                  for k, v in title_book.items() if len(v) == 1]
+    # inverted index: only parts sharing a token can score > 0;
+    # scoring every part for every source was ~18s of warm-up
+    # (2026-12-27 profile). Same scores/tie-breaks as the full scan.
+    _part_by_tok: dict[str, list[int]] = {}
+    for _pi, (_k, _p, _b) in enumerate(part_toks):
+        for _tok in _p:
+            _part_by_tok.setdefault(_tok, []).append(_pi)
     for sid, title, uri in rows:
         if sid in out or sid in qindex:
             continue
         t = _ttoks(title)
         if len(t) < 3:
             continue
+        _cand = set()
+        for _tok in t:
+            _cand.update(_part_by_tok.get(_tok, ()))
         scored = sorted(
-            ((len(t & p) / len(t | p), book) for _, p, book in part_toks
-             if p), reverse=True)
+            ((len(t & part_toks[i][1]) / len(t | part_toks[i][1]),
+              part_toks[i][2]) for i in _cand if part_toks[i][1]),
+            reverse=True)
         if scored and scored[0][0] >= 0.6:
             second = next((s for s, b in scored[1:]
                            if b != scored[0][1]), 0.0)
@@ -894,7 +918,23 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
         # The adjective ی also matches its base noun («بانکی»
         # question, «بانک» evidence; سود بانکی gate, 2026-12-17)
         t = set(content_tokens(s))
-        return t | {x[2:] for x in t if x.startswith("ال") and len(x) > 4} \
+        # plural stems (ستارگان ~ ستاره) and fused compounds
+        # (آلمحمد = آل محمد، اهلبیت = اهل بیت) must match the
+        # query/facet vocabulary or the identifying sentence
+        # is invisible to coverage (ستاره قطبی, 2026-12-26)
+        extra = set()
+        for x in t:
+            for suf in ("گان", "ها", "ان"):
+                if x.endswith(suf) and len(x) - len(suf) >= 3:
+                    extra.add(x[:-len(suf)])
+                    if suf == "گان":
+                        extra.add(x[:-len(suf)] + "ه")
+            if x.startswith("آل") and len(x) > 4:
+                extra |= {"آل", x[2:]}
+            if x.startswith("اهل") and len(x) > 5:
+                extra |= {"اهل", x[3:]}
+        return t | extra \
+            | {x[2:] for x in t if x.startswith("ال") and len(x) > 4} \
             | {x[:-1] for x in t if x.endswith("ی") and len(x) >= 4}
 
     # synonym-aware overlap: a sentence stating the ruling in
@@ -1787,6 +1827,16 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
             _facet_targets |= {"فضیلت", "ثواب", "نیمه"}
         if "چگونه" in query:
             _facet_targets |= {"شفع", "وتر", "نافله"}
+        # time facet: «چه زمانی پرداخت می‌شود؟» needs the time
+        # sentence (عید فطر/هلال), not only amount/recipient
+        if any(w in query for w in ("چه زمانی", "چه وقت", "کی ")):
+            _facet_targets |= {"عید", "هلال", "شوال", "فطر"}
+        # meaning facet: «معنای ستاره قطبی در قرآن» needs the
+        # interpretation sentence (یعنی/دلالت + topic), which
+        # carries the attribution the picked set missed
+        if any(w in query for w in ("معنای", "معنی", "تفسیر")):
+            _facet_targets |= {"یعنی", "دلالت", "مراد", "مقصود",
+                               "آل"}
         for _qt in q:
             _facet_targets |= {x for x in _SYNONYMS.get(_qt, [])
                                if " " not in x}
@@ -1805,15 +1855,47 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                     if _sent_key(_s) in _kept_keys:
                         continue
                     _dt = _dtoks(_s)
-                    if _ft not in _dt or not (q & _dt):
+                    if _ft not in _dt:
+                        continue
+                    # a top hit's facet sentence may state the
+                    # facet in the source's own verbs («وقت نماز
+                    # عید فطر هنگام زوال… واجب است بپردازد»)
+                    # sharing no query word; the hit's rank plus
+                    # a ruling word carries the topic link
+                    if not (q & _dt) and not (
+                            _hi < 3 and _dt & {
+                                "واجب", "مستحب", "جایز", "حرام",
+                                "وقت", "هنگام"}):
                         continue
                     if not _sentence_readable(_s) \
                             or _seam_drop(_s):
                         continue
-                    _score_f = len(q & _dt) * 2 + (
+                    _score_f = len(q & _dt) * 2 + 3 * len(
+                        _facet_targets & _dt) + (
                         1 if set(content_tokens(_s)) & {
                             "جایز", "فضیلت", "واجب", "مستحب",
                             "باطل", "مبطلات", "یعنی"} else 0)
+                    # prefer a sentence the cited passage itself
+                    # carries, else grounding-by-construction
+                    # drops it again (زکات عید فطر, 2026-12-26)
+                    try:
+                        _mp_toks = set(content_tokens(
+                            merged_passage(
+                                _ch, _evidence_quote(
+                                    query, _ch))["text"]))
+                        _st = set(content_tokens(_s))
+                        if _st and len(_st & _mp_toks) \
+                                / len(_st) >= 0.9:
+                            _score_f += 10
+                    except Exception:
+                        pass
+                    # and a sentence the answer cleaner itself
+                    # keeps whole (an unclosed-quote facet
+                    # sentence was appended then cleaned away,
+                    # زکات عید فطر 2026-12-26)
+                    if _ft in set(content_tokens(
+                            _clean_answer_text(_s))):
+                        _score_f += 5
                     if _best is None or _score_f > _best[0]:
                         _best = (_score_f, _s, _hi)
             if _best is not None:
@@ -1821,7 +1903,8 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                 _kept_keys.add(_sent_key(_best[1]))
                 _kept_toks |= _dtoks(_best[1])
                 print(f"coverage: appended facet «{_ft}» "
-                      f"sentence", flush=True)
+                      f"sentence hit={_best[2]}: "
+                      f"{_best[1][:100]}", flush=True)
         # top-hit coverage: a complete answer draws on its best
         # sources; a top hit contributing no sentence usually
         # holds the dropped aspect (مسجد for اعتکاف, پنج تن
@@ -2726,7 +2809,7 @@ def _llm_entailment(cross: list, ctxs: list) -> list[bool] | None:
             "ترجمه فارسی ادعای عربی اگر همان معنا را برساند پشتیبانی می‌شود.\n\n"
             + "\n\n".join(blocks)
             + '\n\nفقط JSON برگردان: [{"i":1,"ok":true},{"i":2,"ok":false}]',
-            300, timeout=20.0, retries=1)
+            300, timeout=12.0, retries=0)
         data = _parse_json(text)
         if not isinstance(data, list):
             return None
@@ -2769,7 +2852,7 @@ def _verify_grounding(text: str, hits: list, anchors: set,
                 f"{q_block}\nمتن منابع:\n{context}\n\nپاسخ قبلی:\n{text}\n\n"
                 "جمله‌های بدون پشتیبانی:\n"
                 + "\n".join(f"- {b}" for b in bad)
-                + "\n\nپاسخ اصلاح‌شده را بنویس.", 1000, timeout=30.0)
+                + "\n\nپاسخ اصلاح‌شده را بنویس.", 1000, timeout=15.0)
             checked = _check_citations(fixed, len(hits))
             if checked:
                 bad2 = _grounding_unsupported(checked, hits, anchors,
@@ -3532,17 +3615,23 @@ def _synonym_expansions(query: str) -> list[str]:
 
 
 def _anchors_carried(query: str, sent_toks: set,
-                     passage_toks: set) -> bool:
+                     passage_toks: set,
+                     synonyms: bool = True) -> bool:
     """Every query anchor word the sentence carries must appear
     (in literal, base or synonym form) in the cited passage: a
     citation whose page lacks the very topic word the sentence
-    asserts is not grounding, however high the token coverage."""
+    asserts is not grounding, however high the token coverage.
+    Grounding carriage passes synonyms=False: a loose synonym
+    (سفر for مسافر) on the cited page does not ground the
+    sentence's own topic word (نماز مسافر [۸], 2026-12-26)."""
     for a in _anchor_tokens(query) & sent_toks:
         forms = {a}
         if a.endswith("ی") and len(a) >= 4:
             forms.add(a[:-1])
-            forms |= set(_SYNONYMS.get(a[:-1], []))
-        forms |= set(_SYNONYMS.get(a, []))
+            if synonyms:
+                forms |= set(_SYNONYMS.get(a[:-1], []))
+        if synonyms:
+            forms |= set(_SYNONYMS.get(a, []))
         if not (forms & passage_toks):
             return False
     return True
@@ -3657,7 +3746,7 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
                 f"{q_block}\nمتن منابع:\n{context}\n\n"
                 "برای هر منبع شماره‌دار، نکته‌های مرتبط با سؤال را جداگانه و کوتاه فهرست کن و برای هر نکته ارجاع [شماره] بگذار. "
                 "اگر منبعی به سؤال ربطی ندارد بنویس: نامرتبط. فقط همین فهرست را بنویس.", 1400,
-                timeout=45.0)
+                timeout=25.0)
             # Pass 2: compose a thorough, structured answer from the evidence map.
             text = _llm_chat(
                 client, model, _BASE_RULES,
@@ -3667,7 +3756,7 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
                 "۲) «بررسی منابع»: هر منبع مرتبط چه می‌گوید؛ اگر منابع با هم اختلاف دارند، اختلاف را صریح بگو.\n"
                 "۳) «جمع‌بندی»: نتیجه‌گیری از مجموع منابع.\n"
                 "برای هر ادعا ارجاع [شماره] بگذار و هیچ مطلبی بیرون از منابع نیاور.", 2400,
-                timeout=45.0)
+                timeout=25.0)
         else:
             text = _llm_chat(
                 client, model,
@@ -3675,7 +3764,7 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
                 "پاسخ کامل باشد: اول حکم یا پاسخ اصلی، بعد شرایط و استثناهایی که در منابع آمده است؛ "
                 "اگر سؤال چند بخش دارد به هر بخش جداگانه پاسخ بده و اگر بخشی در منابع نیست صریح بگو که در منابع موجود پیدا نشد. "
                 "عددها، مقدارها و شرط‌ها را دقیقاً همان‌طور که در منبع آمده بیاور و چیزی از خودت اضافه نکن.",
-                f"{q_block}\nمتن منابع:\n{context}", 1000, timeout=30.0,
+                f"{q_block}\nمتن منابع:\n{context}", 1000, timeout=14.0,
                 retry_429_once=True)
         checked = _check_citations(text, len(hits))
         if checked is None and hits:
@@ -3688,7 +3777,7 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
                 _BASE_RULES + " پاسخ قبلی به دلیل نداشتن ارجاع معتبر رد شد. این بار حتماً برای هر ادعا ارجاع [شماره] بگذار و فقط از شماره‌های موجود در متن منابع استفاده کن.",
                 f"{q_block}\nمتن منابع:\n{context}\n\n"
                 "پاسخ را دوباره بنویس؛ هر جمله‌ای که ادعایی دارد باید ارجاع [شماره] داشته باشد.", 700,
-                timeout=30.0)
+                timeout=12.0)
             checked = _check_citations(retry, len(hits))
         if checked is None:
             print("LLM answer rejected: no valid citation", flush=True)
@@ -4107,6 +4196,97 @@ def _clean_translation(text: str | None) -> str | None:
     return text or None
 
 
+
+def _translate_texts_batch(texts: list[str]) -> list[str | None]:
+    """Batched Arabic->Persian translation (v113 speed): uncached
+    source passages used to cost one LLM round trip each (up to 8
+    parallel calls, each a rate-limit slot with a 30s timeout and a
+    retry). Texts are grouped (<=6000 source chars, <=4 per call)
+    into one call with <<<PART n>>> markers; groups run
+    concurrently (max 3). A part that comes back missing or
+    implausibly short returns None here and the caller falls back
+    to the single-text path for that item only, so batching can
+    never silently truncate a source translation."""
+    out: list[str | None] = [None] * len(texts)
+    if not texts:
+        return out
+    try:
+        client, model = _llm_client()
+        if client is None:
+            return out
+    except Exception:
+        return out
+    groups: list[list[int]] = []
+    cur: list[int] = []
+    cur_chars = 0
+    for i, t in enumerate(texts):
+        if cur and (cur_chars + len(t) > 6000 or len(cur) >= 4):
+            groups.append(cur)
+            cur, cur_chars = [], 0
+        cur.append(i)
+        cur_chars += len(t)
+    if cur:
+        groups.append(cur)
+
+    def _one_group(idxs: list[int]) -> None:
+        if len(idxs) == 1:
+            i = idxs[0]
+            try:
+                text = _llm_chat(
+                    client, model, "تو مترجم عربی به فارسی هستی.",
+                    "این متن عربی را به فارسی سلیس و روان ترجمه کن؛ "
+                    "ترجمه طبیعی و روان باشد، نه کلمه‌به‌کلمه و خشک، "
+                    "ولی معنا دقیقاً حفظ شود و چیزی اضافه یا کم نشود. "
+                    "فقط ترجمه را بنویس:\n\n" + texts[i],
+                    max(800, min(3200, len(texts[i]) // 2 + 400)),
+                    timeout=30.0, retries=0, retry_timeouts=False)
+                text = _clean_translation(text)
+                if text and len(text) >= 0.25 * len(texts[i]):
+                    out[i] = text
+            except Exception as e:
+                print(f"translate batch(single) failed: {e}", flush=True)
+            return
+        blocks = "\n\n".join(
+            f"<<<PART {k + 1}>>>\n"
+            + texts[i].replace("<<<PART", "<<< PART")
+            for k, i in enumerate(idxs))
+        try:
+            text = _llm_chat(
+                client, model, "تو مترجم عربی به فارسی هستی.",
+                "متن‌های عربی زیر را هر کدام جداگانه به فارسی سلیس و "
+                "روان ترجمه کن؛ ترجمه طبیعی و روان باشد، نه "
+                "کلمه‌به‌کلمه و خشک، ولی معنا دقیقاً حفظ شود و چیزی "
+                "اضافه یا کم نشود. هر ترجمه را دقیقاً با همان "
+                "نشانه‌ای شروع کن که متن اصلی با آن شروع شده است "
+                "(<<<PART 1>>> و مانند آن) و فقط ترجمه‌ها را با "
+                "همان نشانه‌ها بنویس:\n\n" + blocks,
+                max(1200, min(6000,
+                              sum(len(texts[i]) for i in idxs) // 2 + 600)),
+                timeout=35.0, retries=0, retry_timeouts=False)
+        except Exception as e:
+            print(f"translate batch failed: {e}", flush=True)
+            return
+        parts = re.split(r"<<<PART\s*(\d+)>>>", text or "")
+        # parts: [pre, num, body, num, body, ...]
+        for j in range(1, len(parts) - 1, 2):
+            try:
+                k = int(parts[j]) - 1
+            except Exception:
+                continue
+            if 0 <= k < len(idxs):
+                body = _clean_translation(parts[j + 1])
+                i = idxs[k]
+                if body and len(body) >= 0.25 * len(texts[i]):
+                    out[i] = body
+
+    if len(groups) == 1:
+        _one_group(groups[0])
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(3, len(groups))) as ex:
+            list(ex.map(_one_group, groups))
+    return out
+
 def _translate_to_fa(ch: Chunk) -> str | None:
     """Fluent Persian translation of an Arabic chunk (cached in the DB)."""
     from .store import get_translation, save_translation
@@ -4123,7 +4303,7 @@ def _translate_to_fa(ch: Chunk) -> str | None:
             "این متن عربی را به فارسی سلیس و روان ترجمه کن؛ ترجمه طبیعی و روان باشد، "
             "نه کلمه‌به‌کلمه و خشک، ولی معنا دقیقاً حفظ شود و چیزی اضافه یا کم نشود. "
             "فقط ترجمه را بنویس:\n\n" + display_clean(ch.text)[:3000], 1600,
-            timeout=20.0, retries=1, retry_timeouts=False)
+            timeout=20.0, retries=0, retry_timeouts=False)
         text = _clean_translation(text)
         if text:
             save_translation(ch.chunk_id, text)
@@ -4133,17 +4313,30 @@ def _translate_to_fa(ch: Chunk) -> str | None:
     return None
 
 def translate_many(chunks: list[Chunk]) -> dict[str, str | None]:
-    """Persian translations for the Arabic chunks among `chunks`,
-    fetched concurrently (each uncached translation is an LLM round
-    trip; serial fetching made Arabic-heavy answers wait for every
-    source one after another). Cache hits cost nothing."""
+    """Persian translations for the Arabic chunks among `chunks`.
+    Cache hits cost nothing; uncached texts go through the batched
+    translator, with the single-text path as per-item fallback."""
+    from .store import get_translation, save_translation
     todo = [ch for ch in chunks if _chunk_lang(ch) == "ar"]
     if not todo:
         return {}
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=min(8, len(todo))) as ex:
-        results = list(ex.map(_translate_to_fa, todo))
-    return {ch.chunk_id: tr for ch, tr in zip(todo, results)}
+    out: dict[str, str | None] = {}
+    miss: list[Chunk] = []
+    for ch in todo:
+        cached = get_translation(ch.chunk_id)
+        if cached:
+            out[ch.chunk_id] = _clean_translation(cached)
+        else:
+            miss.append(ch)
+    if miss:
+        texts = [display_clean(ch.text)[:3000] for ch in miss]
+        for ch, tr in zip(miss, _translate_texts_batch(texts)):
+            if tr:
+                save_translation(ch.chunk_id, tr)
+                out[ch.chunk_id] = tr
+            else:
+                out[ch.chunk_id] = _translate_to_fa(ch)
+    return out
 
 _PUA_MAP = {"\uf050": "﴿", "\uf04f": "﴾", "\uf0b7": "•", "\uf0a7": "§"}
 
@@ -5320,9 +5513,15 @@ def _best_join(parts: list, prev_t: str, next_t: str):
         if df < 10:
             continue
         gain = _context_gain(prev_t, " ".join(parts), cand, next_t)
+        # shape rule: a lone letter inside the run («خو ا ندن»)
+        # is never a word; a common join is the repair even
+        # when garbled-corpus context stats give no gain
+        _lone = any(len(p) == 1 and p not in _COMMON_WORDS
+                    for p in parts)
         if (df >= 100 and gain >= 1.2) or (df >= 20 and gain >= 2.0) \
                 or (df >= 10 and gain >= 2.5) \
-                or (df >= 10 and _internal_zero):
+                or (df >= 10 and _internal_zero) \
+                or (_lone and df >= 500):
             # a unique sentence gives no context phrases either
             # way («آخر ال زمانی»): when every split bigram is
             # impossible and the join is real vocabulary, the
@@ -5421,6 +5620,63 @@ def _split_run_damage_raw(s: str) -> int:
     return n
 
 
+def _shape_split_damage(s: str) -> int:
+    return _memo("shape_dmg", _shape_split_damage_raw, s)
+
+
+def _shape_split_damage_raw(s: str) -> int:
+    """Split-word damage by shape, not frequency (garbled chunks
+    inflate fragment DFs past every frequency gate, live
+    2026-12-25): a lone consonant letter, or two short non-common
+    fragments whose join is far commoner than either part
+    («ن فساء», «پذ یرفته», «شرا یط», «ا ین»)."""
+    toks = [t for t in (_clean_tok(x) for x in (s or "").split())
+            if t and t.replace("\u200c", "").isalpha()]
+    cand = []
+    for i in range(len(toks) - 1):
+        a, b = toks[i], toks[i + 1]
+        if (len(a) == 1 and a not in _COMMON_WORDS and a != "و") \
+                or (len(b) == 1 and b not in _COMMON_WORDS
+                    and b != "و" and a not in _COMMON_WORDS) \
+                or (min(len(a), len(b)) <= 2
+                    and a not in _COMMON_WORDS
+                    and b not in _COMMON_WORDS):
+            cand.append((a, b, (a + b).replace("\u200c", "")))
+    if not cand:
+        return 0
+    # one batched vocab lookup: per-pair FTS seeks serialized the
+    # cleaning threads (2026-12-25 profile)
+    terms = sorted({x for a, b, both in cand for x in (a, b, both)})
+    parts = {t: (_norm_cached(t).split() or [_norm_cached(t)])
+             for t in terms}
+    dfs = _vocab_df_many(sorted({p for ps in parts.values()
+                                  for p in ps}))
+    def _df(t):
+        return min(dfs.get(p, 0) for p in parts[t])
+    # a detached Arabic suffix pronoun («تناول ه») is a scramble
+    # signal, not a split word: repairing it hides the scramble
+    # and the sentence displays garbled (test_text_quality)
+    _ar = _arabic_marked(s or "")
+    n = 0
+    for a, b, both in cand:
+        if _ar and "ه" in (a, b) and min(len(a), len(b)) == 1:
+            continue
+        if (len(a) == 1 and a not in _COMMON_WORDS and a != "و"
+                and _df(both) >= 10) \
+                or (len(b) == 1 and b not in _COMMON_WORDS
+                    and b != "و" and _df(both) >= 10
+                    and a not in _COMMON_WORDS
+                    and _df(a) < 1000
+                    and not (_ar and "ه" in (a, b))) \
+                or (min(len(a), len(b)) <= 2
+                    and a not in _COMMON_WORDS
+                    and b not in _COMMON_WORDS
+                    and _df(both) >= 500
+                    and _df(both) >= 2 * min(_df(a), _df(b))):
+            n += 1
+    return n
+
+
 def _repair_split_runs(s: str) -> str | None:
     """Join glyph-split runs into the vocabulary words they came
     from («شه اد ته» -> «شهادت», «هه ای» -> «های», «س بحان» ->
@@ -5449,7 +5705,11 @@ def _repair_split_runs(s: str) -> str | None:
         best = None  # (span, joined)
         frag_here = _is_frag_at(i)
         frag_next = i + 1 < len(toks) and _is_frag_at(i + 1)
-        if frag_here or frag_next:
+        # the split run may start before the flagged fragment
+        # («خو ا ندن»: only ندن is flagged) — look ahead too
+        frag_soon = any(_is_frag_at(i + k)
+                        for k in (2, 3) if i + k < len(toks))
+        if frag_here or frag_next or frag_soon:
             for span in (4, 3, 2):
                 if i + span > len(toks):
                     continue
@@ -5479,7 +5739,9 @@ def _repair_split_runs(s: str) -> str | None:
     if not changed:
         return None
     cand = re.sub(r"\s+", " ", " ".join(out)).strip()
-    if _split_run_damage(cand) < _split_run_damage(s) \
+    if (_split_run_damage(cand) < _split_run_damage(s)
+            or _shape_split_damage(cand)
+            < _shape_split_damage(s)) \
             and _sentence_readable(cand):
         return cand
     return None
@@ -6014,10 +6276,13 @@ def _token_df(t: str) -> int:
         for nt in parts:
             dfv = _DF_CACHE.get(nt)
             if dfv is None:
-                row = conn.execute(
-                    "SELECT doc FROM chunks_fts_vocab WHERE term=?",
-                    (nt,)).fetchone()
-                dfv = int(row[0]) if row else 0
+                from .retrieval import token_df_lookup
+                dfv = token_df_lookup(nt)
+                if dfv is None:
+                    row = conn.execute(
+                        "SELECT doc FROM chunks_fts_vocab WHERE term=?",
+                        (nt,)).fetchone()
+                    dfv = int(row[0]) if row else 0
                 _df_cache_put(_DF_CACHE, nt, dfv)
             vals.append(dfv)
         out = min(vals)
@@ -6040,6 +6305,20 @@ def _vocab_df_many(terms: list[str]) -> dict[str, int]:
             todo.append(t)
         else:
             out[t] = v
+    if todo:
+        try:
+            from .retrieval import token_df_lookup
+            _rest = []
+            for t in todo:
+                v = token_df_lookup(t)
+                if v is None:
+                    _rest.append(t)
+                else:
+                    _df_cache_put(_DF_CACHE, t, v)
+                    out[t] = v
+            todo = _rest
+        except Exception:
+            pass
     if todo:
         try:
             from .retrieval import fts_conn_ready
@@ -6353,7 +6632,7 @@ def _phrase_df_upto(phrase: str, cap: int) -> int:
     if _normed is None:
         from .normalize import normalize as _norm0
         _normed = _norm0(phrase)
-        if len(_PHRASE_NORM_CACHE) > 100000:
+        if len(_PHRASE_NORM_CACHE) > 20000:
             _PHRASE_NORM_CACHE.clear()
         _PHRASE_NORM_CACHE[phrase] = _normed
     phrase = _normed
@@ -6529,6 +6808,19 @@ def _ngram_avg(s: str) -> float | None:
             _NGRAM_CACHE.clear()
         _NGRAM_CACHE[s] = val
     return val
+
+@lru_cache(maxsize=8192)
+def _arabic_marked(s: str) -> bool:
+    """Any Arabic function-word/letter marker at all — looser than
+    _arabic_dominant; a short scrambled Arabic sentence («في
+    العالج تناول ه…», 1 marker in 7 tokens) still counts."""
+    toks = [t for t in (_clean_tok(x) for x in (s or "").split())
+            if t.replace("‌", "").isalpha()]
+    return any(re.search(r"[ةؤئإأىءآ]", t)
+               or t in ("في", "على", "إلى", "الذي", "التي", "إن",
+                        "أن", "لم", "لن")
+               for t in toks)
+
 
 @lru_cache(maxsize=8192)
 def _arabic_dominant(s: str) -> bool:
@@ -6826,12 +7118,62 @@ def _repair_broken_tokens(s: str) -> str | None:
     while i < len(toks):
         if i + 1 < len(toks):
             a, b = _core(toks[i]), _core(toks[i + 1])
-            if a and b and len(a) >= 2 \
-                    and (len(b) >= 2 or b in ("ی", "ای")):
+            if _arabic_marked(s) and "ه" in (a, b) \
+                    and min(len(a), len(b)) == 1:
+                # detached Arabic suffix pronoun: scramble
+                # signal, never merge it either side
+                merged.append(toks[i])
+                i += 1
+                continue
+            # single-glyph splits too («ا ین» -> «این», «ن فساء» ->
+            # «نفساء», «می ت» -> «میت», «شو د» -> «شود», live
+            # 2026-12-25): the lone letter must not be a standalone
+            # word and the join must be common vocabulary
+            _single = (len(a) == 1 and a not in _COMMON_WORDS) or \
+                (len(b) == 1 and b not in _COMMON_WORDS
+                 and b not in ("ی", "ای")
+                 and not (_arabic_marked(s) and "ه" in (a, b)))
+            if a and b and ((len(a) >= 2
+                             and (len(b) >= 2 or b in ("ی", "ای")))
+                            or _single):
                 both = (a + b).replace("\u200c", "")
                 db = _token_df(both)
                 _prev_t = _core(toks[i - 1]) if i > 0 else ""
                 _next_t = _core(toks[i + 2]) if i + 2 < len(toks) else ""
+                # shape rule (garbled chunks poison DF/context stats:
+                # «ن» df 78k, «ا ین» phrase df 500): a lone consonant
+                # is never a Persian word, and two short non-common
+                # fragments whose join is far commoner than either
+                # part are one split word («شرا یط», «پذ یرفته»)
+                _shape_merge = (
+                    (len(a) == 1 and a not in _COMMON_WORDS
+                     and a != "و" and db >= 10)
+                    or (len(b) == 1 and b not in _COMMON_WORDS
+                        and b != "و" and db >= 10
+                        and a not in _COMMON_WORDS
+                        and _token_df(a) < 1000
+                        and not (_arabic_marked(s)
+                                 and "ه" in (a, b)))
+                    or (min(len(a), len(b)) <= 3
+                        and a not in _COMMON_WORDS
+                        and b not in _COMMON_WORDS
+                        and db >= 500
+                        and db >= 2 * min(_token_df(a),
+                                          _token_df(b))))
+                if _shape_merge:
+                    trail = toks[i + 1][len(
+                        toks[i + 1].rstrip("،؛:.؟!")):]
+                    merged.append(both + trail)
+                    changed = True
+                    i += 2
+                    continue
+                if _single and not (db >= 100 and (
+                        min(_token_df(a), _token_df(b)) < 200
+                        or _context_gain(_prev_t, a + " " + b,
+                                         both, _next_t) >= 0.8)):
+                    merged.append(toks[i])
+                    i += 1
+                    continue
                 if db >= 50 and (
                         (b in ("ی", "ای", "ها")
                          and _token_df(a) >= 500 and db >= 500)
@@ -6969,7 +7311,9 @@ def _repair_broken_tokens(s: str) -> str | None:
         if not ((_glyph_damage_count(cand) == 0
                  and _glyph_damage_count(s) >= 1)
                 or _split_run_damage(cand)
-                < _split_run_damage(s)):
+                < _split_run_damage(s)
+                or _shape_split_damage(cand)
+                < _shape_split_damage(s)):
             return None
     return cand
 
@@ -7880,6 +8224,12 @@ def _display_pieces_clean_raw(s: str) -> bool:
             _run = 0
     if _reversal_repair(s) is not None:
         return False  # a reversed clause segment hides inside
+    # broken-token damage («ن فساء», «پذ یرفته», «شرا یط») reads
+    # garbled even when every other gate passes (live 2026-12-25:
+    # shown verbatim in answers and passages); force the repair
+    # path instead of displaying it
+    if _split_run_damage(s) >= 1 or _broken_token_count(s) >= 2:
+        return False
     return all(
         _sentence_readable(p) and not _seam_drop(p)
         and _glyph_damage_count(p) == 0
@@ -8117,6 +8467,7 @@ def _clean_display_pieces_raw(s: str) -> tuple[str | None, bool]:
             if _broken_token_count(p) >= 2 or _rev_count(p) >= 1 \
                     or _word_order_hard_signals(p) >= 1 \
                     or _glyph_damage_count(p) >= 1 \
+                    or _shape_split_damage(p) >= 1 \
                     or _seam_drop(p):
                 # footnote markers fused mid-sentence («است.(
                 # [150] ) قبل از نماز ظهر…») condemn an otherwise
@@ -8212,6 +8563,7 @@ def _clean_display_pieces_raw(s: str) -> tuple[str | None, bool]:
             if _broken_token_count(p) >= 2 or _rev_count(p) >= 1 \
                     or _word_order_hard_signals(p) >= 1 \
                     or _glyph_damage_count(p) >= 1 \
+                    or _shape_split_damage(p) >= 1 \
                     or _seam_drop(p):
                 fixed = _until_clean(
                     _repair_segments(p) or _repair_broken_tokens(p)
@@ -8448,7 +8800,10 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
         s = s.replace("¥", "").replace("|", " ") \
             .replace("\ufffe", "").replace("\uffff", "") \
             .replace("االله", "الله").replace("هللا", "الله") \
-            .replace("با ید", "باید").replace("با \u064aد", "باید")
+            .replace("با ید", "باید").replace("با \u064aد", "باید") \
+            .replace("آلمحمد", "آل محمد") \
+            .replace("اهلبیت", "اهل بیت") \
+            .replace("رسولخدا", "رسول خدا")
         # broken-glyph sanitation: U+FFFD words are restored
         # from vocabulary when possible («��اه» -> «ماه»);
         # unrestorable ones keep their FFFD so the readability
@@ -9586,6 +9941,7 @@ def _enforce_passage_gates(out: dict, ch: Chunk) -> dict:
         return _stable(lambda x: _sentence_readable(x)
                        and not _seam_drop(x)
                        and _glyph_damage_count(x) == 0
+                       and _shape_split_damage(x) == 0
                        and not _is_furniture_sentence(x)
                        and not _is_footer_junk(x)
                        and not _is_sentence_junk(x), s, False)
@@ -9603,6 +9959,14 @@ def _enforce_passage_gates(out: dict, ch: Chunk) -> dict:
             if _clean(s):
                 kept.append((s, o, g, c))
                 continue
+            # split-word garble in a cached passage: repair in
+            # place rather than dropping the sentence
+            if _shape_split_damage(s) >= 1:
+                _fx = _repair_broken_tokens(s)
+                if _fx and _clean(_fx):
+                    kept.append((_fx, o, g, c))
+                    changed = True
+                    continue
             subs = [x.strip() for x in split_sentences(s) if x.strip()]
             good = [x for x in subs if _clean(x)]
             if good:
@@ -9670,6 +10034,28 @@ def _enforce_passage_gates(out: dict, ch: Chunk) -> dict:
                 changed = True
         if not changed:
             break
+    # overlap duplicates from neighbouring chunks can survive
+    # assembly when a cached passage predates a dedupe fix or a
+    # split here creates the twin (حکم خمس source passage,
+    # 2026-12-27): drop the later twin within a short window
+    _deduped = []
+    for s, o, g, c in items:
+        k = _sent_key(s)
+        _dup = None
+        if len(k) >= 25:
+            for _pi in range(max(0, len(_deduped) - 6),
+                             len(_deduped)):
+                if _sent_key(_deduped[_pi][0]) == k and \
+                        abs(o - _deduped[_pi][1]) <= 2:
+                    _dup = _pi
+                    break
+        if _dup is not None:
+            if c and not _deduped[_dup][3]:
+                _p = _deduped[_dup]
+                _deduped[_dup] = (_p[0], _p[1], _p[2], True)
+            continue
+        _deduped.append((s, o, g, c))
+    items = _deduped
     if items and not any(c for _, _, _, c in items):
         for ii, (s, o, g, c) in enumerate(items):
             if o == ch.chunk_index:
@@ -10037,6 +10423,19 @@ def _merged_sentences_build(ch: Chunk, _cheap_build: bool,
                 items[_gi + 1] = (_nx[0], _nx[1], _nx[2], True)
         _gi += 1
     items = _gated
+    # pair merging in the final gate can re-create an overlap
+    # duplicate the earlier dedupe already removed («الجواب:
+    # لا يجب. پاسخ: واجب نیست.» twice, خمس 2026-12-26)
+    _deduped = []
+    for _it in items:
+        _k = _sent_key(_it[0])
+        if len(_k) >= 25 and any(
+                _sent_key(_p[0]) == _k
+                and abs(_it[1] - _p[1]) <= 2
+                for _p in _deduped[-10:]):
+            continue
+        _deduped.append(_it)
+    items = _deduped
 
     def _cited_span() -> tuple[int, int]:
         pos = [i for i, (_, _, _, c) in enumerate(items) if c]
@@ -11008,6 +11407,150 @@ def _merged_passage_inner(ch: Chunk, quote: str, m: dict) -> dict:
             "hi_idx": m["hi_idx"]}
 
 
+# --- complete reading-unit full text ---------------------------------------
+# «متن کامل» used to be the same capped merged passage (5,200 chars,
+# ±6 neighbors, interior sentences dropped by display gates behind
+# «…»): the owner tapped full text and still got an incomplete text
+# (2026-12-25). Full text is now the complete reading unit — the
+# whole section / پرسش / chapter the cited chunk belongs to — served
+# in pages, assembled with light cleaning only (furniture/nav/TOC
+# removal, broken-token repair, overlap dedupe), never readability
+# gates dropping interior sentences.
+_FULLTEXT_PAGE_CHUNKS = 14
+_FULLTEXT_MAX_SPAN = 160   # chunks each side when seeking bounds
+_HEADING_START_RE = re.compile(
+    r"^\s*(?:پرسش|سؤال|سوال|مسئله|مسأله)\s*[0-9۰-۹٠-٩]+\s*[:：\-]"
+    r"|^\s*(?:فصل|باب|بخش|مبحث|مقدمه|خاتمه)\s+"
+    r"(?:[0-9۰-۹٠-٩]+|اول|دوم|سوم|چهارم|پنجم|ششم|هفتم|هشتم|نهم|دهم)"
+    r"\s*[:：\-]")
+
+def _fulltext_bounds(ch: Chunk) -> tuple[int, int]:
+    """(lo_idx, hi_idx) of the complete reading unit around ch:
+    expand until the section changes or a new پرسش/فصل heading
+    starts, at most _FULLTEXT_MAX_SPAN chunks each side."""
+    from .store import get_chunks_range, source_chunk_meta
+    meta = source_chunk_meta(ch.source_id)
+    by_idx = {i: (sec, pg) for i, sec, pg in meta}
+    if ch.chunk_index not in by_idx:
+        return ch.chunk_index, ch.chunk_index
+    sec0 = (ch.section or "").strip()
+    # a sentence-length "section" is extraction noise, not a
+    # heading: treating it as a unit bound shrank «متن کامل»
+    # to one chunk while the passage merged wider (نماز میت)
+    if len(sec0) > 80:
+        sec0 = ""
+    lo = hi = ch.chunk_index
+    # section bounds first (cheap, metadata only)
+    while lo - 1 in by_idx and ch.chunk_index - (lo - 1) \
+            <= _FULLTEXT_MAX_SPAN:
+        sec = (by_idx[lo - 1][0] or "").strip()
+        if sec0 and sec and sec != sec0:
+            break
+        lo -= 1
+    while hi + 1 in by_idx and (hi + 1) - ch.chunk_index \
+            <= _FULLTEXT_MAX_SPAN:
+        sec = (by_idx[hi + 1][0] or "").strip()
+        if sec0 and sec and sec != sec0:
+            break
+        hi += 1
+    if hi - lo + 1 <= 60:
+        return lo, hi
+    # huge/generic section (often the whole book, پرسش headings
+    # mid-chunk every page): bound by nearest فصل/باب headings
+    # when they exist; otherwise start two pages before the cited
+    # chunk and paginate forward to the section end — complete
+    # contiguous text, nothing dropped, as far as the reader taps
+    win = get_chunks_range(ch.source_id,
+                           max(lo, ch.chunk_index - _FULLTEXT_MAX_SPAN),
+                           min(hi, ch.chunk_index + _FULLTEXT_MAX_SPAN))
+    heads = [c.chunk_index for c in win
+             if _HEADING_START_RE.search(
+                 display_clean(c.text)[:300])]
+    before = [h for h in heads if h <= ch.chunk_index]
+    after = [h for h in heads if h > ch.chunk_index]
+    if before and after and after[0] - before[-1] <= 60:
+        return max(lo, before[-1]), min(hi, after[0] - 1)
+    return max(lo, ch.chunk_index - 2 * _FULLTEXT_PAGE_CHUNKS), hi
+
+def _fulltext_clean_chunk(c: Chunk) -> list[str]:
+    if _is_nav_chunk(c.text) or _is_title_toc_chunk(c):
+        return []
+    out = []
+    for s in split_sentences(_strip_toc_tail(display_clean(c.text))):
+        s = s.strip()
+        if not s or _is_furniture_sentence(s) or _is_footer_junk(s):
+            continue
+        if _split_run_damage(s) >= 1 or _broken_token_count(s) >= 2 \
+                or _shape_split_damage(s) >= 1:
+            fixed = _repair_broken_tokens(s)
+            if fixed:
+                s = fixed
+        out.append(s)
+    return out
+
+def full_text_page(ch: Chunk, cursor: int | None = None) -> dict:
+    """One page of the complete reading unit containing ch.
+    cursor = chunk_index to start from (default: unit start).
+    Returns text, next_cursor (None when complete), unit bounds,
+    and whether the cited chunk is on this page."""
+    from .store import get_chunks_range
+    lo, hi = _fulltext_bounds(ch)
+    start = lo if cursor is None else max(lo, min(int(cursor), hi + 1))
+    end = min(hi, start + _FULLTEXT_PAGE_CHUNKS - 1)
+    chunks = get_chunks_range(ch.source_id, start - 1, end) \
+        if start > lo else get_chunks_range(ch.source_id, start, end)
+    seen: set = set()
+    parts: list[str] = []
+    for c in chunks:
+        sents = _fulltext_clean_chunk(c)
+        if c.chunk_index < start:
+            # overlap tail of the previous page: seed dedupe only
+            seen.update(_sent_key(s) for s in sents
+                        if len(_sent_key(s)) >= 25)
+            continue
+        for s in sents:
+            k = _sent_key(s)
+            if len(k) >= 25:
+                if k in seen:
+                    continue
+                seen.add(k)
+            parts.append(s)
+    return {"text": " ".join(parts), "lo_idx": lo, "hi_idx": hi,
+            "cursor": start,
+            "next_cursor": end + 1 if end < hi else None,
+            "cited_on_page": start <= ch.chunk_index <= end,
+            "total_chunks": hi - lo + 1}
+
+def translate_full_text_page(ch: Chunk, page: dict) -> str | None:
+    """Persian translation of one Arabic full-text page, cached by
+    chunk+cursor+logic; None on LLM failure (caller shows the
+    complete original rather than a truncated translation)."""
+    from .store import get_translation_by_key, save_translation_by_key
+    key = (f"fulltext:{ch.chunk_id}:{page['cursor']}:"
+           f"{_DISPLAY_LOGIC_VERSION}")
+    cached = get_translation_by_key(key)
+    if cached:
+        return _clean_translation(cached)
+    try:
+        client, model = _llm_client()
+        if client is None or not page["text"]:
+            return None
+        text = _llm_chat(
+            client, model, "تو مترجم عربی به فارسی هستی.",
+            "این متن عربی را به فارسی سلیس و روان ترجمه کن؛ ترجمه "
+            "طبیعی و روان باشد، نه کلمه‌به‌کلمه و خشک، ولی معنا "
+            "دقیقاً حفظ شود و چیزی اضافه یا کم نشود. فقط ترجمه را "
+            "بنویس:\n\n" + page["text"], 6000,
+            timeout=45.0, retries=0, retry_timeouts=False)
+        text = _clean_translation(text)
+        if text:
+            save_translation_by_key(key, text)
+            return text
+    except Exception as e:
+        print(f"fulltext translate failed: {e}", flush=True)
+    return None
+
+
 def _wrap_mark(text: str, mark) -> str:
     """Plain-text highlight (Telegram): the cited sentence in «»."""
     if not mark:
@@ -11189,7 +11732,7 @@ def _translate_passage(ch: Chunk, passage: dict) -> str | None:
             "این متن عربی را به فارسی سلیس و روان ترجمه کن؛ ترجمه طبیعی و روان باشد، "
             "نه کلمه‌به‌کلمه و خشک، ولی معنا دقیقاً حفظ شود و چیزی اضافه یا کم نشود. "
             "فقط ترجمه را بنویس:\n\n" + passage["text"][:6000], 3200,
-            timeout=30.0, retries=1, retry_timeouts=False)
+            timeout=30.0, retries=0, retry_timeouts=False)
         text = _clean_translation(text)
         if text:
             save_translation_by_key(key, text)
@@ -11201,14 +11744,30 @@ def _translate_passage(ch: Chunk, passage: dict) -> str | None:
 
 def translate_passages(items: list[tuple[Chunk, dict]]) -> dict[str, str | None]:
     """Merged-passage translations for the Arabic sources among
-    `items`, fetched concurrently like translate_many."""
+    `items`: cache first, then one batched translation call per
+    group of uncached passages, single-text fallback per item."""
+    from .store import get_translation_by_key, save_translation_by_key
     todo = [(ch, p) for ch, p in items if _chunk_lang(ch) == "ar"]
     if not todo:
         return {}
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=min(8, len(todo))) as ex:
-        results = list(ex.map(lambda cp: _translate_passage(*cp), todo))
-    return {ch.chunk_id: tr for (ch, _), tr in zip(todo, results)}
+    out: dict[str, str | None] = {}
+    miss: list[tuple[Chunk, dict, str]] = []
+    for ch, p in todo:
+        key = _passage_translation_key(ch, p)
+        cached = get_translation_by_key(key)
+        if cached:
+            out[ch.chunk_id] = _clean_translation(cached)
+        else:
+            miss.append((ch, p, key))
+    if miss:
+        texts = [p["text"][:6000] for _ch, p, _k in miss]
+        for (ch, p, key), tr in zip(miss, _translate_texts_batch(texts)):
+            if tr:
+                save_translation_by_key(key, tr)
+                out[ch.chunk_id] = tr
+            else:
+                out[ch.chunk_id] = _translate_passage(ch, p)
+    return out
 
 
 def compose_answer_text(query: str, result: dict) -> str:
@@ -11375,7 +11934,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 142
+_ANSWER_LOGIC_VERSION = 154
 
 _CACHE_PURGED = [False]
 
@@ -11540,6 +12099,10 @@ def _answer_sentence_clean(plain: str) -> str | None:
     the glyph checks."""
     import unicodedata as _ud
     s = _ud.normalize("NFKC", (plain or "").strip())
+    # the extractive lead-in is furniture, not a claim: left in,
+    # «منابع» counts as a specific token no passage carries and
+    # strict carriage fails everywhere (نماز مسافر, 2026-12-26)
+    s = re.sub(r"^بر اساس منابع\s*[:：]\s*", "", s)
     if not s:
         return None
     if "\ufffd" in s:
@@ -11653,7 +12216,8 @@ def _ground_citations(query: str, result: dict) -> dict:
             cov = len(st & toks) / len(st)
             num_ok = _numerals_ok(sent, toks, ptext)
             spec_ok = spec <= toks
-            anch = _anchors_carried(query, st, toks)
+            anch = _anchors_carried(query, st, toks,
+                                    synonyms=False)
             if cov >= 0.9 and spec_ok and anch and num_ok:
                 return 2, cov, False
             # cross-lingual carriage only when the scripts
@@ -11710,12 +12274,21 @@ def _ground_citations(query: str, result: dict) -> dict:
                     stats["cited_hits"].update(cites)
                     continue
                 # a verbatim carrier elsewhere outranks a
-                # coverage/semantic carriage at the cited hit
+                # coverage/semantic carriage at the cited hit;
+                # so does a near-verbatim coverage carrier when
+                # the cited hit's own coverage is low — its
+                # tier-2 there is cross-lingual semantic
+                # similarity on a mixed passage, not carriage
+                # (نماز مسافر sentence cited to a قنوت passage
+                # with no مسافر, 2026-12-26)
                 _verb_i = None
+                _cited_cov = max(v[1] for v in scored.values())
                 for _j in range(len(hits)):
                     if _j in scored:
                         continue
-                    if _carry(_j, clean, st, spec)[2]:
+                    _cj = _carry(_j, clean, st, spec)
+                    if _cj[2] or (_cj[0] == 2 and _cj[1] >= 0.85
+                                  and _cited_cov < 0.55):
                         _verb_i = _j
                         break
                 if _verb_i is not None:
@@ -11747,8 +12320,9 @@ def _ground_citations(query: str, result: dict) -> dict:
                     _union_text += " " + _passage(c)[3]
                 if st and len(st & _union_toks) / len(st) >= 0.9 \
                         and spec <= _union_toks \
-                        and _anchors_carried(query, st,
-                                             _union_toks) \
+                        and _anchors_carried(
+                            query, st, _union_toks,
+                            synonyms=False) \
                         and _numerals_ok(clean, _union_toks,
                                          _union_text):
                     out_sents.append(sent)
@@ -12100,6 +12674,21 @@ def _substance_score(query: str, result: dict,
     if ("تفسیر" in _q or "معنای آیه" in _q or "معنی آیه" in _q) \
             and (claims <= 1 or len(_ans_plain) < 350):
         failures.append("interpretation_thin")
+    # time facet: a «چه زمانی» clause answered without any time
+    # marker has not answered that part (زکات فطره multi-part)
+    if any(w in _q for w in ("چه زمانی", "چه وقت")) \
+            and not (ans_toks_all & {"عید", "هلال", "شوال", "وقت",
+                                     "زمان", "هنگام", "غروب",
+                                     "طلوع", "اذان"}):
+        failures.append("time_missing")
+    # a passing «شب عید»/«ماه شوال» mention is not the time
+    # ruling itself; the explicit marker (هلال/عید فطر/غروب/
+    # طلوع) must appear or the extractive rescue adds it
+    # (زکات فطره LLM path, 2026-12-26)
+    if any(w in _q for w in ("چه زمانی", "چه وقت")) \
+            and not re.search(r"هلال|عید فطر|غروب|طلوع",
+                              _ans_plain):
+        failures.append("time_missing")
     # ruling facet: a حکم question answered without any ruling
     # word (سجده بر مهر described تربت, never said جایز/فضیلت,
     # v111 battery) has not answered what was asked
@@ -12128,6 +12717,16 @@ def _substance_score(query: str, result: dict,
         if not (ans_toks_all & {"ابتدا", "سپس", "بعد", "صورت",
                                  "خوانده", "انجام", "شفع", "وتر",
                                  "رکعت", "نیت", "ترتیب", "روش"}):
+            failures.append("method_missing")
+        # evidence-named method parts: when the evidence itself
+        # names both شفع and وتر (نماز شب چگونه) an answer
+        # carrying neither has not answered how it is prayed,
+        # however long its وقت discussion runs (2026-12-27)
+        _ev_union = set()
+        for _st in _ev_toks:
+            _ev_union |= _st
+        if {"شفع", "وتر"} <= _ev_union and not (
+                {"شفع", "وتر"} <= ans_toks_all):
             failures.append("method_missing")
     # quantity facet: چند + unit — the answer must carry an
     # evidence quantity value for that unit, not just any numeral
@@ -12244,6 +12843,18 @@ def _wide_rescue(query: str, result: dict):
         specs = [(query, 36)]
         for _e in _synonym_expansions(query)[:4]:
             specs.append((_e, 16))
+        # time-facet rescue: the pool can lack the time ruling
+        # entirely (زکات فطره answered amount/recipient, never
+        # عید فطر/هلال); search the facet explicitly
+        if any(w in query for w in ("چه زمانی", "چه وقت")):
+            specs.append(
+                (" ".join(sorted(anchors)[:3]) + " عید فطر هلال شوال",
+                 16))
+        if "نماز" in query and any(
+                w in query for w in ("چگونه", "چطور", "کیفیت")):
+            specs.append(
+                (" ".join(sorted(anchors)[:3]) + " شفع وتر رکعت",
+                 16))
         _atoks = sorted(anchors, key=_token_df)[:4]
         for _i in range(len(_atoks)):
             for _j in range(_i + 1, len(_atoks)):
@@ -12259,10 +12870,16 @@ def _wide_rescue(query: str, result: dict):
         pool = [(ch, sc) for ch, sc in pool
                 if not _is_nav_chunk(ch.text)
                 and not _is_title_toc_chunk(ch)]
-        pool = _diversify(
-            pool, limit=28, per_source=3,
-            protect_terms={syn for t in anchors
-                           for syn in _SYNONYMS.get(t, [])})
+        _protect = {syn for t in anchors
+                    for syn in _SYNONYMS.get(t, [])}
+        # facet-carrying chunks must survive diversification or
+        # the rescue pool again lacks the missing part
+        if any(w in query for w in ("چه زمانی", "چه وقت")):
+            _protect |= {"عید", "هلال"}
+        if "نماز" in query:
+            _protect |= {"شفع", "وتر"}
+        pool = _diversify(pool, limit=28, per_source=3,
+                          protect_terms=_protect)
         pool = _order_by_priority(pool)
         if not pool:
             return None
@@ -12311,7 +12928,12 @@ def _cut_unclosed_quote(text: str) -> str:
         r"(?:[.!؟…]\s+|\n\s*\n\s*)(?=\S)", text[:pos])]
     cut = starts[-1] if starts else 0
     head = text[:cut].rstrip()
-    if len(head) >= 40 and head.count("«") <= head.count("»"):
+    # only cut when the unclosed quote is in the tail; an early
+    # unmatched opener in a spliced extractive answer must not
+    # delete most of the grounded answer (قیام امام حسین
+    # 5452->999, 2026-12-26) — drop the opener instead
+    if len(head) >= 40 and head.count("«") <= head.count("»") \
+            and len(head) >= 0.6 * len(text):
         return head
     chars = list(text)
     for p in stack:
@@ -12345,6 +12967,12 @@ def _clean_answer_text_raw(text: str) -> str:
     and grounding/substance gates already judged it."""
     if not text or not text.strip():
         return text
+    # fused compounds from PDF extraction («آلمحمد», «اهلبیت»)
+    # read as garble mid-answer; split the known fusions
+    for _fused, _split in (("آلمحمد", "آل محمد"),
+                           ("اهلبیت", "اهل بیت"),
+                           ("رسولخدا", "رسول خدا")):
+        text = text.replace(_fused, _split)
     # the extractive «بر اساس منابع:» lead-in is furniture, not
     # part of the first sentence: peel it before judging the
     # head, or it shields a fragment/continuation opening
@@ -12375,12 +13003,20 @@ def _clean_answer_text_raw(text: str) -> str:
     # 2026-12-24). Skip until the quote closes; content after
     # the closing » in the same piece may stay.
     _skip_quote = [0]
+    _skip_budget = [0]
 
     def _quote_skip(s: str) -> str | None:
         """None = drop s (inside a dropped quote); else the
-        part of s that may be judged normally."""
+        part of s that may be judged normally. The skip is
+        capped: an opener whose closing » never arrives in the
+        split pieces must not swallow the whole answer
+        (قیام امام حسین 5452->999 chars, 2026-12-26)."""
         if _skip_quote[0] <= 0:
             return s
+        if _skip_budget[0] <= 0:
+            _skip_quote[0] = 0
+            return s
+        _skip_budget[0] -= 1
         closes = [m.start() for m in re.finditer("»", s)]
         if len(closes) < _skip_quote[0]:
             _skip_quote[0] -= len(closes)
@@ -12412,6 +13048,36 @@ def _clean_answer_text_raw(text: str) -> str:
                 s = _quote_skip(s)
                 if s is None:
                     continue
+                # heading/dialogue splices from extractive picks
+                # (live 2026-12-25: «پرسش 21: حکم نماز بر روی
+                # مَرکَب: (و در صورت ضرورت…», «پدر: احسنت واثق
+                # جان», «(مترجم) بیان احکام…» mid-answer)
+                s = re.sub(r"^\s*\(مترجم\)\s*", "", s)
+                s = re.sub(
+                    r"^\s*(?:پرسش|سؤال|سوال|مسئله|مسأله)\s*"
+                    r"[0-9۰-۹٠-٩]+\s*[:：]\s*[^:：.؟!]{0,70}[:：]\s*",
+                    "", s)
+                s = re.sub(r"^\s*(?:پرسش|پاسخ|سؤال|سوال|جواب)"
+                           r"\s*[:：]\s*", "", s)
+                if re.match(r"^\s*(?:پدر|پسر|مادر|دختر|راوی|سائل)"
+                            r"\s*[:：]", s) and len(s.split()) <= 8:
+                    continue
+                if not s.strip():
+                    continue
+                if _split_run_damage(s) >= 1 \
+                        or _broken_token_count(s) >= 2 \
+                        or _shape_split_damage(s) >= 1:
+                    _fx = _repair_broken_tokens(s)
+                    # adopt the repair only if it still passes
+                    # the gates below; a repair that makes the
+                    # sentence unreadable/seam-dropped would
+                    # lose a fact sentence the original kept
+                    # (قیام/فتح/ستاره قطبی cleanlen collapse,
+                    # 2026-12-26)
+                    if _fx and _sentence_readable(_fx) \
+                            and not _seam_drop(_fx) \
+                            and _glyph_damage_count(_fx) == 0:
+                        s = _fx
                 if _has_interleaved_heading(s):
                     # repair the spliced heading («در سوم: وقت» ->
                     # «در وقت») instead of losing the whole ruling
@@ -12426,6 +13092,8 @@ def _clean_answer_text_raw(text: str) -> str:
                             and _word_order_hard_signals(s) >= 2):
                     _skip_quote[0] += max(
                         0, s.count("«") - s.count("»"))
+                    if _skip_quote[0]:
+                        _skip_budget[0] = 4
                     continue
                 k = _sent_key(s)
                 if len(k) >= 20 and not k.startswith(
@@ -12433,6 +13101,8 @@ def _clean_answer_text_raw(text: str) -> str:
                     if k in seen:
                         _skip_quote[0] += max(
                             0, s.count("«") - s.count("»"))
+                        if _skip_quote[0]:
+                            _skip_budget[0] = 4
                         continue
                     seen.add(k)
                 good_subs.append(s)
@@ -12721,7 +13391,9 @@ def answer_question(query: str, mode: str = "fast",
     try:
         cached = _from_cache(query, mode)
         if cached is not None:
+            _tcg = _time.perf_counter()
             cached = _ground_citations(query, cached)
+            _t_ground_cache = _time.perf_counter() - _tcg
             _cstats = cached.pop("_ground_stats", {})
             _cscore, _cfail = _substance_score(query, cached,
                                                _cstats)
@@ -12734,7 +13406,11 @@ def answer_question(query: str, mode: str = "fast",
                         cached["answer"])
                 _rel_before = [ch.id for ch, _ in
                                cached.get("related") or []]
+                _tcr = _time.perf_counter()
                 cached = _ensure_related(query, cached)
+                print(f"timing post cache ground={_t_ground_cache:.2f}s "
+                      f"related={_time.perf_counter() - _tcr:.2f}s",
+                      flush=True)
                 if [ch.id for ch, _ in cached.get("related")
                         or []] != _rel_before:
                     _to_cache(query, mode, cached)
@@ -12757,9 +13433,13 @@ def answer_question(query: str, mode: str = "fast",
             _DEADLINE_TLS.end = _DEADLINE_TLS.start + max(
                 30.0, float(deadline_s))
             _DEGRADED[0] = False
+            _t_post0 = _time.perf_counter()
             try:
-                result = _ground_citations(
-                    query, _answer_question_fresh(query, mode))
+                _t_fresh = _answer_question_fresh(query, mode)
+                _t_fresh_s = _time.perf_counter() - _t_post0
+                _tg0 = _time.perf_counter()
+                result = _ground_citations(query, _t_fresh)
+                _t_ground_s = _time.perf_counter() - _tg0
                 # completeness floor (v110): grounding drops on
                 # the LLM path left empty/fragment answers that
                 # v109 accepted and cached (وصیت empty, نماز
@@ -12835,10 +13515,11 @@ def answer_question(query: str, mode: str = "fast",
                         or (any(f in _fail for f in (
                             "virtue_missing", "clause_missing",
                             "condition_missing", "identity_missing",
-                            "interpretation_thin"))
+                            "interpretation_thin", "method_missing",
+                            "time_missing"))
                             and len(_clean_answer_text(
                                 result.get("answer") or ""))
-                            < 4500)
+                            < 7500)
                         or (_syn_missing and len(_clean_answer_text(
                             result.get("answer") or "")) < 2000)
                         or len(_clean_answer_text(
@@ -12878,7 +13559,7 @@ def answer_question(query: str, mode: str = "fast",
                                 len(_wfail) < len(_fail)
                                 and len(_clean_answer_text(
                                     _wide.get("answer") or ""))
-                                >= len(_clean_answer_text(
+                                >= 0.7 * len(_clean_answer_text(
                                     result.get("answer") or "")))):
                             print(f"substance: wide rescue "
                                   f"adopted score={_wscore} "
@@ -12906,6 +13587,11 @@ def answer_question(query: str, mode: str = "fast",
                                   "found": False}
                         _fail = []
                 result["_substance_fail"] = _fail
+                print(f"timing post fresh={_t_fresh_s:.2f}s "
+                      f"ground={_t_ground_s:.2f}s "
+                      f"substance_rescue_wide="
+                      f"{_time.perf_counter() - _tg0 - _t_ground_s:.2f}s",
+                      flush=True)
             finally:
                 _release_memory()
         # final reader-view gate after grounding/rescue, which
@@ -12913,7 +13599,10 @@ def answer_question(query: str, mode: str = "fast",
         if result.get("found") and result.get("answer"):
             result = dict(result)
             result["answer"] = _clean_answer_text(result["answer"])
+        _trel0 = _time.perf_counter()
         result = _ensure_related(query, result)
+        print(f"timing post related={_time.perf_counter() - _trel0:.2f}s "
+              f"total={_time.perf_counter() - t0:.2f}s", flush=True)
         _degraded = result.pop("_degraded", False)
         _fail = result.pop("_substance_fail", [])
         # a complete multi-claim answer whose only remaining
@@ -13437,6 +14126,38 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     _malloc_trim()
     print(f"answer mode={mode} hits={len(hits)} related={len(related)}", flush=True)
     _ta = _time.perf_counter()
+    # Speculative extractive (v113 speed): the deterministic answer
+    # is built on a side thread while the LLM compose call waits on
+    # the network, so a compose timeout/429/rejection falls back to
+    # a ready answer instead of paying extraction serially after
+    # the wait. It also warms the display caches grounding uses.
+    _ms = 14 if deep else (14 if _was_degraded() else 11)
+    _spec: dict = {}
+    _spec_thread = None
+    # only speculate when a compose call will actually wait on the
+    # network; with no LLM the extractive path runs serially and
+    # deterministically, exactly as before
+    _llm_available = False
+    try:
+        _llm_available = _llm_client()[0] is not None
+    except Exception:
+        pass
+    if hits and _llm_available and _rss_mb() < 400:
+        import threading as _thr
+        _dstart2 = getattr(_DEADLINE_TLS, "start", None)
+        _dend2 = getattr(_DEADLINE_TLS, "end", None)
+
+        def _spec_run():
+            _DEADLINE_TLS.start = _dstart2
+            _DEADLINE_TLS.end = _dend2
+            try:
+                _spec["result"] = _extractive_answer(
+                    query, hits, max_sentences=_ms,
+                    judged=judged is not None)
+            except Exception as e:
+                _spec["error"] = e
+        _spec_thread = _thr.Thread(target=_spec_run, daemon=True)
+        _spec_thread.start()
     if hits and _deadline_past(0.92):
         print("deadline: skipping LLM answer, extractive fallback",
               flush=True)
@@ -13448,6 +14169,8 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     _mark("answer", _ta)
     _malloc_trim()
     if llm:
+        if _spec_thread is not None:
+            _spec_thread.join(timeout=2.0)  # grace; else abandon daemon
         return _done({"answer": llm, "hits": hits, "related": related, "found": True})
     # The LLM answer was rejected (or unavailable). When the judge
     # kept answering hits, that must never become a refusal: fall
@@ -13457,10 +14180,14 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     # degraded (deadline) extractive answers get a wider sentence
     # cap: completeness appends already exceed the cap, but the
     # base pick must not starve them on the slow host
-    _ms = 14 if deep else (14 if _was_degraded() else 11)
     _tex = _time.perf_counter()
-    text, used = _extractive_answer(query, hits, max_sentences=_ms,
-                                    judged=judged is not None)
+    if _spec_thread is not None:
+        _spec_thread.join()
+    if _spec.get("result") is not None:
+        text, used = _spec["result"]
+    else:
+        text, used = _extractive_answer(query, hits, max_sentences=_ms,
+                                        judged=judged is not None)
     _mark("extract", _tex)
     if related and (not used or len(text or "") < 700):
         # thin extractive over judged hits only was the live
