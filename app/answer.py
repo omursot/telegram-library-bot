@@ -13660,6 +13660,8 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
         if result.get("found") and result.get("answer"):
             result = dict(result)
             result["answer"] = _clean_answer_text(result["answer"])
+        result = dict(result)
+        result["_stages"] = {k: round(v, 2) for k, v in _st.items()}
         stages = " ".join(f"{k}={v:.2f}s" for k, v in _st.items())
         print(f"timing mode={mode} cache=miss {stages} "
               f"total={_time.perf_counter() - _t0:.2f}s", flush=True)

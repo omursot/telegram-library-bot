@@ -141,9 +141,16 @@ def _run_job(job_id: str, question: str, mode: str):
             log_qa(0, question, body, [ch.chunk_id for ch, _ in hits])
         except Exception:
             pass
+        from .answer import _rss_mb
         job_finish(job_id, result={
             "answer": body, "sources": sources, "related": related,
-            "found": result.get("found", bool(hits))})
+            "found": result.get("found", bool(hits)),
+            "timing": {"answer_s": round(_t_ans, 1),
+                       "passages_s": round(_t_passages, 1),
+                       "translate_s": round(
+                           _time.perf_counter() - _tt0 - _t_passages, 1),
+                       "stages": result.get("_stages") or {},
+                       "anon_mb": round(_rss_mb())}})
     except Exception as e:
         print(f"web job failed: {e}", flush=True)
         job_finish(job_id, error="در پردازش سؤال خطایی پیش آمد؛ کمی بعد دوباره تلاش کن.")
