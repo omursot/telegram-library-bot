@@ -463,11 +463,11 @@ def _load_phrase_asset():
         tri_off = _np.array(_np.memmap(
             path, dtype="<u4", mode="r",
             offset=off + (ntok + 1) * 4, shape=(ntok + 1,)))
-        # mmap, not RAM: 20MB anon matters under the 512MB cap
-        # and bucket-local access touches 1-2 pages per lookup
-        bi_entries = _np.memmap(
+        # RAM: mmap page faults on the live disk made fresh
+        # questions minutes-slow (2026-12-27 live رجعت 378s)
+        bi_entries = _np.array(_np.memmap(
             path, dtype="<u4", mode="r",
-            offset=off + dir_bytes, shape=(nbi,))
+            offset=off + dir_bytes, shape=(nbi,)))
         tri_entries = _np.memmap(
             path, dtype="<u8", mode="r",
             offset=off + dir_bytes + nbi * 4, shape=(ntri,))
@@ -475,9 +475,9 @@ def _load_phrase_asset():
         tokdf_off = _np.array(_np.memmap(
             path, dtype="<u4", mode="r", offset=_tokdf_base,
             shape=(65537,)))
-        tokdf_entries = _np.memmap(
+        tokdf_entries = _np.array(_np.memmap(
             path, dtype="<u8", mode="r",
-            offset=_tokdf_base + 65537 * 4, shape=(ntokdf,))
+            offset=_tokdf_base + 65537 * 4, shape=(ntokdf,)))
         _phrase_asset = {"tokens": tokens, "bi_off": bi_off,
                          "tri_off": tri_off, "bi": bi_entries,
                          "tri": tri_entries, "tokdf_off": tokdf_off,
@@ -485,7 +485,7 @@ def _load_phrase_asset():
         print(f"phrase asset loaded: {ntok} tokens, {nbi} bigrams, "
               f"{ntri} trigrams, {ntokdf} token-dfs, "
               f"{st.st_size // 1048576}MB "
-              f"(mmap)", flush=True)
+              f"(bigrams+tokdf in RAM, trigrams mmap)", flush=True)
         return _phrase_asset
     except Exception as e:
         if os.path.exists(path):

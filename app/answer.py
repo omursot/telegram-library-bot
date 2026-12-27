@@ -13509,7 +13509,7 @@ def answer_question(query: str, mode: str = "fast",
                       f"len={len(result.get('answer') or '')} "
                       f"cleanlen={len(_clean_answer_text(result.get('answer') or ''))}",
                       flush=True)
-                if result.get("found") and (
+                if result.get("found") and not _deadline_past(0.7) and (
                         (_fail and len(_clean_answer_text(
                             result.get("answer") or "")) < 3500)
                         or (any(f in _fail for f in (
@@ -14142,7 +14142,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
         _llm_available = _llm_client()[0] is not None
     except Exception:
         pass
-    if hits and _llm_available and _rss_mb() < 400:
+    if hits and _llm_available and _rss_mb() < 300:
         import threading as _thr
         _dstart2 = getattr(_DEADLINE_TLS, "start", None)
         _dend2 = getattr(_DEADLINE_TLS, "end", None)
