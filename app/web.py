@@ -22,8 +22,9 @@ from .answer import (NOT_FOUND, _chunk_lang, _cite_label, _evidence_quote,
                      _release_memory, answer_question, display_clean,
                      full_text_page, merged_passage, translate_full_text_page,
                      translate_passages)
-from .store import (create_job, get_chunk, get_job, job_finish,
-                    job_start, log_qa, requeue_unfinished_jobs)
+from .store import (create_job, get_chunk, get_job, get_web_result,
+                    job_finish, job_start, log_qa, put_web_result,
+                    requeue_unfinished_jobs)
 
 app = FastAPI(title="Library Q&A", docs_url=None, redoc_url=None)
 
@@ -74,9 +75,9 @@ def _rate_ok(ip: str, mode: str) -> bool:
 def _job_deadline_s(mode: str) -> float:
     try:
         return float(os.getenv("ANSWER_DEADLINE_S", "") or 0) \
-            or (420.0 if mode == "deep" else 240.0)
+            or (240.0 if mode == "deep" else 120.0)
     except Exception:
-        return 420.0 if mode == "deep" else 240.0
+        return 240.0 if mode == "deep" else 120.0
 
 
 def _run_job(job_id: str, question: str, mode: str):
@@ -98,22 +99,24 @@ def _run_job(job_id: str, question: str, mode: str):
                         if not _is_nav_chunk(ch.text)
                         and not _is_title_toc_chunk(ch)]
         _tt0 = _time.perf_counter()
-        _all_hits = hits + related_hits
-        # Sequential passage builds (v109): two parallel builds
-        # doubled per-job buffers on the 512MB host; passages are
-        # persisted in the passage cache, so repeats stay fast.
+        # Passages only for cited sources; related topics ship
+        # label+quote and their complete text loads on tap via
+        # /api/fulltext (building 5 extra merged passages +
+        # translations per question was pure latency, 2026-12-27)
         passages = {ch.chunk_id: merged_passage(
             ch, _evidence_quote(question, ch))
-            for ch, _ in _all_hits}
+            for ch, _ in hits}
         _t_passages = _time.perf_counter() - _tt0
         translations = translate_passages(
-            [(ch, passages[ch.chunk_id]) for ch, _ in hits + related_hits])
+            [(ch, passages[ch.chunk_id]) for ch, _ in hits])
         print(f"timing job={job_id[:8]} mode={mode} answer={_t_ans:.2f}s "
               f"passages={_t_passages:.2f}s "
               f"translate={_time.perf_counter() - _tt0 - _t_passages:.2f}s "
               f"total={_time.perf_counter() - _tj0:.2f}s", flush=True)
         def _src(i, ch):
-            p = passages[ch.chunk_id]
+            p = passages.get(ch.chunk_id) or {
+                "pages": (ch.page, ch.page) if ch.page else None,
+                "text": "", "mark": None, "mark_text": None}
             d = {
                 "n": i,
                 "label": _cite_label(i, ch, pages=p["pages"]).split("\n")[0],
@@ -136,13 +139,13 @@ def _run_job(job_id: str, question: str, mode: str):
         # a related topic whose passage collapsed to a fragment
         # (live 2026-12-25: 56-char related text) is not a topic
         related = [d for d in (_src(0, ch) for ch, _sc in related_hits)
-                   if len(d["text"] or "") >= 250]
+                   if len(d["quote"] or "") >= 40]
         try:
             log_qa(0, question, body, [ch.chunk_id for ch, _ in hits])
         except Exception:
             pass
-        from .answer import _rss_mb
-        job_finish(job_id, result={
+        from .answer import _cache_key, _rss_mb
+        _payload = {
             "answer": body, "sources": sources, "related": related,
             "found": result.get("found", bool(hits)),
             "timing": {"answer_s": round(_t_ans, 1),
@@ -150,7 +153,12 @@ def _run_job(job_id: str, question: str, mode: str):
                        "translate_s": round(
                            _time.perf_counter() - _tt0 - _t_passages, 1),
                        "stages": result.get("_stages") or {},
-                       "anon_mb": round(_rss_mb())}})
+                       "anon_mb": round(_rss_mb())}}
+        job_finish(job_id, result=_payload)
+        # rendered-payload cache for instant repeats; only real
+        # answers/refusals, never an empty found payload
+        if (not _payload["found"]) or (body and sources):
+            put_web_result(_cache_key(question, mode), _payload)
     except Exception as e:
         print(f"web job failed: {e}", flush=True)
         job_finish(job_id, error="در پردازش سؤال خطایی پیش آمد؛ کمی بعد دوباره تلاش کن.")
@@ -280,6 +288,20 @@ def ask(payload: AskIn, request: Request, x_access_code: str = Header(default=""
         raise HTTPException(status_code=429, detail="تعداد سؤال‌ها در این ساعت زیاد شده؛ کمی بعد دوباره تلاش کن.")
     job_id = uuid.uuid4().hex
     create_job(job_id, question, mode)
+    # instant repeat: rendered payload replays without queueing
+    # behind a heavy fresh build on the single worker
+    try:
+        from .answer import _cache_key
+        _cached = get_web_result(_cache_key(question, mode))
+    except Exception:
+        _cached = None
+    if _cached:
+        _cached = dict(_cached)
+        _t = dict(_cached.get("timing") or {})
+        _t["web_cache"] = True
+        _cached["timing"] = _t
+        job_finish(job_id, result=_cached)
+        return {"job_id": job_id, "mode": mode, "cached": True}
     _executor.submit(_run_job, job_id, question, mode)
     return {"job_id": job_id, "mode": mode}
 

@@ -27,9 +27,22 @@ class Chunk:
 def db_path() -> str:
     return DB_PATH
 
+_WAL_DONE = [False]
+
 def _conn():
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     c = sqlite3.connect(DB_PATH)
+    if not _WAL_DONE[0]:
+        # WAL: heavy jobs write display/passage/translation caches
+        # constantly; in rollback-journal mode every write blocked
+        # poll reads and connections dropped live (2026-12-27)
+        try:
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA synchronous=NORMAL")
+            c.execute("PRAGMA wal_autocheckpoint=256")
+        except Exception:
+            pass
+        _WAL_DONE[0] = True
     c.row_factory = sqlite3.Row
     # 20s, not 120s: a locked DB must degrade a question, not wedge
     # a worker for two minutes (2026-12-19 queue lock)
@@ -181,8 +194,39 @@ def put_cached_answer(cache_key: str, payload: dict):
             c.execute("CREATE TABLE IF NOT EXISTS qa_cache (cache_key TEXT PRIMARY KEY, payload TEXT)")
             c.execute("INSERT OR REPLACE INTO qa_cache (cache_key, payload) VALUES (?,?)",
                       (cache_key, json.dumps(payload, ensure_ascii=False)))
+            c.commit()
+    except Exception as e:
+        print(f"qa_cache put failed: {type(e).__name__}: {e}", flush=True)
+
+def get_web_result(cache_key: str) -> dict | None:
+    """Rendered web payload cache (answer+sources+related+
+    translations): a repeat question replays instantly instead
+    of queueing behind a heavy fresh build (live repeat waited
+    207s behind the queue for a 1.9s cache hit, 2026-12-27)."""
+    try:
+        with _conn() as c:
+            row = c.execute(
+                "SELECT payload FROM web_result_cache WHERE cache_key=?",
+                (cache_key,)).fetchone()
+            return json.loads(row[0]) if row else None
     except Exception:
-        pass
+        return None
+
+def put_web_result(cache_key: str, payload: dict) -> None:
+    try:
+        body = json.dumps(payload, ensure_ascii=False)
+        if len(body) > 1048576:
+            return
+        with _conn() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS web_result_cache("
+                      "cache_key TEXT PRIMARY KEY, payload TEXT)")
+            c.execute("INSERT OR REPLACE INTO web_result_cache"
+                      "(cache_key, payload) VALUES (?,?)",
+                      (cache_key, body))
+            c.commit()
+    except Exception as e:
+        print(f"web_result_cache put failed: {type(e).__name__}: {e}",
+              flush=True)
 
 def qa_cache_logic_purge(version: int) -> bool:
     """Drop every cached answer when the answer-logic version
@@ -498,9 +542,13 @@ _JOBS_DDL = ("CREATE TABLE IF NOT EXISTS web_jobs("
              " created REAL, started REAL, finished REAL,"
              " attempts INTEGER)")
 
+_JOBS_DDL_DONE = [False]
+
 def _jobs_conn():
     c = _conn()
-    c.execute(_JOBS_DDL)
+    if not _JOBS_DDL_DONE[0]:
+        c.execute(_JOBS_DDL)
+        _JOBS_DDL_DONE[0] = True
     return c
 
 def create_job(job_id: str, question: str, mode: str) -> None:
