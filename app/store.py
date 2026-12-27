@@ -266,6 +266,27 @@ def recover_disk_space() -> dict:
             out["steps"].append("vacuumed")
         finally:
             raw.close()
+        # Caches are live data, not freelist: drop the rebuildable
+        # ones in the /tmp copy and vacuum again there.
+        tmp2 = "/tmp/library-vacuum2.db"
+        rw = sqlite3.connect(tmp, timeout=30)
+        try:
+            for tbl in ("web_result_cache", "qa_cache",
+                        "passage_cache", "display_cache",
+                        "web_jobs"):
+                try:
+                    rw.execute(f"DROP TABLE IF EXISTS {tbl}")
+                    out["steps"].append(f"dropped {tbl}")
+                except Exception as e:
+                    out["steps"].append(f"drop {tbl}: {e}")
+            rw.commit()
+            if os.path.exists(tmp2):
+                os.remove(tmp2)
+            rw.execute("VACUUM INTO ?", (tmp2,))
+            out["steps"].append("vacuumed2")
+        finally:
+            rw.close()
+        os.replace(tmp2, tmp)
         chk = sqlite3.connect(tmp).execute(
             "PRAGMA integrity_check").fetchone()[0]
         out["integrity"] = chk
