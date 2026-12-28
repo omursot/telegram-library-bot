@@ -16,7 +16,7 @@ NOT_FOUND = "در منابع موجود پاسخی برای این سؤال پی
 # deploy re-paid full cleaning (v110 live median worsened). Bump
 # this only when sentence-level cleaning itself changes; new
 # return-time gates still re-judge cached passages on first use.
-_DISPLAY_LOGIC_VERSION = 146
+_DISPLAY_LOGIC_VERSION = 147
 
 def _rss_mb() -> float:
     """Anonymous MB (the 512MB cap bites anon; mmap file pages
@@ -11483,11 +11483,16 @@ def _merged_passage_inner(ch: Chunk, quote: str, m: dict) -> dict:
     _cited_keys_final = {_sent_key(x) for x, c in zip(
         m["sentences"], m["cited_flags"]) if c} \
         if m["sentences"] else set()
-    while len(sents) > 1 and _sent_key(sents[0]) \
-            not in _cited_keys_final and (
+    while len(sents) > 1 and (
             _is_fragment_head(sents[0])
             or _is_continuation_head(sents[0])
-            or _is_verbless_head_fragment(sents[0])):
+            or _is_verbless_head_fragment(sents[0])) and (
+            _sent_key(sents[0]) not in _cited_keys_final
+            or (len(sents) >= 3 and len(sents[0]) < 0.4 * sum(
+                len(x) for x in sents))):
+        # a cited fragment head («وجود دارد؛ اینکه…», live
+        # v115 موسی و خضر) still must not open the passage
+        # when complete sentences follow it
         sents.pop(0)
         gaps.pop(0)
     while len(sents) > 1:
@@ -12133,7 +12138,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 156
+_ANSWER_LOGIC_VERSION = 157
 
 _CACHE_PURGED = [False]
 
