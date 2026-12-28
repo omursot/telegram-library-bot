@@ -3416,7 +3416,7 @@ def _judge_pool(query: str, understanding: dict | None,
             blocks = []
             for k, (ch, _) in enumerate(part, start=1):
                 head = ch.title + (f"، {ch.section}" if ch.section else "")
-                blocks.append(f"[{k}] {head}\n{_focused_text(ch, anchors, 700)}")
+                blocks.append(f"[{k}] {head}\n{_focused_text(ch, anchors, 800)}")
             text = _llm_chat(
                 client, model,
                 "تو داور ارتباط متن‌ها با سؤال کاربر هستی؛ سخت‌گیر باش.",
@@ -3438,7 +3438,7 @@ def _judge_pool(query: str, understanding: dict | None,
                 "اما اگر متنی تیتر فصل یا فهرست دارد ولی جمله‌های محتوایی و احکام واقعی هم دارد، نمره را بر اساس همان جمله‌های محتوایی بده؛ فقط متنی که هیچ جمله محتوایی ندارد و صرفاً عنوان یا فهرست است ۰ یا ۱ می‌گیرد. "
                 "متن‌های فقهی که به صورت مسئله و حکم پشت سر هم آمده‌اند محتوای واقعی‌اند و اگر حکم سؤال را بیان کنند نمره ۲ یا ۳ می‌گیرند. "
                 'فقط JSON برگردان: [{"i":1,"s":3},{"i":2,"s":0}]', 300,
-                timeout=11.0, retries=1)
+                timeout=13.0, retries=1)
             out: dict[int, int] = {}
             data = _parse_json(text)
             if isinstance(data, list):
@@ -12295,7 +12295,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 163  # v116 local prep (unpublished)
+_ANSWER_LOGIC_VERSION = 164  # v116 local prep (unpublished)
 
 _CACHE_PURGED = [False]
 
@@ -14180,7 +14180,7 @@ def answer_question(query: str, mode: str = "fast",
                       flush=True)
                 if result.get("found") and not _deadline_past(0.40) and (
                         (_fail and len(_clean_answer_text(
-                            result.get("answer") or "")) < 2200)
+                            result.get("answer") or "")) < 3500)
                         or (any(f in _fail for f in (
                             "virtue_missing", "clause_missing",
                             "condition_missing", "identity_missing",
