@@ -12241,7 +12241,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 159  # v116 local prep (unpublished)
+_ANSWER_LOGIC_VERSION = 160  # v116 local prep (unpublished)
 
 _CACHE_PURGED = [False]
 
@@ -13891,6 +13891,48 @@ def _ensure_related(query: str, result: dict) -> dict:
         return result
 
 
+def _head_direct_first(query: str, ans: str) -> str:
+    """Move the most direct sentence to the front when the
+    answer opens off-topic (زیتون opened with سوره عصر, direct
+    answer last, 2026-12-28). Deterministic, citation kept."""
+    try:
+        _prefix = ""
+        _pm = re.match(r"\s*بر اساس منابع\s*[:：]\s*", ans or "")
+        body = ans[_pm.end():] if _pm else (ans or "")
+        if _pm:
+            _prefix = "بر اساس منابع: "
+        pieces = [p.strip() for p in split_sentences(body)
+                  if p.strip()]
+        if len(pieces) < 3:
+            return ans
+        anchors = {t for t in _anchor_tokens(query)
+                   if 20 <= _token_df(t) <= _specific_df_cap()}
+        if not anchors:
+            return ans
+        forms = set(anchors)
+        for t in anchors:
+            forms |= {x for x in _SYNONYMS.get(t, [])
+                      if " " not in x}
+        def _score(p):
+            toks = set(content_tokens(
+                re.sub(r"\[[0-9۰-۹٠-٩]+\]", "", p)))
+            return (len(toks & anchors) * 2
+                    + len(toks & forms)
+                    + (1 if toks & {"جایز", "حرام", "واجب",
+                                    "مکروه", "حلال", "است"}
+                       else 0))
+        if _score(pieces[0]) >= 2:
+            return ans
+        best = max(range(1, len(pieces)),
+                   key=lambda i: _score(pieces[i]))
+        if _score(pieces[best]) < 3:
+            return ans
+        pieces.insert(0, pieces.pop(best))
+        return _prefix + " ".join(pieces)
+    except Exception:
+        return ans
+
+
 def answer_question(query: str, mode: str = "fast",
                     deadline_s: float | None = None) -> dict:
     """Returns {"answer", "hits", "related", "found"}.
@@ -14003,6 +14045,13 @@ def answer_question(query: str, mode: str = "fast",
                                   f"fail={_sfail}", flush=True)
                             result, _stats = _supp, _sstats
                             _score, _fail = _sscore, _sfail
+                # head-only failure on a long answer: reorder
+                # the head deterministically below instead of a
+                # full extractive rebuild (38-47s rescue_wide
+                # live, 2026-12-28)
+                if set(_fail) == {"head_offtopic"} and len(
+                        result.get("answer") or "") >= 1200:
+                    _fail = []
                 if _fail and result.get("found"):
                     print(f"substance: floor triggered {_fail} "
                           f"score={_score}", flush=True)
@@ -14062,7 +14111,7 @@ def answer_question(query: str, mode: str = "fast",
                       f"len={len(result.get('answer') or '')} "
                       f"cleanlen={len(_clean_answer_text(result.get('answer') or ''))}",
                       flush=True)
-                if result.get("found") and not _deadline_past(0.62) and (
+                if result.get("found") and not _deadline_past(0.40) and (
                         (_fail and len(_clean_answer_text(
                             result.get("answer") or "")) < 3500)
                         or (any(f in _fail for f in (
@@ -14070,18 +14119,15 @@ def answer_question(query: str, mode: str = "fast",
                             "condition_missing", "identity_missing",
                             "interpretation_thin", "method_missing",
                             "time_missing", "surah_tafsir_missing",
-                            "kafara_missing", "ruling_missing",
-                            "head_offtopic"))
+                            "kafara_missing", "ruling_missing"))
                         or any(f.startswith(
                             "purpose_facet_missing")
                             for f in _fail)
                             and len(_clean_answer_text(
                                 result.get("answer") or ""))
                             < 7500)
-                        or (_syn_missing and len(_clean_answer_text(
-                            result.get("answer") or "")) < 2000)
-                        or len(_clean_answer_text(
-                            result.get("answer") or "")) < 700):
+                        or (not _fail and len(_clean_answer_text(
+                            result.get("answer") or "")) < 350)):
                     _wide = _wide_rescue(query, result)
                     print(f"substance: wide rescue "
                           f"{'candidate' if _wide else 'none'} "
@@ -14164,6 +14210,8 @@ def answer_question(query: str, mode: str = "fast",
         if result.get("found") and result.get("answer"):
             result = dict(result)
             result["answer"] = _clean_answer_text(result["answer"])
+            result["answer"] = _head_direct_first(
+                query, result["answer"])
         _trel0 = _time.perf_counter()
         result = _ensure_related(query, result)
         print(f"timing post related={_time.perf_counter() - _trel0:.2f}s "

@@ -259,7 +259,7 @@ def recover_disk_space() -> dict:
         # with disconnects on every fresh POST/poll/fulltext
         # (2026-12-28). Reclaim while there is still headroom;
         # the vacuum runs in /tmp, so volume space is not needed.
-        if free > 120 * 1048576:
+        if free > 55 * 1048576:
             RECOVER_RESULT.update(out)
             return out
         # No source writes at all (disk is full): VACUUM INTO
@@ -358,8 +358,8 @@ def prune_disk() -> dict:
         import time as _t
         free = disk_free_mb()
         out["free_mb"] = round(free)
-        caps = _CACHE_CAPS_LOW if free < 110 else _CACHE_CAPS
-        out["aggressive"] = free < 110
+        caps = _CACHE_CAPS_LOW if free < 80 else _CACHE_CAPS
+        out["aggressive"] = free < 80
         with _conn() as c:
             c.execute(_JOBS_DDL)
             out["jobs"] = c.execute(
@@ -727,7 +727,7 @@ def create_job(job_id: str, question: str, mode: str) -> tuple[str, bool]:
     question+mode -> the existing job, created=False."""
     import time as _t
     _JOB_COUNT[0] += 1
-    if _JOB_COUNT[0] % 10 == 0 or disk_free_mb() < 110:
+    if _JOB_COUNT[0] % 10 == 0 or disk_free_mb() < 80:
         try:
             prune_disk()
         except Exception:
