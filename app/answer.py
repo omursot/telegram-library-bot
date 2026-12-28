@@ -12295,7 +12295,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 162  # v116 local prep (unpublished)
+_ANSWER_LOGIC_VERSION = 163  # v116 local prep (unpublished)
 
 _CACHE_PURGED = [False]
 
@@ -13975,13 +13975,26 @@ def _head_direct_first(query: str, ans: str) -> str:
                     + (1 if toks & {"جایز", "حرام", "واجب",
                                     "مکروه", "حلال", "است"}
                        else 0))
-        if _score(pieces[0]) >= 2:
+        def _broken(p):
+            # spliced/garbled head («امام فرمود: «.ای اباصلت…
+            # » و شروع کرد به نزد از مأمون و 1 عباسیان…»,
+            # شهادت امام رضا 2026-12-28): broken quote, Latin
+            # digit, or unbalanced guillemets
+            return bool(re.search(r"«\s*[.،؛:]|[0-9]", p)
+                        or p.count("«") != p.count("»"))
+        if _score(pieces[0]) >= 2 and not _broken(pieces[0]):
             return ans
-        best = max(range(1, len(pieces)),
-                   key=lambda i: _score(pieces[i]))
-        if _score(pieces[best]) < 3:
+        cand = [i for i in range(1, len(pieces))
+                if not _broken(pieces[i])]
+        if not cand:
             return ans
-        pieces.insert(0, pieces.pop(best))
+        best = max(cand, key=lambda i: _score(pieces[i]))
+        if _score(pieces[best]) < 3 and not _broken(pieces[0]):
+            return ans
+        head = pieces.pop(best)
+        if _broken(pieces[0]):
+            pieces.pop(0)  # drop the garbled splice entirely
+        pieces.insert(0, head)
         return _prefix + " ".join(pieces)
     except Exception:
         return ans
