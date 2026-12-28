@@ -283,7 +283,14 @@ def _fa_part(s: str) -> str:
                 + len(re.findall(r"[یک]", p))
                 - len(re.findall(r"[يك]", p))
                 + (2 if "جلد" in p else 0))
-    return max(parts, key=_fa_score)
+    best = max(parts, key=_fa_score)
+    # «روز حسین(ع)، جلد پنجم»: the volume phrase alone is not
+    # the book name; rejoin it with the part before it
+    if re.fullmatch(r"(جلد|الجزء|جزء)\s+\S+", best):
+        i = parts.index(best)
+        if i > 0:
+            return parts[i - 1] + " " + best
+    return best
 
 def _book_display(raw: str) -> tuple[str, str]:
     """(book label, part label) from a site book title: extracts the
@@ -441,6 +448,10 @@ def _chapter_book_index() -> dict:
             # of «احکام شریعت در قالب پرسش و پاسخ» (طهارت/وضو/
             # غسل chapters, checked 2026-12-21)
             out[sid] = ("احکام شریعت در قالب پرسش و پاسخ", "")
+        elif "Yawm-Alhossain-5" in u:
+            # ingested with the author name as title («علاء
+            # سالم»); the file is روز حسین جلد پنجم
+            out[sid] = ("روز حسین (جلد پنجم)", "")
         elif sid not in out and ("يوم الحسين" in title
                                  or "يوم الحسین" in title) \
                 and "مقدمه" in title:
@@ -2939,7 +2950,7 @@ def _understand_question(query: str, deep: bool) -> dict | None:
             '"criteria": "پاسخ درست باید دقیقاً چه چیزی را روشن کند", '
             '"anchors": ["کلمه‌های کلیدی موضوع، فارسی و معادل عربی"], '
             f'"expansions": ["حداکثر {n_exp} عبارت جست‌وجوی کوتاه فارسی یا عربی که متن پاسخ را پیدا کند"]}}\n'
-            "بدون هیچ توضیح اضافه.", 350, timeout=8.0)
+            "بدون هیچ توضیح اضافه.", 350, timeout=7.0)
         data = _parse_json(text)
         if not isinstance(data, dict):
             return None
@@ -3405,7 +3416,7 @@ def _judge_pool(query: str, understanding: dict | None,
             blocks = []
             for k, (ch, _) in enumerate(part, start=1):
                 head = ch.title + (f"، {ch.section}" if ch.section else "")
-                blocks.append(f"[{k}] {head}\n{_focused_text(ch, anchors, 800)}")
+                blocks.append(f"[{k}] {head}\n{_focused_text(ch, anchors, 700)}")
             text = _llm_chat(
                 client, model,
                 "تو داور ارتباط متن‌ها با سؤال کاربر هستی؛ سخت‌گیر باش.",
@@ -3421,11 +3432,13 @@ def _judge_pool(query: str, understanding: dict | None,
                 "اگر سؤال تفسیر یک سوره مشخص است، فقط متنی نمره ۲ یا ۳ می‌گیرد که همان سوره را تفسیر کند؛ تفسیر سوره دیگر یا بحث نماز خواندن با آن سوره نمره ۱ یا کمتر می‌گیرد. "
                 "اگر سؤال حکم یا کفاره یک کار مشخص است، متنی نمره ۳ می‌گیرد که حکم یا کفاره همان کار را مستقیم بگوید؛ کفاره یا حکم کارهای دیگر نمره ۱ یا کمتر می‌گیرد. "
                 "متنی که شرط‌ها و استثناهای حکم سؤال را بیان می‌کند بخش مهمی از جواب است و نمره ۲ یا ۳ می‌گیرد، حتی اگر حکم اصلی در متن دیگری باشد. "
+                "اگر سؤال نحوه شهادت، وفات یا قتل یک امام یا شخصیت است، فقط متنی نمره ۲ یا ۳ می‌گیرد که خود آن واقعه را روایت کند (عامل، وسیله مثل سم، مکان و زمان)؛ متنی که فقط نام او و کلمه شهادت را کنار هم دارد یا از وصیت و پیشگویی مرگ او حرف می‌زند نمره ۱ یا کمتر می‌گیرد. "
+                "اگر سؤال شرایط صحت یک عبادت یا باطل‌کننده‌های آن است، متن سنت‌ها و مستحبات آن عبادت نمره ۱ یا کمتر می‌گیرد؛ فقط متنی نمره ۲ یا ۳ می‌گیرد که شرط‌های صحت یا مبطلات را بیان کند. "
                 "صفحه عنوان، مشخصات چاپ یا فهرست مطالب یک کتاب پاسخ هیچ سؤال محتوایی نیست و نمره ۰ یا ۱ می‌گیرد، حتی اگر نام کتاب با سؤال یکی باشد. "
                 "اما اگر متنی تیتر فصل یا فهرست دارد ولی جمله‌های محتوایی و احکام واقعی هم دارد، نمره را بر اساس همان جمله‌های محتوایی بده؛ فقط متنی که هیچ جمله محتوایی ندارد و صرفاً عنوان یا فهرست است ۰ یا ۱ می‌گیرد. "
                 "متن‌های فقهی که به صورت مسئله و حکم پشت سر هم آمده‌اند محتوای واقعی‌اند و اگر حکم سؤال را بیان کنند نمره ۲ یا ۳ می‌گیرند. "
                 'فقط JSON برگردان: [{"i":1,"s":3},{"i":2,"s":0}]', 300,
-                timeout=13.0, retries=1)
+                timeout=11.0, retries=1)
             out: dict[int, int] = {}
             data = _parse_json(text)
             if isinstance(data, list):
@@ -3524,7 +3537,8 @@ _BASE_RULES = ("تو فقط بر اساس متن‌های داده‌شده جو
                "اگر سؤال عربی است و شاهد فارسی است، همین کار را برعکس انجام بده.")
 
 _QUESTION_WORDS = {"یعنی", "چی", "چیست", "چرا", "چگونه", "چطور", "کی", "کجا",
-                   "معنای", "معنی", "چه", "آیا", "مگر", "چقدر", "چند", "کدام"}
+                   "معنای", "معنی", "چه", "آیا", "مگر", "چقدر", "چند", "کدام",
+                   "نحوه", "چگونگی", "طریقه"}
 
 # Deterministic fa/ar fiqh synonyms for retrieval expansion:
 # sources phrase topics differently («سجده بر مهر» is answered
@@ -3621,7 +3635,7 @@ _SYNONYMS = {
     "شرایط": ["شرط", "شروط"],
     "شرط": ["شرایط", "شروط"],
     "سجده": ["سجود", "السجود"],
-    "وضو": ["الوضوء"],
+    "وضو": ["الوضوء", "مبطلات", "نیت", "ترتیب", "موالات"],
     "غسل": ["الغسل", "نیت", "ترتیب", "ارتماسی", "ترتیبی"],
     "تیمم": ["التيمم"],
     "طلاق": ["الطلاق"],
@@ -3665,11 +3679,49 @@ _SYNONYMS = {
     # present-day referent in source vocabulary
     "ذوالقرنین": ["قائم", "مهدی", "ذوالقرنين"],
     "صلح": ["زمینه", "زمینه‌سازی"],
+    # martyrdom/death narrative vocabulary: the answering
+    # chapter narrates سم/مسموم/قتل, rarely the question's
+    # own word شهادت in the same sentence (امام رضا, روز
+    # حسین ج۵, 2026-12-28)
+    "شهادت": ["مسموم", "شهید", "قتل", "به شهادت رساند"],
+    "وفات": ["درگذشت", "رحلت", "شهادت"],
+    "عدل": ["عدالت", "ظلم", "اختیار"],
 }
 
 
 def _synonym_expansions(query: str) -> list[str]:
     out = []
+    # martyrdom/death narrative phrasings first: «نحوه شهادت
+    # امام رضا» base search returned وصیت chunks (نحوه قتل in
+    # the hadith) and zero روز حسین ج۵ chunks, while «امام
+    # رضا مسموم»/«چه کسی امام رضا را به شهادت رساند» top the
+    # narrative chapter (2026-12-28). Person = rarest anchors
+    # that are not the death word itself.
+    _death = {"شهادت", "وفات", "قتل", "رحلت", "درگذشت",
+              "کشته", "شهید", "مسموم"}
+    if set(content_tokens(query)) & _death:
+        _person = [t for t in sorted(
+            set(content_tokens(query)), key=lambda t: _token_df(t))
+            if t not in _death and t not in ("امام", "حضرت")
+            and t not in _QUESTION_WORDS
+            and t not in ("رسید", "شد", "بود", "است", "چگونه",
+                          "چطور", "نحوه", "چگونگی")
+            and _token_df(t) > 0][:2]
+        if _person:
+            _who = " ".join(_person)
+            _imam = "امام " if "امام" in (query or "") else ""
+            out += [f"شهادت {_imam}{_who}",
+                    f"{_imam}{_who} مسموم",
+                    f"چه کسی {_imam}{_who} را به شهادت رساند",
+                    f"{_imam}{_who} شهید مسموم",
+                    f"وفات {_imam}{_who}"]
+    # conditions/invalidators phrasings: «شرایط صحت وضو» headed
+    # with سنت‌ها و مستحبات وضو; the conditions chapter tops
+    # «مبطلات وضو»/«شرایط وضو» phrasings (2026-12-28)
+    if "وضو" in (query or "") and any(
+            w in (query or "") for w in ("شرایط", "صحت", "باطل")):
+        out += ["شرایط وضو", "مبطلات وضو", "وضو باطل می‌شود",
+                "شرایط صحت وضو نیت ترتیب موالات"]
     # surah-tafsir phrasings first: «تفسیر سوره فیل» base search
     # returned نماز/قریش chunks and the answer ended with فاتحه
     # tafsir (2026-12-28); the named surah's own tafsir chapter
@@ -3679,6 +3731,8 @@ def _synonym_expansions(query: str) -> list[str]:
         _sn = _surah_m.group(1)
         out += [f"تفسیر سوره {_sn}", f"سوره {_sn} تفسیر",
                 f"تفسير سورة {_sn}"]
+        if not _sn.startswith("ال"):
+            out += [f"تفسير سورة ال{_sn}", f"ال{_sn} تفسیر"]
         for _syn in _SYNONYMS.get(_sn, []):
             out.append(f"تفسیر {_syn}")
     # ruling pair: the two rarest topic anchors together
@@ -12241,7 +12295,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 161  # v116 local prep (unpublished)
+_ANSWER_LOGIC_VERSION = 162  # v116 local prep (unpublished)
 
 _CACHE_PURGED = [False]
 
@@ -14113,7 +14167,7 @@ def answer_question(query: str, mode: str = "fast",
                       flush=True)
                 if result.get("found") and not _deadline_past(0.40) and (
                         (_fail and len(_clean_answer_text(
-                            result.get("answer") or "")) < 3500)
+                            result.get("answer") or "")) < 2200)
                         or (any(f in _fail for f in (
                             "virtue_missing", "clause_missing",
                             "condition_missing", "identity_missing",

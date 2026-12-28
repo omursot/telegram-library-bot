@@ -1032,7 +1032,8 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
     # the anchor — measured leak: قرآن-general articles filled the top
     # ranks while پرسش ۱۵۵ (تین و زیتون) sat at rank 15.
     _QUESTION_WORDS = {"یعنی", "چی", "چیست", "چرا", "چگونه", "چطور", "کی", "کجا",
-                       "معنای", "معنی", "چه", "آیا", "مگر", "چقدر", "چند", "کدام"}
+                       "معنای", "معنی", "چه", "آیا", "مگر", "چقدر", "چند", "کدام",
+                       "نحوه", "چگونگی", "طریقه"}
     anchors = {t for t in qset
                if t not in _QUESTION_WORDS and 0 < df_map.get(t, 0) <= rare_cap}
     gated: list[tuple[Chunk, float]] = []

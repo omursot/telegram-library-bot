@@ -44,7 +44,7 @@ QWORDS_TIME = {"امروز", "دیروز", "فردا", "اکنون", "الان",
 # Question words carry no topical signal; the relevance gate ignores them so a
 # question like «قیمت بیت‌کوین چقدر است؟» cannot match a chunk only via «چقدر».
 QWORDS = set("""چقدر چیست چرا چگونه آیا چه کی کجا چند کدام کیست هستند بودم
-معنای معنی مفهوم تعریف
+معنای معنی مفهوم تعریف نحوه چگونگی طریقه
 ما هو هي هل لماذا كيف متى أين كم من أي معنى مفهوم""".split())
 
 def topical_tokens(text: str) -> list[str]:
