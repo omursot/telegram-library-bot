@@ -196,7 +196,7 @@ def put_cached_answer(cache_key: str, payload: dict):
                       (cache_key, json.dumps(payload, ensure_ascii=False)))
             c.execute("DELETE FROM qa_cache WHERE rowid NOT IN"
                       " (SELECT rowid FROM qa_cache ORDER BY rowid"
-                      "  DESC LIMIT 400)")
+                      "  DESC LIMIT 200)")
             c.commit()
     except Exception as e:
         print(f"qa_cache put failed: {type(e).__name__}: {e}", flush=True)
@@ -218,7 +218,7 @@ def get_web_result(cache_key: str) -> dict | None:
 def put_web_result(cache_key: str, payload: dict) -> None:
     try:
         body = json.dumps(payload, ensure_ascii=False)
-        if len(body) > 1048576:
+        if len(body) > 262144:
             return
         with _conn() as c:
             c.execute("CREATE TABLE IF NOT EXISTS web_result_cache("
@@ -228,7 +228,7 @@ def put_web_result(cache_key: str, payload: dict) -> None:
                       (cache_key, body))
             c.execute("DELETE FROM web_result_cache WHERE rowid"
                       " NOT IN (SELECT rowid FROM web_result_cache"
-                      " ORDER BY rowid DESC LIMIT 200)")
+                      " ORDER BY rowid DESC LIMIT 100)")
             c.commit()
     except Exception as e:
         print(f"web_result_cache put failed: {type(e).__name__}: {e}",
@@ -254,7 +254,12 @@ def recover_disk_space() -> dict:
         out["free_mb"] = round(free / 1048576)
         out["tmp_free_mb"] = round(
             _sh.disk_usage("/tmp").free / 1048576)
-        if free > 40 * 1048576:
+        # v116: 90MB, not 40MB. Boot at 44MB free skipped reclaim
+        # and the day's cache growth then reached 14-17MB free
+        # with disconnects on every fresh POST/poll/fulltext
+        # (2026-12-28). Reclaim while there is still headroom;
+        # the vacuum runs in /tmp, so volume space is not needed.
+        if free > 120 * 1048576:
             RECOVER_RESULT.update(out)
             return out
         # No source writes at all (disk is full): VACUUM INTO
@@ -314,16 +319,47 @@ def recover_disk_space() -> dict:
     print(f"recover_disk_space {out}", flush=True)
     return out
 
+# Row caps for every rebuildable/runtime table (v116). passage_cache
+# and display_cache had NO cap and prune_disk never touched them:
+# locally they held ~183MB (display 88.6MB/139,826 rows + passage
+# 85.1MB/16,042 rows + indexes) and live they grew the DB to
+# 406-408MB with 14-17MB free (2026-12-28). Deleting rows frees
+# pages for reuse, so the file stops growing even without VACUUM.
+_CACHE_CAPS = {"web_result_cache": 100, "qa_cache": 200,
+               "passage_cache": 8000, "display_cache": 8000,
+               "translations": 3000, "qa_log": 1000}
+_CACHE_CAPS_LOW = {"web_result_cache": 50, "qa_cache": 100,
+                   "passage_cache": 3000, "display_cache": 3000,
+                   "translations": 1500, "qa_log": 500}
+
+def disk_free_mb() -> float:
+    import shutil as _sh
+    try:
+        return _sh.disk_usage(
+            os.path.dirname(os.path.abspath(DB_PATH))).free / 1048576
+    except Exception:
+        return 9999.0
+
+def _cap_table(c, tbl: str, keep: int) -> int:
+    try:
+        return c.execute(
+            f"DELETE FROM {tbl} WHERE rowid NOT IN"
+            f" (SELECT rowid FROM {tbl} ORDER BY rowid"
+            f"  DESC LIMIT {int(keep)})").rowcount
+    except Exception:
+        return -1
+
 def prune_disk() -> dict:
-    """Bound every cache table and truncate the WAL. The 500MB
-    volume filled during the v114 live battery (2026-12-28):
-    web_jobs results + web_result_cache payloads + WAL growth
-    made every DB write fail (POST /api/ask 500) while health
-    stayed green. Deletes free pages for reuse; checkpoint
-    TRUNCATE returns WAL space to the volume."""
+    """Bound every cache/runtime table and truncate the WAL.
+    Aggressive caps when free space is already low (<70MB), so
+    reclaim triggers long before the 14-17MB danger zone."""
     out = {}
     try:
         import time as _t
+        free = disk_free_mb()
+        out["free_mb"] = round(free)
+        caps = _CACHE_CAPS_LOW if free < 110 else _CACHE_CAPS
+        out["aggressive"] = free < 110
         with _conn() as c:
             c.execute(_JOBS_DDL)
             out["jobs"] = c.execute(
@@ -333,18 +369,12 @@ def prune_disk() -> dict:
                 "DELETE FROM web_jobs WHERE job_id NOT IN"
                 " (SELECT job_id FROM web_jobs ORDER BY created"
                 "  DESC LIMIT 300)").rowcount
-            for tbl, keep in (("web_result_cache", 200),
-                              ("qa_cache", 400)):
-                try:
-                    out[tbl] = c.execute(
-                        f"DELETE FROM {tbl} WHERE rowid NOT IN"
-                        f" (SELECT rowid FROM {tbl} ORDER BY rowid"
-                        f"  DESC LIMIT {keep})").rowcount
-                except Exception:
-                    out[tbl] = -1
+            for tbl, keep in caps.items():
+                out[tbl] = _cap_table(c, tbl, keep)
             c.commit()
             out["wal"] = c.execute(
                 "PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        out["free_mb_after"] = round(disk_free_mb())
     except Exception as e:
         out["error"] = f"{type(e).__name__}: {e}"
     print(f"prune_disk {out}", flush=True)
@@ -675,21 +705,45 @@ def _jobs_conn():
 
 _JOB_COUNT = [0]
 
-def create_job(job_id: str, question: str, mode: str) -> None:
+def find_active_job(question: str, mode: str) -> str | None:
+    """A queued/running job for the same question+mode, if any.
+    A retry after a disconnected POST joins that job instead of
+    queueing a second heavy build behind the single worker."""
+    import time as _t
+    try:
+        with _jobs_conn() as c:
+            row = c.execute(
+                "SELECT job_id FROM web_jobs WHERE question=?"
+                " AND mode=? AND status IN ('queued','running')"
+                " AND created > ? ORDER BY created DESC LIMIT 1",
+                (question, mode, _t.time() - 1800)).fetchone()
+            return row[0] if row else None
+    except Exception:
+        return None
+
+def create_job(job_id: str, question: str, mode: str) -> tuple[str, bool]:
+    """Idempotent job creation. Returns (job_id, created).
+    Same job_id (client request_id retry) or same active
+    question+mode -> the existing job, created=False."""
     import time as _t
     _JOB_COUNT[0] += 1
-    if _JOB_COUNT[0] % 50 == 0:
+    if _JOB_COUNT[0] % 10 == 0 or disk_free_mb() < 110:
         try:
             prune_disk()
         except Exception:
             pass
+    existing = find_active_job(question, mode)
+    if existing and existing != job_id:
+        return existing, False
     with _jobs_conn() as c:
-        c.execute("INSERT OR REPLACE INTO web_jobs(job_id, question,"
-                  " mode, status, result, error, created, started,"
-                  " finished, attempts) VALUES (?,?,?,'queued',"
-                  " NULL, NULL, ?, NULL, NULL, 0)",
-                  (job_id, question, mode, _t.time()))
+        cur = c.execute(
+            "INSERT OR IGNORE INTO web_jobs(job_id, question,"
+            " mode, status, result, error, created, started,"
+            " finished, attempts) VALUES (?,?,?,'queued',"
+            " NULL, NULL, ?, NULL, NULL, 0)",
+            (job_id, question, mode, _t.time()))
         c.commit()
+        return job_id, cur.rowcount > 0
 
 def job_start(job_id: str) -> None:
     import time as _t

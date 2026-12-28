@@ -7,6 +7,7 @@ POST /api/ask -> {job_id}; GET /api/job/{id} -> status/result.
 
 Optional gate: set APP_ACCESS_CODE to require a shared code for asking.
 """
+import hashlib
 import os
 import threading
 import time
@@ -15,6 +16,7 @@ from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -27,6 +29,11 @@ from .store import (create_job, get_chunk, get_job, get_web_result,
                     requeue_unfinished_jobs)
 
 app = FastAPI(title="Library Q&A", docs_url=None, redoc_url=None)
+# v116: job/fulltext payloads are 40-80KB of Persian JSON; without
+# compression every poll/fulltext transfer was raw and disconnects
+# (IncompleteRead) hit all of them under memory/disk pressure
+# (2026-12-28). Gzip cuts them roughly 4-6x.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 _WEB_DIR = os.path.join(os.path.dirname(__file__), "..", "web")
 # One job at a time (v109, 2026-12-20): two concurrent fresh builds
@@ -45,6 +52,9 @@ _RATE_DEEP_MAX = 10
 class AskIn(BaseModel):
     question: str
     mode: str = "fast"
+    # client-generated idempotency key: a retry after a
+    # disconnected POST reuses it and joins the same job
+    request_id: str = ""
 
 
 def _client_ip(request: Request) -> str:
@@ -107,8 +117,11 @@ def _run_job(job_id: str, question: str, mode: str):
             ch, _evidence_quote(question, ch))
             for ch, _ in hits}
         _t_passages = _time.perf_counter() - _tt0
-        translations = translate_passages(
-            [(ch, passages[ch.chunk_id]) for ch, _ in hits])
+        # v116: passage translations are not shipped (the UI
+        # loads «متن کامل» on tap and translates that page);
+        # translating every Arabic passage per question cost
+        # time, disk and shipped elided text (2026-12-28)
+        translations = {}
         print(f"timing job={job_id[:8]} mode={mode} answer={_t_ans:.2f}s "
               f"passages={_t_passages:.2f}s "
               f"translate={_time.perf_counter() - _tt0 - _t_passages:.2f}s "
@@ -123,17 +136,17 @@ def _run_job(job_id: str, question: str, mode: str):
                 "quote": display_clean(_evidence_quote(question, ch)),
                 "chunk_id": ch.chunk_id,
                 "lang": _chunk_lang(ch),
-                # fuller source text: cited chunk merged with its
-                # reading-order neighbors, sentence-boundary trimmed;
-                # mark locates the cited sentence inside it
-                "text": p["text"],
-                "mark": list(p["mark"]) if p["mark"] else None,
+                # v116: no inline source text. The UI renders
+                # label+quote and loads «متن کامل» on tap via
+                # /api/fulltext; shipping 30-56KB of merged text
+                # in every job payload (and storing it in
+                # web_jobs + web_result_cache) was pure transfer
+                # and disk cost. mark_text still locates the
+                # cited sentence inside the full text.
                 "mark_text": p["mark_text"],
             }
             if d["lang"] == "ar":
-                tr = translations.get(ch.chunk_id)
-                if tr:
-                    d["translation"] = tr
+                d["translation"] = True  # full text translates on tap
             return d
         sources = [_src(i, ch) for i, (ch, _sc) in enumerate(hits, start=1)]
         # a related topic whose passage collapsed to a fragment
@@ -157,7 +170,11 @@ def _run_job(job_id: str, question: str, mode: str):
         job_finish(job_id, result=_payload)
         # rendered-payload cache for instant repeats; only real
         # answers/refusals, never an empty found payload
-        if (not _payload["found"]) or (body and sources):
+        # degraded (LLM 429/timeout) answers never enter the
+        # rendered cache: repeats must rebuild, not replay the
+        # bad answer (2026-12-28)
+        if not result.get("degraded") and (
+                (not _payload["found"]) or (body and sources)):
             put_web_result(_cache_key(question, mode), _payload)
     except Exception as e:
         print(f"web job failed: {e}", flush=True)
@@ -284,9 +301,9 @@ def health():
 # new APK: build it, upload it as a GitHub release asset, then bump
 # these three values in the same commit (see APK_RELEASE.md).
 APP_VERSION = {
-    "versionCode": 4,
-    "versionName": "1.3",
-    "apkUrl": "https://github.com/omursot/telegram-library-bot/releases/download/apk-v1.3/yamani-library.apk",
+    "versionCode": 5,
+    "versionName": "1.4",
+    "apkUrl": "https://github.com/omursot/telegram-library-bot/releases/download/apk-v1.4/yamani-library.apk",
 }
 
 
@@ -306,10 +323,22 @@ def ask(payload: AskIn, request: Request, x_access_code: str = Header(default=""
     if len(question) > 500:
         raise HTTPException(status_code=400, detail="سؤال خیلی طولانی است (حداکثر ۵۰۰ حرف).")
     mode = "deep" if payload.mode == "deep" else "fast"
+    # Idempotency (v116): a disconnected POST whose job was still
+    # created must not duplicate on retry. The client sends a
+    # request_id per ask; the job_id derives from it. Without one,
+    # an identical queued/running question still dedupes in store.
+    rid = (payload.request_id or "").strip()[:128]
+    job_id = (hashlib.sha256(rid.encode()).hexdigest()[:32]
+              if rid else uuid.uuid4().hex)
+    from .store import find_active_job
+    active = find_active_job(question, mode)
+    if active:
+        return {"job_id": active, "mode": mode, "deduped": True}
     if not _rate_ok(_client_ip(request), mode):
         raise HTTPException(status_code=429, detail="تعداد سؤال‌ها در این ساعت زیاد شده؛ کمی بعد دوباره تلاش کن.")
-    job_id = uuid.uuid4().hex
-    create_job(job_id, question, mode)
+    job_id, created = create_job(job_id, question, mode)
+    if not created:
+        return {"job_id": job_id, "mode": mode, "deduped": True}
     # instant repeat: rendered payload replays without queueing
     # behind a heavy fresh build on the single worker
     try:
@@ -359,11 +388,23 @@ def chunk(chunk_id: str):
             "text": p["text"]}
 
 
+_FULLTEXT_SEM = threading.BoundedSemaphore(1)
+
 @app.get("/api/fulltext/{chunk_id}")
 def fulltext(chunk_id: str, cursor: int | None = None):
     """Complete reading unit (section/پرسش/chapter) containing the
     chunk, one page at a time — «متن کامل» is actually complete,
     paginated only for response size (2026-12-25)."""
+    if not _FULLTEXT_SEM.acquire(timeout=20):
+        raise HTTPException(status_code=503,
+                            detail="سرور شلوغ است؛ کمی بعد دوباره تلاش کن.")
+    try:
+        return _fulltext_inner(chunk_id, cursor)
+    finally:
+        _FULLTEXT_SEM.release()
+        _release_memory()
+
+def _fulltext_inner(chunk_id: str, cursor: int | None = None):
     ch = get_chunk(chunk_id)
     if not ch:
         raise HTTPException(status_code=404, detail="یافت نشد.")

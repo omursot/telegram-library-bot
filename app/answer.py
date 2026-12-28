@@ -509,7 +509,17 @@ def _cite_label(i: int, ch: Chunk, pages: tuple[int, int] | None = None) -> str:
         bits = [f"مقالۀ «از انکار تا تکفیر» — {_clean_title(ch.title)}"]
     else:
         title = _clean_title(ch.title)
-        if re.match(r"^(نویسنده|المؤلف|تأليف|مولف|مؤلف)\s*[:：]",
+        if re.match(r"^(تاریخ انتشار|نوبت انتشار|تاريخ النشر|الطبعة)"
+                    r"\b", title or "") or (
+                title and sum(c.isdigit() for c in title)
+                > 0.5 * max(len(title.replace(" ", "")), 1)):
+            # metadata leaked into the title field («تاریخ انتشار :
+            # ۲۰۰۵ – ۲۰۰۷ …» shown as a book name in related topics,
+            # 2026-12-28): a publication date is not a title. Name
+            # the kind honestly and let section/page locate it.
+            bits = ["کتاب (عنوان در منبع نیامده)" if _is_book(ch)
+                    else "مقالهٔ بدون عنوان"]
+        elif re.match(r"^(نویسنده|المؤلف|تأليف|مولف|مؤلف)\s*[:：]",
                     title or ""):
             # author-line title («نویسنده: شیخ علاء سالم»):
             # the author is not the book's name; name the
@@ -726,6 +736,11 @@ def _evidence_quote_fresh(query: str, ch: Chunk, max_chars: int = 400) -> str:
         q_text = " ".join(_qp).strip()
     if q_text and not _TERMINAL_PUNCT_RE.search(q_text):
         q_text += "."
+    # a garbled/reversed quote is worse than no quote (related
+    # quotes carried reversed Arabic, 2026-12-28)
+    if "�" in q_text or re.search(r"[\u0590-\u05FF]", q_text) \
+            or _is_reversed_text(q_text):
+        return ""
     return q_text
 
 _QNUM_FALLBACK_RE = re.compile(
@@ -2529,8 +2544,11 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
     uniq = _verified
     if not uniq:
         return NOT_FOUND, []
-    # present in hit order for readability
-    uniq.sort(key=lambda p: p[1])
+    # v116: present in relevance order (direct answer first).
+    # Sorting by hit index opened answers with source [1]'s
+    # unrelated text and buried the direct sentence at the end
+    # (زیتون: سوره عصر first, «زیتون همان مهدی اول» last,
+    # 2026-12-28). Source list order stays owner-priority below.
     # renumber citations so the source list contains only sources
     # actually used; order the used sources by the owner's
     # priority (Persian before Arabic, books before articles) —
@@ -2602,6 +2620,8 @@ def _is_transient_llm_error(e: Exception, allow_timeout: bool = True) -> bool:
         return True
     return allow_timeout and ("Timeout" in name or "timed out" in str(e).lower())
 
+_LLM_429_UNTIL = [0.0]
+
 def _llm_chat(client, model, system, user, max_tokens,
               timeout: float = 30.0, retries: int = 0,
               retry_timeouts: bool = True,
@@ -2612,6 +2632,8 @@ def _llm_chat(client, model, system, user, max_tokens,
     and every caller keeps its existing fallback (keyword anchors,
     retrieval-order judging, extractive answer, original Arabic)."""
     import time as _time
+    if _time.time() < _LLM_429_UNTIL[0]:
+        raise RuntimeError("llm rate-limited (circuit breaker)")
     last: Exception | None = None
     for attempt in range(retries + 1):
         try:
@@ -2627,6 +2649,7 @@ def _llm_chat(client, model, system, user, max_tokens,
             # hole (live v109/v110 judge/translate stages). Every
             # caller has a deterministic fallback — fail fast.
             if getattr(e, "status_code", None) == 429:
+                _LLM_429_UNTIL[0] = _time.time() + 45.0
                 # compose is the one stage whose fallback
                 # (thin extractive) cost completeness live
                 # (v111: 50/62 extractive, 10 incomplete): one
@@ -3394,6 +3417,9 @@ def _judge_pool(query: str, understanding: dict | None,
                 "۱ یعنی فقط اشاره گذرا یا موضوع نزدیک است ولی جواب سؤال نیست؛ ۰ یعنی نامرتبط است. "
                 "متنی که درباره موضوع دیگری حرف می‌زند، حتی اگر کلمه‌ای از سؤال در آن باشد، نمره ۰ یا ۱ می‌گیرد. "
                 "متنی که حکم حالت دیگری را بیان می‌کند (مثلاً سفر معصیت در برابر سفر شرعی، یا حکم شخص دیگری) و حالت پرسیده‌شده در سؤال را پوشش نمی‌دهد، نمره ۱ یا کمتر می‌گیرد، مگر اینکه سؤال همان حالت را پرسیده باشد. "
+                "متنی که درباره معامله یا موضوع فقهی دیگری است (مثلاً اجرت شیر دادن یا خدمت زن، وقتی سؤال حکم اجاره خانه برای کار حرام است) نمره ۰ یا ۱ می‌گیرد، حتی اگر کلمه‌هایی مثل خانه یا حرام در آن باشد. "
+                "اگر سؤال تفسیر یک سوره مشخص است، فقط متنی نمره ۲ یا ۳ می‌گیرد که همان سوره را تفسیر کند؛ تفسیر سوره دیگر یا بحث نماز خواندن با آن سوره نمره ۱ یا کمتر می‌گیرد. "
+                "اگر سؤال حکم یا کفاره یک کار مشخص است، متنی نمره ۳ می‌گیرد که حکم یا کفاره همان کار را مستقیم بگوید؛ کفاره یا حکم کارهای دیگر نمره ۱ یا کمتر می‌گیرد. "
                 "متنی که شرط‌ها و استثناهای حکم سؤال را بیان می‌کند بخش مهمی از جواب است و نمره ۲ یا ۳ می‌گیرد، حتی اگر حکم اصلی در متن دیگری باشد. "
                 "صفحه عنوان، مشخصات چاپ یا فهرست مطالب یک کتاب پاسخ هیچ سؤال محتوایی نیست و نمره ۰ یا ۱ می‌گیرد، حتی اگر نام کتاب با سؤال یکی باشد. "
                 "اما اگر متنی تیتر فصل یا فهرست دارد ولی جمله‌های محتوایی و احکام واقعی هم دارد، نمره را بر اساس همان جمله‌های محتوایی بده؛ فقط متنی که هیچ جمله محتوایی ندارد و صرفاً عنوان یا فهرست است ۰ یا ۱ می‌گیرد. "
@@ -3612,6 +3638,12 @@ _SYNONYMS = {
     "تطهیر": ["پنج تن", "اصحاب کسا", "اهل بیت", "التطهير"],
     "مباهله": ["نصارا", "نجران", "مسیحیان", "المباهلة"],
     "کفاره": ["كفارة", "الكفارة"],
+    "قسم": ["سوگند", "یمین", "اليمين", "حلف"],
+    "سوگند": ["قسم", "یمین"],
+    "توسل": ["شفاعت", "التوسل", "الشفاعة"],
+    "ذبح": ["تذکیه", "الذبح", "التذكية"],
+    "اجاره": ["کرایه", "الإجارة", "الاجارة"],
+    "فیل": ["الفيل", "اصحاب فیل"],
     "نجس": ["نجاست", "النجاسة"],
     "لباس": ["ثوب", "پوشش"],
     "قیام": ["خروج", "اصلاح", "نهضت", "حاکمیت خدا"],
@@ -3638,6 +3670,27 @@ _SYNONYMS = {
 
 def _synonym_expansions(query: str) -> list[str]:
     out = []
+    # surah-tafsir phrasings first: «تفسیر سوره فیل» base search
+    # returned نماز/قریش chunks and the answer ended with فاتحه
+    # tafsir (2026-12-28); the named surah's own tafsir chapter
+    # tops «تفسیر سوره فیل»/«سوره الفيل» phrasings
+    _surah_m = re.search(r"سوره\s+([\u0600-\u06FF]+)", query or "")
+    if _surah_m and "تفسیر" in (query or ""):
+        _sn = _surah_m.group(1)
+        out += [f"تفسیر سوره {_sn}", f"سوره {_sn} تفسیر",
+                f"تفسير سورة {_sn}"]
+        for _syn in _SYNONYMS.get(_sn, []):
+            out.append(f"تفسیر {_syn}")
+    # ruling pair: the two rarest topic anchors together
+    # («کفاره قسم», «اجاره خانه») reach the ruling chapter that
+    # single-anchor searches bury under neighbouring rulings
+    if any(w in (query or "") for w in ("حکم", "کفاره")):
+        _pair = [t for t in sorted(
+            set(content_tokens(query)), key=lambda t: _token_df(t))
+            if t not in ("حکم", "چیست") and _token_df(t) > 0][:2]
+        if len(_pair) == 2:
+            out.append(f"{_pair[0]} {_pair[1]}")
+            out.append(f"حکم {_pair[0]} {_pair[1]}")
     # ruling-catalog phrasings first: «حکم خوردن گوشت خرگوش»
     # base search returns zero خرگوش chunks (the direct entry
     # shares only the anchor), while «خرگوش مکروه» tops it.
@@ -4403,7 +4456,7 @@ def display_clean(text: str) -> str:
     for ch in text or "":
         if ch in _PUA_MAP:
             out.append(_PUA_MAP[ch])
-        elif 0xE000 <= ord(ch) <= 0xF8FF or (ord(ch) < 32 and ch not in "\n\t"):
+        elif ch == "�" or 0xE000 <= ord(ch) <= 0xF8FF or (ord(ch) < 32 and ch not in "\n\t"):
             continue
         else:
             out.append(ch)
@@ -4440,6 +4493,12 @@ def _is_furniture_sentence_raw(s: str) -> bool:
         return True
     if re.search(r"\.{5,}|…{3,}", t):
         return True  # dot-leader / omission runs, never prose
+    # site news/obituary furniture glued into book chunks
+    # (ذبح answer ended with a death/d-funeral notice,
+    # 2026-12-28): never evidence prose
+    if re.search(r"خبر فوت|مراسم (دفن|تشییع|خاکسپاری)|"
+                 r"تسلیت عرض|درگذشت.*تسلیت|مجلس ترحیم", t):
+        return True
     if len(t) < 140 and ("انتشارات انصار" in t or "إصدارات أنصار" in t
                          or "اصدارات انصار" in t):
         return True
@@ -11525,7 +11584,12 @@ def _merged_passage_inner(ch: Chunk, quote: str, m: dict) -> dict:
     offsets = []
     pos = 0
     for i, s in enumerate(sents):
-        if gaps[i] and parts:
+        # v116: no interior «…» elision markers (468 across 52
+        # source texts, 2026-12-28). Displayed sentences are
+        # complete; the complete unit is one tap away in
+        # «متن کامل», so a marker between complete sentences
+        # only reads as a broken text.
+        if False and gaps[i] and parts:
             parts.append("…")
             pos += 2
         offsets.append((pos, pos + len(s)))
@@ -11571,7 +11635,7 @@ def _merged_passage_inner(ch: Chunk, quote: str, m: dict) -> dict:
 # in pages, assembled with light cleaning only (furniture/nav/TOC
 # removal, broken-token repair, overlap dedupe), never readability
 # gates dropping interior sentences.
-_FULLTEXT_PAGE_CHUNKS = 14
+_FULLTEXT_PAGE_CHUNKS = 6  # v116: was 14; smaller pages, same complete unit via ادامه متن
 _FULLTEXT_MAX_SPAN = 160   # chunks each side when seeking bounds
 _HEADING_START_RE = re.compile(
     r"^\s*(?:پرسش|سؤال|سوال|مسئله|مسأله)\s*[0-9۰-۹٠-٩]+\s*[:：\-]"
@@ -11635,6 +11699,12 @@ def _fulltext_clean_chunk(c: Chunk) -> list[str]:
         s = s.strip()
         if not s or _is_furniture_sentence(s) or _is_footer_junk(s):
             continue
+        # glyph-broken / reversed sentences never reach the
+        # reader, even in complete full text (related quotes
+        # carried reversed Arabic, 2026-12-28)
+        if "�" in s or re.search(r"[\u0590-\u05FF]", s) \
+                or _is_reversed_text(s):
+            continue
         if _split_run_damage(s) >= 1 or _broken_token_count(s) >= 2 \
                 or _shape_split_damage(s) >= 1:
             fixed = _repair_broken_tokens(s)
@@ -11670,6 +11740,12 @@ def full_text_page(ch: Chunk, cursor: int | None = None) -> dict:
                     continue
                 seen.add(k)
             parts.append(s)
+    # first page never opens mid-sentence (watchdog 2026-12-28:
+    # full text of some sources still cut/fragment-headed)
+    if start <= lo:
+        while len(parts) > 1 and (_is_fragment_head(parts[0])
+                                  or _is_continuation_head(parts[0])):
+            parts.pop(0)
     return {"text": " ".join(parts), "lo_idx": lo, "hi_idx": hi,
             "cursor": start,
             "next_cursor": end + 1 if end < hi else None,
@@ -12027,8 +12103,8 @@ def _release_memory() -> None:
     # restarted under load). Trim to a small tail; persisted DB
     # display/passage caches keep repeats fast.
     for _c in list(_SCORE_CACHES.values()):
-        if len(_c) > 1200:
-            for _k in list(_c)[:-1200]:
+        if len(_c) > 300:
+            for _k in list(_c)[:-300]:
                 _c.pop(_k, None)
     for _name in ("_NGRAM_CACHE", "_BIGRAM_CACHE", "_SWAP_FIX_CACHE",
                   "_PIECES_CLEAN_CACHE", "_CLEAN_PIECES_CACHE",
@@ -12037,6 +12113,22 @@ def _release_memory() -> None:
         _c = globals().get(_name)
         if isinstance(_c, dict):
             _c.clear()
+    # sentence-keyed lru_caches survive between jobs and hold
+    # tens of MB of strings; clear them only under real memory
+    # pressure (anon >430MB of the 512MB cap, live 461-497MB on
+    # 2026-12-28) so normal repeats keep their speed
+    if _rss_mb() > 400:  # v116: idle anon was 461MB/512
+        for _fn in (_seam_hard_count_raw, _impossible_bigrams,
+                    _glyph_damage_count_raw, _sentence_readable_raw,
+                    _rev_count_raw, _repair_segments,
+                    _word_order_hard_signals_raw,
+                    _word_order_signals_raw, _broken_token_count_raw,
+                    _repair_broken_tokens, _best_word_order_repair,
+                    _is_continuation_head, _is_incomplete_tail):
+            try:
+                _fn.cache_clear()
+            except Exception:
+                pass
     try:
         from . import embeddings as _emb
         _emb._SENT_VEC_CACHE.clear()
@@ -12149,7 +12241,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 158
+_ANSWER_LOGIC_VERSION = 159  # v116 local prep (unpublished)
 
 _CACHE_PURGED = [False]
 
@@ -12950,7 +13042,26 @@ def _substance_score(query: str, result: dict,
         for _t in _anchors:
             _topic_forms |= {x for x in _SYNONYMS.get(_t, [])
                              if " " not in x}
-        _topic_forms -= {"حکم", "حکمی", "چیست"}
+        _topic_forms -= {"حکم", "حکمی", "چیست"} | _ruling_words
+        # the ruling sentence must bind the question's rarest
+        # topic anchor itself: «سکونت در خانه دولتی جایز است»
+        # satisfied the old floor for «حکم اجاره خانه برای کار
+        # حرام» while never ruling on اجاره (2026-12-28)
+        _rare_anchor = min(
+            (t for t in _anchors
+             if t not in ("حکم", "حکمی", "چیست", "شرائع",
+                          "الإسلام", "اسلام", "کتاب", "قرآن")
+             and 20 <= _token_df(t) <= _specific_df_cap()),
+            key=lambda t: _token_df(t), default=None)
+        if _rare_anchor:
+            _rare_forms = {_rare_anchor} | {
+                x for x in _SYNONYMS.get(_rare_anchor, [])
+                if " " not in x}
+            if not any(
+                    (set(content_tokens(_s)) & _ruling_words)
+                    and (set(content_tokens(_s)) & _rare_forms)
+                    for _s in _ans_sents):
+                failures.append("ruling_missing")
         if not any(
                 (set(content_tokens(_s)) & _ruling_words)
                 and (set(content_tokens(_s)) & _topic_forms)
@@ -12959,6 +13070,33 @@ def _substance_score(query: str, result: dict,
                     set(content_tokens(_s)) & _topic_forms)
                 for _s in _ans_sents):
             failures.append("ruling_missing")
+    # surah-tafsir facet: «تفسیر سوره فیل» answered with نماز
+    # بحث and فاتحه tafsir, never interpreting فیل (2026-12-28).
+    # The named surah must itself be interpreted: it (or its
+    # synonym form) appears in the answer body, not only in a
+    # passing mention of another surah's tafsir.
+    _surah_m2 = re.search(r"سوره\s+([\u0600-\u06FF]+)", _q)
+    if _surah_m2 and "تفسیر" in _q:
+        _sn2 = _surah_m2.group(1)
+        _sn_forms = {_sn2} | {x for x in _SYNONYMS.get(_sn2, [])
+                              if " " not in x}
+        if not (_sn_forms & ans_toks_all):
+            failures.append("surah_tafsir_missing")
+    # kafara facet: «کفاره شکستن قسم» listed کفاره قتل/صید/عهد
+    # and never stated the قسم کفاره (2026-12-28): one sentence
+    # must bind کفاره to the question's rarest other anchor
+    if "کفاره" in _q:
+        _k_anchors = [t for t in _anchors
+                      if t not in ("کفاره", "شکستن", "چیست")
+                      and _token_df(t) > 0]
+        if _k_anchors:
+            _k_rare = min(_k_anchors, key=lambda t: _token_df(t))
+            _k_forms = {_k_rare} | {x for x in _SYNONYMS.get(
+                _k_rare, []) if " " not in x}
+            if not any("کفاره" in set(content_tokens(_s))
+                       and (set(content_tokens(_s)) & _k_forms)
+                       for _s in _ans_sents):
+                failures.append("kafara_missing")
     # virtue facet
     if any(w in _q for w in ("فضیلت", "ثواب", "پاداش")):
         if not (ans_toks_all & {"فضیلت", "ثواب", "پاداش", "برتر",
@@ -13034,6 +13172,21 @@ def _substance_score(query: str, result: dict,
             and not (_anchors & set(content_tokens(
                 _head_sents[0]))):
         failures.append("unclean_head")
+    # head-directness (v116): the opening sentence must carry a
+    # specific question anchor or its synonym form. Long answers
+    # opening off-topic passed every floor (زیتون opening with
+    # سوره عصر, direct answer last, 2026-12-28).
+    if _head_sents and _anchors:
+        _spec_anchors = {t for t in _anchors
+                         if _token_df(t) <= _specific_df_cap()}
+        if _spec_anchors:
+            _head_forms = set(_spec_anchors)
+            for _t in _spec_anchors:
+                _head_forms |= {x for x in _SYNONYMS.get(_t, [])
+                                if " " not in x}
+            if not (_head_forms & set(content_tokens(
+                    _head_sents[0]))):
+                failures.append("head_offtopic")
     score = claims + 2 * len(covered_q)
     if ev_has_qty and "quantity_missing" not in failures:
         score += 2
@@ -13344,6 +13497,12 @@ def _clean_answer_text_raw(text: str) -> str:
         return text
     # fused compounds from PDF extraction («آلمحمد», «اهلبیت»)
     # read as garble mid-answer; split the known fusions
+    # Latin-digit book citations («ج27 ص9», live زیتون
+    # 2026-12-28) read as foreign matter in a Persian answer:
+    # render جلد/صفحه numbers in Persian digits
+    text = re.sub(
+        r"([جص])\s*([0-9]+)",
+        lambda m: m.group(1) + _fa_num(int(m.group(2))), text)
     for _fused, _split in (("آلمحمد", "آل محمد"),
                            ("اهلبیت", "اهل بیت"),
                            ("رسولخدا", "رسول خدا")):
@@ -13910,7 +14069,9 @@ def answer_question(query: str, mode: str = "fast",
                             "virtue_missing", "clause_missing",
                             "condition_missing", "identity_missing",
                             "interpretation_thin", "method_missing",
-                            "time_missing"))
+                            "time_missing", "surah_tafsir_missing",
+                            "kafara_missing", "ruling_missing",
+                            "head_offtopic"))
                         or any(f.startswith(
                             "purpose_facet_missing")
                             for f in _fail)
@@ -14008,6 +14169,7 @@ def answer_question(query: str, mode: str = "fast",
         print(f"timing post related={_time.perf_counter() - _trel0:.2f}s "
               f"total={_time.perf_counter() - t0:.2f}s", flush=True)
         _degraded = result.pop("_degraded", False)
+        result["degraded"] = bool(_degraded)
         _fail = result.pop("_substance_fail", [])
         # a complete multi-claim answer whose only remaining
         # failure is coverage-grade must cache, or every repeat
@@ -14018,7 +14180,8 @@ def answer_question(query: str, mode: str = "fast",
             result.get("answer") or "") >= 1500 and len(
             re.findall(r"\[[0-9۰-۹٠-٩]+\]",
                        result.get("answer") or "")) >= 4
-        _cacheable_substantial = bool(result.get("found")) \
+        _cacheable_substantial = not _degraded \
+            and bool(result.get("found")) \
             and not any(f.startswith("purpose_facet_missing")
                         for f in _fail) and len(
             result.get("answer") or "") >= 1200 and len(re.findall(
