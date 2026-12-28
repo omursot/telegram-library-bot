@@ -16,7 +16,7 @@ NOT_FOUND = "در منابع موجود پاسخی برای این سؤال پی
 # deploy re-paid full cleaning (v110 live median worsened). Bump
 # this only when sentence-level cleaning itself changes; new
 # return-time gates still re-judge cached passages on first use.
-_DISPLAY_LOGIC_VERSION = 147
+_DISPLAY_LOGIC_VERSION = 148
 
 def _rss_mb() -> float:
     """Anonymous MB (the 512MB cap bites anon; mmap file pages
@@ -9804,6 +9804,17 @@ def _is_fragment_head(s: str) -> bool:
         toks = toks[1:]
     if _fragment_head_round2(s):
         return True
+    # a short predicate tail cut at «؛» («وجود دارد؛» — live
+    # v115 موسی و خضر: split_sentences cuts there, so the
+    # piece alone judged complete and opened the passage)
+    _st = (s or "").strip()
+    if _st.endswith("؛") and len(toks) <= 3 and (
+            _frag_tok(toks[0]) in ("وجود", "هست", "است", "بود")
+            or len(toks) <= 2) and any(
+            _frag_tok(t) in _FRAG_COPULA
+            or _frag_tok(t) in ("دارد", "دارند", "هست", "هستند")
+            for t in toks):
+        return True
     if (s or "").lstrip()[:1] in (":", "،", "؛", ".", ":", "؟"):
         return True
     # a verbless parenthetical citation («(احکامالشریعة بین السائل
@@ -12138,7 +12149,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 157
+_ANSWER_LOGIC_VERSION = 158
 
 _CACHE_PURGED = [False]
 
