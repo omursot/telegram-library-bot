@@ -16,7 +16,7 @@ NOT_FOUND = "در منابع موجود پاسخی برای این سؤال پی
 # deploy re-paid full cleaning (v110 live median worsened). Bump
 # this only when sentence-level cleaning itself changes; new
 # return-time gates still re-judge cached passages on first use.
-_DISPLAY_LOGIC_VERSION = 145
+_DISPLAY_LOGIC_VERSION = 146
 
 def _rss_mb() -> float:
     """Anonymous MB (the 512MB cap bites anon; mmap file pages
@@ -1754,8 +1754,12 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                                  "واجب", "جایز", "حرام",
                                  "استثنا", "یعنی", "عبارت",
                                  "نیت", "مبطل"))
+                _purpose_shaped = _purpose_question(query) and any(
+                    w in _s for w in ("برای", "هدف", "منظور",
+                                      "به‌منظور", "اصلاح"))
                 return _syn_match(_s, _syns) and (
-                    _shaped or _has_amount_evidence(_s))
+                    _shaped or _purpose_shaped
+                    or _has_amount_evidence(_s))
             # per-synonym completeness: حج تمتع in the answer
             # does not state the استطاعت condition, and a
             # مبطلات sentence does not state the نیت condition;
@@ -1810,7 +1814,8 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
         # a topic word, and append the best.
         _facet_targets = set()
         if "حکم" in query:
-            _facet_targets |= {"جایز", "فضیلت", "حرام", "حلال"}
+            _facet_targets |= {"جایز", "فضیلت", "حرام", "حلال",
+                               "مکروه", "مستحب", "واجب", "مباح"}
         if any(w in query for w in ("فضیلت", "ثواب", "پاداش")):
             _facet_targets |= {"فضیلت", "ثواب", "نیمه"}
         if "چگونه" in query:
@@ -2261,7 +2266,7 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
         # its cause/purpose sentence («زمینه‌سازی قیام امام
         # حسین» for صلح امام حسن) — descriptive sentences
         # about the event crowd it out (2026-12-21)
-        if "چرا" in (query or ""):
+        if _purpose_question(query):
             _CAUSE = {"زیرا", "زمینه", "دلیل", "مصلحت",
                       "هدف", "برای"}
             def _cause_shaped(_s: str) -> bool:
@@ -3051,6 +3056,23 @@ def _identity_named(query: str, s: str) -> bool:
 _QUALIFIES_CACHE: dict[tuple, bool] = {}
 
 
+def _homonym_only(query: str, s: str, anchors) -> bool:
+    """«خرگوش ماهی حلال است» is not the ruling on خرگوش: when
+    every anchor occurrence in the sentence is immediately
+    followed by ماهی (a different animal) and the question
+    does not ask about ماهی, the sentence is a homonym trap
+    (2026-12-28)."""
+    if "ماهی" in (query or ""):
+        return False
+    for a in anchors:
+        occ = [m.end() for m in re.finditer(
+            re.escape(a), s or "")]
+        if occ and all(re.match(r"[\s‌]*ماهی", (s or "")[e:])
+                       for e in occ):
+            return True
+    return False
+
+
 def _sentence_qualifies(query: str, s: str) -> bool:
     key = (query, s)
     hit = _QUALIFIES_CACHE.get(key)
@@ -3130,7 +3152,19 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
         or (len(q) == 1 and len(shared) >= 1) \
         or specific_covered
     if not token_ok:
-        return False
+        # catalog ruling («خرگوش‌سانان … مکروه است»): a rare
+        # anchor + a ruling word in one sentence IS the direct
+        # ruling for a حکم/خوردن question, even when it shares
+        # only the anchor token with the question (2026-12-28
+        # خرگوش false refusal)
+        if any(w in (query or "") for w in ("حکم", "خوردن")) \
+                and (shared & rare) and (toks & {
+                    "حلال", "حرام", "مکروه", "مستحب", "واجب",
+                    "جایز", "مباح", "حرام‌گوشت"}) \
+                and not _homonym_only(query, s, shared & rare):
+            return True
+        else:
+            return False
     # who-is questions: coverage alone is mention, not identity
     if _WHOIS_RE.search(query or "") and not _identity_shaped(s):
         return False
@@ -3182,6 +3216,12 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
     # question's rare vocabulary qualifies at lower sim, a
     # ≥4-word overlap bypasses the floor for terse rulings.
     if len(shared) >= 4:
+        return True
+    if any(w in (query or "") for w in ("حکم", "خوردن")) \
+            and (shared & rare) and (toks & {
+                "حلال", "حرام", "مکروه", "مستحب", "واجب",
+                "جایز", "مباح", "حرام‌گوشت"}) \
+            and not _homonym_only(query, s, shared & rare):
         return True
     try:
         from .embeddings import sentence_scores
@@ -3494,6 +3534,17 @@ def _syn_match(s: str, syns) -> bool:
     return any(" " in syn and _norm(syn) in ns for syn in syns)
 
 
+_PURPOSE_Q_RE = re.compile(
+    r"چرا|برای چه|به چه منظور|(?:هدف|علت|دلیل|انگیزه)"
+    r"[^؟?]{0,30}(?:چیست|بود|چه بود)")
+
+
+def _purpose_question(query: str) -> bool:
+    """Purpose/cause intent in any wording («قیام امام حسین
+    برای چه بود؟» is not «چرا» — live v114 incomplete)."""
+    return bool(_PURPOSE_Q_RE.search(query or ""))
+
+
 _NUM_WORDS = {"یک", "دو", "سه", "چهار", "پنج", "شش", "هفت",
               "هشت", "نه", "ده", "یازده", "دوازده", "بیست",
               "سی", "چهل", "پنجاه", "شصت", "هفتاد", "هشتاد",
@@ -3564,6 +3615,9 @@ _SYNONYMS = {
     "نجس": ["نجاست", "النجاسة"],
     "لباس": ["ثوب", "پوشش"],
     "قیام": ["خروج", "اصلاح", "نهضت", "حاکمیت خدا"],
+    # ستاره قطبی meaning is stated as محمد و آل محمد /
+    # مهدی اول in the sources (LLM-sim battery 2026-12-28)
+    "ستاره": ["آل محمد", "مهدی اول"],
     "حسین": ["سیدالشهدا", "امام حسین"],
     "خضر": ["کهف", "الکهف"],
     "اخلاص": ["توحید", "الصمد", "صمد"],
@@ -3584,6 +3638,20 @@ _SYNONYMS = {
 
 def _synonym_expansions(query: str) -> list[str]:
     out = []
+    # ruling-catalog phrasings first: «حکم خوردن گوشت خرگوش»
+    # base search returns zero خرگوش chunks (the direct entry
+    # shares only the anchor), while «خرگوش مکروه» tops it.
+    # A rare anchor + each ruling word is the deterministic
+    # recall path for catalogued rulings (2026-12-28).
+    if any(w in (query or "") for w in ("حکم", "خوردن")):
+        _rare = [t for t in sorted(
+            set(content_tokens(query)),
+            key=lambda t: _token_df(t))
+            if t not in ("حکم", "خوردن", "گوشت", "حلال",
+                         "حرام") and 0 < _token_df(t) <= 300]
+        for _t in _rare[:2]:
+            for _r in ("مکروه", "حلال", "حرام", "مستحب"):
+                out.append(f"{_t} {_r}")
     # rarest topic word first: generic شرایط/صحت synonyms must
     # not consume the capped list before روزه→مبطلات (v111)
     for tok in sorted(set(content_tokens(query)),
@@ -8066,8 +8134,17 @@ def _is_verbless_head_fragment(s: str) -> bool:
     if ":" in (s or "") or "：" in (s or ""):
         return False  # a colon heading («پرسش 692: حکم…») is a
         # complete display unit, not a fragment
-    if any(_is_verbish(t) or t in _COPULA_EXTRA for t in toks):
+    _main = toks[:toks.index("که")] if "که" in toks else toks
+    if any(_is_verbish(t) or t in _COPULA_EXTRA for t in _main):
         return False
+    if _main is not toks and any(
+            _is_verbish(t) or t in _COPULA_EXTRA
+            for t in toks[len(_main) + 1:]):
+        # «از روزهایی که در سلامت بودم و همچنین نمازهای
+        # بسیار»: the only verb sits inside the که-clause and
+        # the main clause is verbless — a fragment head
+        # (live v114 text audit)
+        return True
     if any(c in (s or "") for c in "پچگژ") or "\u200c" in (s or ""):
         return True
     return any(t in ("را", "که", "این", "آن", "پس", "برای", "از",
@@ -8778,6 +8855,27 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
     import unicodedata as _ud
     text = _ud.normalize("NFKC", text or "")
     _prefetch_dfs(text)
+    # catalog entries («اسم فارسی: خرگوش سانان … اسم علمی:
+    # Leporidae مکروه اسم فارسی: والابی…», راهنمای حیوانات
+    # حلال گوشت) are verbless list items: as one 500-char
+    # "sentence" every display gate drops them and the direct
+    # ruling never reaches the reader (خرگوش false refusal,
+    # 2026-12-28). Rewrite each entry as a complete sentence
+    # keeping its own fields, so display/grounding/extract
+    # judge it like prose. General: any book cataloguing
+    # items in this shape.
+    if "اسم فارسی" in text and "اسم علمی" in text:
+        _head, _sep, _rest = text.partition("اسم فارسی:")
+        if _sep and len(_head) < 90 and not any(
+                c in _head for c in ".؟!"):
+            text = _sep + _rest
+        text = re.sub(
+            r"اسم فارسی:\s*(.+?)\s+اسم عربی[^:]*:.*?اسم علمی:\s*"
+            r"(.+?)\s+(حرام‌گوشت|حلال|حرام|مکروه|مستحب|واجب)"
+            r"(?=\s+اسم فارسی:|\s*$)",
+            lambda m: (f"حکم {m.group(1).split('(')[0].strip()} "
+                       f"{m.group(3)} است. "),
+            text)
     text = re.sub(r"\.(?=[0-9۰-۹٠-٩])", ". ", text)
     # mid-sentence footnote markers («که 3. روزۀ…») stay inside
     # their sentence as parentheticals, not sentence boundaries
@@ -9565,20 +9663,36 @@ def _is_continuation_head(s: str) -> bool:
                     and tz.endswith(("د", "ند"))):
                 return True
     if t0 in ("در", "به", "از", "با", "برای", "بر", "تا"):
-        # first verbish token within the opening words
+        # subordinate result clause («به گونه‌ای که بال یکی…»):
+        # its main clause lies before the window
+        if [t.replace("‌", "") for t in toks[1:3]] in (
+                ["گونهای", "که"], ["طوری", "که"],
+                ["نحوی", "که"], ["گونه", "که"]):
+            return True
+        # first verbish token within the opening words. The
+        # subjunctive/future set must be tested BEFORE the
+        # copula set: _FRAG_COPULA contains خواهد/کند/شود/
+        # باشد/دهد/گردد, so PP + singular subjunctive was
+        # always judged a complete clause («به آخر وقت خواهد
+        # بود» opened a live passage, v114 audit). Flag only
+        # an early subjunctive (<=4 tokens after the
+        # preposition, no را-object/subject NP between):
+        # «در این صورت نماز تمام خواهد بود» stays complete.
         for k in range(1, min(7, len(toks))):
             t = toks[k]
-            if t in _FRAG_COPULA or t in ("شد", "شده", "بود", "است",
-                                          "هستند", "بودند"):
-                return False  # a finite main verb: complete clause
             tz = t.replace("‌", "")
             subj = (tz.startswith("ب") and len(tz) >= 4
                     and (tz.endswith("د") or tz.endswith("ند"))) or \
                 t in ("خواهد", "خواهند", "باشد", "باشند",
                       "شود", "شوند", "کند", "کنند", "دهد",
                       "دهند", "گردد", "گردند")
-            if subj or _is_verbish(t):
-                return subj
+            if subj:
+                return k <= 4 and "را" not in toks[1:k]
+            if t in _FRAG_COPULA or t in ("شد", "شده", "بود", "است",
+                                          "هستند", "بودند"):
+                return False  # a finite main verb: complete clause
+            if _is_verbish(t):
+                return False
     return False
 
 # An enumeration/chapter heading («سوم:», «مقدمه سوم:») interleaved
@@ -11359,6 +11473,38 @@ def _merged_passage_inner(ch: Chunk, quote: str, m: dict) -> dict:
                           and _i < len(gaps) else False)
     if _pieces:
         sents, gaps = _pieces, _pgaps
+    # final boundary pass (live v114: ~5 true fragment heads
+    # + 1 ؛-tail in 147 texts): earlier head/tail guards run
+    # before cap trim and piece dedupe, which can re-expose a
+    # fragment. Judge the finished pieces last: pop a
+    # non-cited fragment head, cut a mid-sentence tail back
+    # to its last strong terminal. Cited evidence is never
+    # dropped; a cited tail keeps its complete part only.
+    _cited_keys_final = {_sent_key(x) for x, c in zip(
+        m["sentences"], m["cited_flags"]) if c} \
+        if m["sentences"] else set()
+    while len(sents) > 1 and _sent_key(sents[0]) \
+            not in _cited_keys_final and (
+            _is_fragment_head(sents[0])
+            or _is_continuation_head(sents[0])
+            or _is_verbless_head_fragment(sents[0])):
+        sents.pop(0)
+        gaps.pop(0)
+    while len(sents) > 1:
+        _last = sents[-1].rstrip()
+        if _last.endswith(("؛", "،", ":")) or \
+                _is_incomplete_tail(_last):
+            _cut = max(_last.rfind(". "), _last.rfind("؟ "),
+                       _last.rfind("! "))
+            if _cut >= 20:
+                sents[-1] = _last[:_cut + 1]
+                break
+            if _sent_key(_last) in _cited_keys_final:
+                break
+            sents.pop()
+            gaps.pop()
+            continue
+        break
     parts = []
     offsets = []
     pos = 0
@@ -11987,7 +12133,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 155
+_ANSWER_LOGIC_VERSION = 156
 
 _CACHE_PURGED = [False]
 
@@ -12659,7 +12805,7 @@ def _substance_score(query: str, result: dict,
     # cause completeness: a چرا question whose evidence
     # states a cause must state one (صلح امام حسن,
     # 2026-12-21)
-    if "چرا" in (query or ""):
+    if _purpose_question(query):
         _CAUSE_FLOOR = {"زیرا", "زمینه", "دلیل", "مصلحت",
                         "هدف", "برای"}
         ev_cause = any(
@@ -12670,6 +12816,40 @@ def _substance_score(query: str, result: dict,
                 (set(content_tokens(ans)) & _CAUSE_FLOOR)
                 or "زمینه" in ans or "چرا که" in ans):
             failures.append("cause_missing")
+    # purpose-facet completeness (live v114: «قیام امام حسین
+    # برای چه بود؟» answered مختار narrative + اصلاح, never
+    # حاکمیت خدا/امت جدش, and passed every floor). When an
+    # evidence sentence states the purpose with >=2 synonym
+    # terms co-enumerated (complementary facets, not
+    # alternative vocabulary) or one multiword term, the
+    # answer must carry each such term; the supplement in
+    # the orchestration inserts the evidence sentence
+    # deterministically instead of depending on LLM luck.
+    if _purpose_question(query):
+        _cand_terms = set()
+        for _a in _anchors:
+            _cand_terms |= set(_SYNONYMS.get(_a, []))
+        _facet_terms = set()
+        for _s in ev_sents:
+            if not any(w in _s for w in (
+                    "برای", "به‌منظور", "هدف", "منظور")):
+                continue
+            _st = set(content_tokens(_s))
+            if not (_anchors & _st) and not _syn_match(
+                    _s, _cand_terms):
+                continue
+            _present = {t for t in _cand_terms
+                        if _syn_match(_s, {t})}
+            if (len(_present) >= 2 or any(
+                    " " in t for t in _present)) and len(
+                    _present) > len(_facet_terms):
+                # one sentence's co-enumerated terms are the
+                # facets; a union across sentences inflates
+                # alternative vocabulary into requirements
+                _facet_terms = _present
+        for _t in sorted(_facet_terms):
+            if not _syn_match(ans, {_t}):
+                failures.append(f"purpose_facet_missing:{_t}")
     # ruling completeness: a حکم question whose evidence
     # carries a ruling word must state a ruling (2026-12-21
     # ازدواج هاشمی answered with neighbouring rulings)
@@ -12758,6 +12938,9 @@ def _substance_score(query: str, result: dict,
         if not any(
                 (set(content_tokens(_s)) & _ruling_words)
                 and (set(content_tokens(_s)) & _topic_forms)
+                and not _homonym_only(
+                    _q, _s,
+                    set(content_tokens(_s)) & _topic_forms)
                 for _s in _ans_sents):
             failures.append("ruling_missing")
     # virtue facet
@@ -12881,6 +13064,112 @@ def _extractive_rescue(query: str, result: dict,
         return None
 
 
+def _facet_supplement(query: str, result: dict,
+                      missing: list):
+    """Deterministic purpose-facet supplement: insert the
+    evidence sentence carrying the missing facet term(s)
+    verbatim with its citation as the answer's first
+    sentence. Cheaper and more reliable than a full
+    extractive rebuild; adopted only if the facet is then
+    present and no new failure appears."""
+    try:
+        hits = list(result.get("hits") or [])
+        related = list(result.get("related") or [])
+        anchors = _anchor_tokens(query)
+        ans = result.get("answer") or ""
+        ans_keys = {_sent_key(x) for x in split_sentences(ans)}
+        best = None
+        _pools = [(hits, False), (related, True)]
+        try:
+            _specs = [(" ".join(sorted(anchors)[:3])
+                       + " " + t, 14) for t in missing]
+            with _RETRIEVAL_SEM:
+                _wide_pool = []
+                _seen_w = set()
+                for _alt in search_many(_specs):
+                    for _ch, _sc in _alt:
+                        if _ch.id not in _seen_w:
+                            _seen_w.add(_ch.id)
+                            _wide_pool.append((_ch, _sc))
+            _pools.append((_wide_pool, True))
+        except Exception:
+            pass
+        for pool, is_related in _pools:
+            for hi, (ch, _sc) in enumerate(pool):
+                try:
+                    ms = _merged_sentences(ch)["sentences"]
+                    mp = merged_passage(
+                        ch, _evidence_quote(query, ch))
+                    pk = [_sent_key(p) for p in
+                          split_sentences(mp["text"])]
+                except Exception:
+                    continue
+                for sent in ms:
+                    sent = str(sent).strip()
+                    if not sent or _sent_key(sent) in ans_keys:
+                        continue
+                    if not any(_syn_match(sent, {t})
+                               for t in missing):
+                        continue
+                    if not (anchors & set(
+                            content_tokens(sent))) and not any(
+                            w in sent for w in (
+                                "برای", "هدف", "منظور")):
+                        continue
+                    if not _sentence_readable(sent) \
+                            or _seam_drop(sent):
+                        continue
+                    if not any(_sent_match(k, _sent_key(sent))
+                               for k in pk):
+                        continue
+                    _covered = sum(
+                        1 for t in missing
+                        if _syn_match(
+                            _clean_answer_text(sent), {t}))
+                    if not _covered:
+                        continue
+                    if best is None or _covered > best[4]:
+                        best = (sent, ch, hi, is_related,
+                                _covered)
+                    if _covered >= len(missing):
+                        break
+                if best and best[4] >= len(missing):
+                    break
+            if best and best[4] >= len(missing):
+                break
+        if best is None:
+            return None
+        sent, ch, hi, is_related = best[:4]
+        new_hits = list(hits)
+        new_related = list(related)
+        if is_related:
+            new_hits.append((ch, 0.0))
+            new_related = [(c, sc) for c, sc in related
+                           if c.id != ch.id]
+            cite_i = len(new_hits)
+        else:
+            cite_i = hi + 1
+        body = re.sub(r"^\s*بر اساس منابع\s*[:：]\s*", "",
+                      ans, count=1).strip()
+        sent_c = sent.rstrip()
+        if sent_c.rstrip("»\"\'’)]").endswith(
+                (".", "؟", "!", "؛")):
+            sent_c = sent_c[:-1].rstrip() + \
+                f" [{_fa_num(cite_i)}]" + sent_c[-1]
+        else:
+            sent_c += f" [{_fa_num(cite_i)}]."
+        cand = dict(result)
+        cand["answer"] = "بر اساس منابع: " + sent_c + \
+            (" " + body if body else "")
+        cand["hits"] = new_hits
+        cand["related"] = new_related
+        cand["found"] = True
+        return _ground_citations(query, cand)
+    except Exception as e:
+        print(f"facet supplement failed: {e}", flush=True)
+        return None
+
+
 def _wide_rescue(query: str, result: dict):
     """Second completeness rescue over a freshly widened pool.
 
@@ -12908,6 +13197,19 @@ def _wide_rescue(query: str, result: dict):
             specs.append(
                 (" ".join(sorted(anchors)[:3]) + " شفع وتر رکعت",
                  16))
+        if _purpose_question(query):
+            for _a in sorted(anchors):
+                for _t in _SYNONYMS.get(_a, []):
+                    specs.append(
+                        (" ".join(sorted(anchors)[:3])
+                         + " " + _t, 16))
+        if any(w in query for w in ("حکم", "خوردن")):
+            for _t in sorted(anchors, key=_token_df):
+                if _t in ("حکم", "خوردن", "گوشت"):
+                    continue
+                if 0 < _token_df(_t) <= 300:
+                    for _r in ("مکروه", "حلال", "حرام"):
+                        specs.append((f"{_t} {_r}", 16))
         _atoks = sorted(anchors, key=_token_df)[:4]
         for _i in range(len(_atoks)):
             for _j in range(_i + 1, len(_atoks)):
@@ -12931,6 +13233,10 @@ def _wide_rescue(query: str, result: dict):
             _protect |= {"عید", "هلال"}
         if "نماز" in query:
             _protect |= {"شفع", "وتر"}
+        if _purpose_question(query):
+            for _a in anchors:
+                for _t in _SYNONYMS.get(_a, []):
+                    _protect |= set(_t.split())
         pool = _diversify(pool, limit=28, per_source=3,
                           protect_terms=_protect)
         pool = _order_by_priority(pool)
@@ -13496,6 +13802,32 @@ def answer_question(query: str, mode: str = "fast",
                 _stats = result.pop("_ground_stats", {})
                 _score, _fail = _substance_score(query, result,
                                                  _stats)
+                _missing_facets = [
+                    f.split(":", 1)[1] for f in _fail
+                    if f.startswith("purpose_facet_missing:")]
+                for _supp_try in range(2):
+                    _missing_facets = [
+                        f.split(":", 1)[1] for f in _fail
+                        if f.startswith(
+                            "purpose_facet_missing:")]
+                    if not _missing_facets or not result.get(
+                            "found"):
+                        break
+                    _supp = _facet_supplement(
+                        query, result, _missing_facets[:2])
+                    if _supp is not None:
+                        _sstats = _supp.pop("_ground_stats", {})
+                        _sscore, _sfail = _substance_score(
+                            query, _supp, _sstats)
+                        if sum(1 for f in _sfail if f.startswith(
+                                "purpose_facet_missing")) < len(
+                                _missing_facets) and len(
+                                _sfail) <= len(_fail) + 1:
+                            print("substance: facet supplement "
+                                  f"adopted {_missing_facets} "
+                                  f"fail={_sfail}", flush=True)
+                            result, _stats = _supp, _sstats
+                            _score, _fail = _sscore, _sfail
                 if _fail and result.get("found"):
                     print(f"substance: floor triggered {_fail} "
                           f"score={_score}", flush=True)
@@ -13563,6 +13895,9 @@ def answer_question(query: str, mode: str = "fast",
                             "condition_missing", "identity_missing",
                             "interpretation_thin", "method_missing",
                             "time_missing"))
+                        or any(f.startswith(
+                            "purpose_facet_missing")
+                            for f in _fail)
                             and len(_clean_answer_text(
                                 result.get("answer") or ""))
                             < 7500)
@@ -13667,7 +14002,9 @@ def answer_question(query: str, mode: str = "fast",
             result.get("answer") or "") >= 1500 and len(
             re.findall(r"\[[0-9۰-۹٠-٩]+\]",
                        result.get("answer") or "")) >= 4
-        _cacheable_substantial = bool(result.get("found")) and len(
+        _cacheable_substantial = bool(result.get("found")) \
+            and not any(f.startswith("purpose_facet_missing")
+                        for f in _fail) and len(
             result.get("answer") or "") >= 1200 and len(re.findall(
                 r"\[[0-9۰-۹٠-٩]+\]",
                 result.get("answer") or "")) >= 3

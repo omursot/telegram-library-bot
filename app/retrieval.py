@@ -1084,9 +1084,34 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
         # answered by a chunk that never contains the compound, unless
         # the semantic match is strong.
         compound_ok = not compounds or any(parts <= doc_tokens for parts in compounds)
+        # catalog ruling exception (خرگوش, 2026-12-28): the
+        # direct ruling entry («اسم فارسی: خرگوش سانان …
+        # مکروه») shares only the rare anchor with a حکم
+        # question — حکم/خوردن/گوشت sit in the book title and
+        # section head, not the chunk — so overlap=1 and the
+        # gate dropped the only answering chunk. A rare anchor
+        # with a ruling word within ~40 tokens in the chunk is
+        # direct evidence; the window keeps passing mentions
+        # with a ruling elsewhere out.
+        _catalog_ruling = False
+        if overlap >= 1 and rare_hit and qset & {
+                "حکم", "خوردن", "حلال", "حرام"}:
+            _rare_q = {t for t in (qset & doc_tokens)
+                       if 0 < df_map.get(t, 0) <= 300}
+            if _rare_q:
+                _toks = _norm.split()
+                _ruling = {"حلال", "حرام", "مکروه", "مستحب",
+                           "واجب", "جایز", "مباح"}
+                _pos = [i for i, t in enumerate(_toks)
+                        if t in _rare_q]
+                _catalog_ruling = any(
+                    t in _ruling
+                    for i in _pos
+                    for t in _toks[max(0, i - 40):i + 41])
         if sem >= 0.65 or (not df0_tokens and compound_ok and (
                 (sem >= 0.5 and overlap >= 1)
                 or (sem >= 0.45 and overlap >= 1 and rare_hit)
+                or _catalog_ruling
                 or overlap >= need)):
             # Store the boosted score, not the raw fusion score:
             # downstream pool diversification re-sorts by score, and
