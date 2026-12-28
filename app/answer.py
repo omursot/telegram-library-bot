@@ -315,6 +315,8 @@ def _book_display(raw: str) -> tuple[str, str]:
         # «الرسالة الجزء الأول رسالت جلد اول»: the Persian rendering
         # follows the Arabic volume phrase; prefer it as the name
         return _book_display(part)
+    if name.count("(") > name.count(")"):
+        name = name + ")"
     label = f"{name} (جلد {_VOL_FA[vol]})" if vol in _VOL_FA else name
     return label, part
 
@@ -12295,7 +12297,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 164  # v116 local prep (unpublished)
+_ANSWER_LOGIC_VERSION = 165  # v116 local prep (unpublished)
 
 _CACHE_PURGED = [False]
 
@@ -13962,7 +13964,12 @@ def _head_direct_first(query: str, ans: str) -> str:
         anchors = {t for t in _anchor_tokens(query)
                    if 20 <= _token_df(t) <= _specific_df_cap()}
         if not anchors:
-            return ans
+            # شهادت امام رضا: every anchor is common (رضا df
+            # 6296 > cap) yet the head can still be a garbled
+            # splice that must not open the answer
+            anchors = _anchor_tokens(query)
+            if not anchors:
+                return ans
         forms = set(anchors)
         for t in anchors:
             forms |= {x for x in _SYNONYMS.get(t, [])
@@ -13981,7 +13988,9 @@ def _head_direct_first(query: str, ans: str) -> str:
             # شهادت امام رضا 2026-12-28): broken quote, Latin
             # digit, or unbalanced guillemets
             return bool(re.search(r"«\s*[.،؛:]|[0-9]", p)
-                        or p.count("«") != p.count("»"))
+                        or p.count("«") != p.count("»")
+                        or "بهسبب" in p
+                        or re.search(r"\sی\s", p))
         if _score(pieces[0]) >= 2 and not _broken(pieces[0]):
             return ans
         cand = [i for i in range(1, len(pieces))
