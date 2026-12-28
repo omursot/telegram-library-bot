@@ -12241,7 +12241,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 160  # v116 local prep (unpublished)
+_ANSWER_LOGIC_VERSION = 161  # v116 local prep (unpublished)
 
 _CACHE_PURGED = [False]
 
@@ -14324,7 +14324,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     for _pair in _pairs[:4]:
         if _pair not in expansions:
             expansions.append(_pair)
-    expansions = expansions[:11 if deep else 8]
+    expansions = expansions[:11 if deep else 6]  # v116c speed
     for a in (understanding or {}).get("anchors") or []:
         anchors |= set(content_tokens(a))
     # early refusal (live v110: off-topic refusals cost 66-92s of
@@ -14341,6 +14341,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
             r"(رئیس جمهور|نخست.?وزیر).*(کیست|فعلی|کنونی)|"
             r"بهترین (گوشی|موبایل|لپ.?تاپ|خودرو|ماشین)|"
             r"سهام.*(خرید|خوب است)|برنده (جام جهانی|مسابقه|بازی)|"
+            r"رستوران|نتیجه بازی|بازی فوتبال|فیلم سینمایی|"
             r"چگونه در (پایتون|برنامه)|آموزش برنامه.?نویسی",
             query or ""))
         _df0 = {t for t in anchors
@@ -14394,7 +14395,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
             merged.append((ch, sc))
         elif sc > merged[_mpos[ch.id]][1]:
             merged[_mpos[ch.id]] = (merged[_mpos[ch.id]][0], sc)
-    pool = _diversify(merged, limit=36 if deep else 28,
+    pool = _diversify(merged, limit=36 if deep else 22,
                       per_source=4 if deep else 3, pinned=len(book_hits),
                       protect_terms={syn for t in anchors
                                      for syn in _SYNONYMS.get(t, [])})
