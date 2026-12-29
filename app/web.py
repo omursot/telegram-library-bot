@@ -22,8 +22,8 @@ from pydantic import BaseModel
 
 from .answer import (NOT_FOUND, _chunk_lang, _cite_label, _evidence_quote,
                      _release_memory, answer_question, display_clean,
-                     full_text_page, merged_passage, translate_full_text_page,
-                     translate_passages)
+                     full_text_page, merged_passage, qa_question_text,
+                     translate_full_text_page, translate_passages)
 from .store import (create_job, get_chunk, get_job, get_web_result,
                     job_finish, job_start, log_qa, put_web_result,
                     requeue_unfinished_jobs)
@@ -130,10 +130,21 @@ def _run_job(job_id: str, question: str, mode: str):
             p = passages.get(ch.chunk_id) or {
                 "pages": (ch.page, ch.page) if ch.page else None,
                 "text": "", "mark": None, "mark_text": None}
+            _quote = display_clean(_evidence_quote(question, ch))
+            # Q&A completeness (Reza, 2026-12-29): when the
+            # source/related item is the answer half of a book
+            # Q&A unit, the displayed quote carries the full
+            # question first, never the answer alone
+            try:
+                _qa_q = qa_question_text(ch)
+                if _qa_q and _qa_q[:60] not in _quote:
+                    _quote = _qa_q + " " + _quote
+            except Exception:
+                pass
             d = {
                 "n": i,
                 "label": _cite_label(i, ch, pages=p["pages"]).split("\n")[0],
-                "quote": display_clean(_evidence_quote(question, ch)),
+                "quote": _quote,
                 "chunk_id": ch.chunk_id,
                 "lang": _chunk_lang(ch),
                 # v116: no inline source text. The UI renders

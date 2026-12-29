@@ -1624,7 +1624,18 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
             b += 1.5
         if ("شرایط" in _rawq or "شرط" in _rawq) and toks & {
                 "شرایط", "شرط", "رکن", "ارکان", "واجبات"}:
-            b += 1.2
+            # only when bound to the asked topic: شرایط ذبح
+            # must not outrank ارکان روزه for شرایط صحت روزه
+            _topic_q = {t for t in q if t not in (
+                "شرایط", "شرط", "شروط", "صحت", "ارکان")}
+            _topic_forms = set(_topic_q)
+            for _t in _topic_q:
+                _topic_forms |= {x for x in _SYNONYMS.get(_t, [])
+                                 if " " not in x}
+            if _dtoks(s) & _topic_forms:
+                b += 1.2
+            else:
+                b -= 1.5
         if "چگونه" in _rawq and toks & {
                 "نیت", "ترتیب", "ابتدا", "سپس", "ارتماسی",
                 "ترتیبی", "شروع"}:
@@ -1878,6 +1889,22 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                     _dt = _dtoks(_s)
                     if _ft not in _dt:
                         continue
+                    # a generic facet word (شرایط/شروط/صحت)
+                    # must bind the asked topic in the same
+                    # sentence: the شروط تذکیه sentence was
+                    # appended to شرایط صحت روزه (2026-12-28)
+                    if _ft in ("شرایط", "شرط", "شروط", "صحت",
+                               "ارکان", "رکن"):
+                        _tq = {t for t in q if t not in (
+                            "شرایط", "شرط", "شروط", "صحت",
+                            "ارکان", "رکن")}
+                        _tf = set(_tq)
+                        for _t in _tq:
+                            _tf |= {x for x in
+                                    _SYNONYMS.get(_t, [])
+                                    if " " not in x}
+                        if not (_dt & _tf):
+                            continue
                     # a top hit's facet sentence may state the
                     # facet in the source's own verbs («وقت نماز
                     # عید فطر هنگام زوال… واجب است بپردازد»)
@@ -3436,6 +3463,8 @@ def _judge_pool(query: str, understanding: dict | None,
                 "متنی که شرط‌ها و استثناهای حکم سؤال را بیان می‌کند بخش مهمی از جواب است و نمره ۲ یا ۳ می‌گیرد، حتی اگر حکم اصلی در متن دیگری باشد. "
                 "اگر سؤال نحوه شهادت، وفات یا قتل یک امام یا شخصیت است، فقط متنی نمره ۲ یا ۳ می‌گیرد که خود آن واقعه را روایت کند (عامل، وسیله مثل سم، مکان و زمان)؛ متنی که فقط نام او و کلمه شهادت را کنار هم دارد یا از وصیت و پیشگویی مرگ او حرف می‌زند نمره ۱ یا کمتر می‌گیرد. "
                 "اگر سؤال شرایط صحت یک عبادت یا باطل‌کننده‌های آن است، متن سنت‌ها و مستحبات آن عبادت نمره ۱ یا کمتر می‌گیرد؛ فقط متنی نمره ۲ یا ۳ می‌گیرد که شرط‌های صحت یا مبطلات را بیان کند. "
+                "اگر سؤال شرایط، ارکان یا مبطلات یک موضوع مشخص است، فقط متنی نمره ۲ یا ۳ می‌گیرد که شرط‌ها یا ارکان همان موضوع را بشمارد؛ شرایط موضوع دیگری (مثلاً شرایط ذبح یا زکات، وقتی سؤال شرایط صحت روزه است) نمره ۰ یا ۱ می‌گیرد، حتی اگر کلمه شرایط در آن باشد. "
+                "اگر سؤال چگونه خواندن یک نماز است، متنی نمره ۲ یا ۳ می‌گیرد که تعداد رکعت و اجزای آن نماز را بگوید؛ بحث وقت نمازهای دیگر یا نافله‌های دیگر نمره ۱ یا کمتر می‌گیرد. "
                 "صفحه عنوان، مشخصات چاپ یا فهرست مطالب یک کتاب پاسخ هیچ سؤال محتوایی نیست و نمره ۰ یا ۱ می‌گیرد، حتی اگر نام کتاب با سؤال یکی باشد. "
                 "اما اگر متنی تیتر فصل یا فهرست دارد ولی جمله‌های محتوایی و احکام واقعی هم دارد، نمره را بر اساس همان جمله‌های محتوایی بده؛ فقط متنی که هیچ جمله محتوایی ندارد و صرفاً عنوان یا فهرست است ۰ یا ۱ می‌گیرد. "
                 "متن‌های فقهی که به صورت مسئله و حکم پشت سر هم آمده‌اند محتوای واقعی‌اند و اگر حکم سؤال را بیان کنند نمره ۲ یا ۳ می‌گیرند. "
@@ -3640,7 +3669,8 @@ _SYNONYMS = {
     "وضو": ["الوضوء", "مبطلات", "نیت", "ترتیب", "موالات"],
     "غسل": ["الغسل", "نیت", "ترتیب", "ارتماسی", "ترتیبی"],
     "تیمم": ["التيمم"],
-    "طلاق": ["الطلاق"],
+    "طلاق": ["الطلاق", "صیغه", "شاهد", "عده"],
+    "شب": ["صلاة الليل", "تهجد", "شفع", "وتر"],
     "ازدواج": ["نکاح", "النكاح"],
     "سود": ["ربا", "الربا", "ربوی", "بهره"],
     "بانک": ["بانک‌ها", "المصرف"],
@@ -3717,13 +3747,50 @@ def _synonym_expansions(query: str) -> list[str]:
                     f"چه کسی {_imam}{_who} را به شهادت رساند",
                     f"{_imam}{_who} شهید مسموم",
                     f"وفات {_imam}{_who}"]
-    # conditions/invalidators phrasings: «شرایط صحت وضو» headed
-    # with سنت‌ها و مستحبات وضو; the conditions chapter tops
-    # «مبطلات وضو»/«شرایط وضو» phrasings (2026-12-28)
-    if "وضو" in (query or "") and any(
-            w in (query or "") for w in ("شرایط", "صحت", "باطل")):
-        out += ["شرایط وضو", "مبطلات وضو", "وضو باطل می‌شود",
-                "شرایط صحت وضو نیت ترتیب موالات"]
+    # conditions/invalidators phrasings, topic-bound and first:
+    # «شرایط صحت روزه» expansions used to be the generic words
+    # alone («شرط», «شروط») and the pool filled with شرایط ذبح/
+    # زکات/احادیث while the ارکان روزه chapter never arrived
+    # (live 58/62, 2026-12-28). The enumerating chapter tops
+    # «شرایط X»/«ارکان X»/«مبطلات X» phrasings for every X.
+    _COND_Q = {"شرایط", "شرط", "شروط", "ارکان", "رکن",
+               "مبطلات", "صحت", "وجوب", "واجبات"}
+    _qtoks = set(content_tokens(query))
+    if _qtoks & _COND_Q:
+        _topic = [t for t in sorted(_qtoks, key=lambda t: _token_df(t))
+                  if t not in _COND_Q and t not in _QUESTION_WORDS
+                  and t not in ("باطل", "کردن", "عمدی", "کفاره",
+                                "چیزهایی", "چیز", "هایی", "شود",
+                                "می‌شود", "است", "دارد", "باید",
+                                "می‌کند", "کند", "شود")
+                  and _token_df(t) > 0][:2]
+        for _t in _topic:
+            out += [f"شرایط {_t}", f"ارکان {_t}",
+                    f"مبطلات {_t}", f"شرایط صحت {_t}",
+                    f"{_t} صحیح است", f"شروط {_t}"]
+        if "وضو" in (query or ""):
+            out += ["شرایط صحت وضو نیت ترتیب موالات",
+                    "وضو باطل می‌شود"]
+        if "روزه" in (query or ""):
+            out += ["ارکان روزه نیت امساک",
+                    "کسانی که روزه‌شان صحیح است"]
+        if "طلاق" in (query or ""):
+            out += ["ارکان طلاق صیغه شاهد",
+                    "شرایط طلاق صیغۀ طلاق"]
+    # how-is-it-prayed phrasings: «نماز شب چگونه است؟» pool
+    # carried وقت/نافله prose but no شفع/وتر sentence; the
+    # method chapter tops the رکعت/شفع/وتر phrasings
+    if "نماز" in (query or "") and any(
+            w in (query or "") for w in ("چگونه", "چطور", "کیفیت")):
+        _nt = [t for t in sorted(_qtoks, key=lambda t: _token_df(t))
+               if t not in ("نماز",) and t not in _QUESTION_WORDS
+               and _token_df(t) > 0][:1]
+        _np = "نماز " + (_nt[0] if _nt else "")
+        out = [f"{_np} رکعت شفع وتر", f"{_np} چگونه خوانده می‌شود",
+               "صلاة الليل الشفع الوتر"] + out
+        if "شب" in (query or ""):
+            out = ["نماز شب یازده رکعت شفع وتر",
+                   "هشت رکعت نافله دو رکعت شفع یک رکعت وتر"] + out
     # surah-tafsir phrasings first: «تفسیر سوره فیل» base search
     # returned نماز/قریش chunks and the answer ended with فاتحه
     # tafsir (2026-12-28); the named surah's own tafsir chapter
@@ -3762,9 +3829,13 @@ def _synonym_expansions(query: str) -> list[str]:
             for _r in ("مکروه", "حلال", "حرام", "مستحب"):
                 out.append(f"{_t} {_r}")
     # rarest topic word first: generic شرایط/صحت synonyms must
-    # not consume the capped list before روزه→مبطلات (v111)
+    # not consume the capped list before روزه→مبطلات (v111);
+    # generic condition words never expand alone at all — a
+    # bare «شروط» search is شرایط ذبح/زکات, not the asked topic
     for tok in sorted(set(content_tokens(query)),
                       key=lambda t: _token_df(t)):
+        if tok in _COND_Q:
+            continue
         for syn in _SYNONYMS.get(tok, []):
             # synonym alone first: the capped expansion list
             # must reach مبطلات/صمد themselves, not only the
@@ -11394,6 +11465,131 @@ def _validate_display_text_raw(text: str) -> str:
 _MERGED_PASSAGE_CACHE: dict[tuple, dict] = {}
 
 
+_QA_SECTION_RE = re.compile(
+    r"^\s*(?:پرسش|سؤال|سوال|مسئله|مسأله)\s*[/:]?\s*"
+    r"[0-9۰-۹٠-٩]*\s*[:：\-]")
+_QA_ANSWER_MARK_RE = re.compile(
+    r"(?:^|\s)(?:پاسخ|جواب|الجواب)\s*[:：]")
+_QA_PREFIX_CACHE: dict[str, str] = {}
+_QA_META_CACHE: dict[str, list] = {}
+
+
+def _qa_unit_lo(ch: Chunk) -> int | None:
+    """First chunk_index of the Q&A unit containing ch, when
+    ch belongs to one (section headed پرسش/سؤال N, or a
+    پاسخ/جواب marker in the chunks just before it). The
+    question body sits in the unit's opening chunks; a cited
+    answer chunk deep inside the unit must still display
+    with its question (Reza, 2026-12-29)."""
+    try:
+        from .store import get_chunks_range, source_chunk_meta
+        sec = (ch.section or "").strip()
+        if _QA_SECTION_RE.search(sec):
+            lo = ch.chunk_index
+            _meta = _QA_META_CACHE.get(ch.source_id)
+            if _meta is None:
+                _meta = source_chunk_meta(ch.source_id)
+                if len(_QA_META_CACHE) > 64:
+                    _QA_META_CACHE.clear()
+                _QA_META_CACHE[ch.source_id] = _meta
+            for idx, s, _pg in _meta:
+                if idx < ch.chunk_index and \
+                        (s or "").strip() == sec and \
+                        ch.chunk_index - idx <= 160:
+                    lo = min(lo, idx)
+            return lo
+        win = get_chunks_range(ch.source_id,
+                               ch.chunk_index - 12,
+                               ch.chunk_index)
+        for c in reversed(win):
+            if _HEADING_START_RE.search(
+                    display_clean(c.text)[:300]):
+                return c.chunk_index
+            if _QA_ANSWER_MARK_RE.search(c.text or "") and \
+                    c.chunk_index < ch.chunk_index:
+                # answer marker before ch: question is above it
+                for c2 in reversed(win):
+                    if c2.chunk_index < c.chunk_index and \
+                            _HEADING_START_RE.search(
+                                display_clean(c2.text)[:300]):
+                        return c2.chunk_index
+                return max(0, c.chunk_index - 3)
+    except Exception:
+        pass
+    return None
+
+
+def qa_question_text(ch: Chunk) -> str:
+    """The full question of the Q&A unit containing ch, or
+    '' when ch is not part of a Q&A unit. Sentences from the
+    unit start up to the پاسخ/جواب marker, cleaned the same
+    way as full text; the section heading (پرسش N: …) leads
+    when the body does not already carry it."""
+    cached = _QA_PREFIX_CACHE.get(ch.chunk_id)
+    if cached is not None:
+        return cached
+    # cheap reject: most chunks are not Q&A units; scanning
+    # neighbours for every displayed passage cost real seconds
+    _sec_t = (ch.section or "") + " " + (ch.title or "")
+    if not _QA_SECTION_RE.search(ch.section or "") and not any(
+            w in _sec_t for w in ("پرسش", "پاسخ", "جواب",
+                                  "متشابهات", "سؤال")) and not \
+            _QA_ANSWER_MARK_RE.search(ch.text or ""):
+        _QA_PREFIX_CACHE[ch.chunk_id] = ""
+        return ""
+    out = ""
+    sents: list[str] = []
+    try:
+        lo = _qa_unit_lo(ch)
+        if lo is not None and lo <= ch.chunk_index:
+            from .store import get_chunks_range
+            chunks = get_chunks_range(
+                ch.source_id, lo,
+                min(ch.chunk_index, lo + 24))
+            sents: list[str] = []
+            seen: set = set()
+            for c in chunks:
+                for s in _fulltext_clean_chunk(c):
+                    m = _QA_ANSWER_MARK_RE.search(s)
+                    if m:
+                        head = s[:m.start()].strip(" :：")
+                        if head and len(head) > 3:
+                            sents.append(head)
+                        sents = sents  # question ends here
+                        raise _QAStop
+                    k = _sent_key(s)
+                    if len(k) >= 25 and k in seen:
+                        continue
+                    seen.add(k)
+                    sents.append(s)
+                    if sum(len(x) for x in sents) > 6000:
+                        raise _QAStop
+    except _QAStop:
+        pass
+    except Exception:
+        sents = []
+    try:
+        if sents:
+            body = " ".join(sents).strip()
+            sec = (ch.section or "").strip()
+            if _QA_SECTION_RE.search(sec) and \
+                    _sent_key(sec)[:40] not in _sent_key(body):
+                body = sec + " " + body
+            # only a real question: carries ؟ or a پرسش heading
+            if "؟" in body or _QA_SECTION_RE.search(body):
+                out = body
+    except Exception:
+        out = ""
+    if len(_QA_PREFIX_CACHE) > 512:
+        _QA_PREFIX_CACHE.clear()
+    _QA_PREFIX_CACHE[ch.chunk_id] = out
+    return out
+
+
+class _QAStop(Exception):
+    pass
+
+
 def merged_passage(ch: Chunk, quote: str = "") -> dict:
     """The fuller source passage for display: merged text (with «…»
     where content was elided), page range, and the evidence
@@ -11636,6 +11832,24 @@ def _merged_passage_inner(ch: Chunk, quote: str, m: dict) -> dict:
             gaps.pop()
             continue
         break
+    # Q&A completeness (Reza, 2026-12-29): a displayed source
+    # that is the answer half of a book Q&A unit must carry
+    # the full question first, never the answer alone. Prepend
+    # the unit's question sentences the passage lacks.
+    try:
+        _qa_q = qa_question_text(ch)
+        if _qa_q:
+            _have = {_sent_key(s) for s in sents}
+            _prefix = [p.strip() for p in
+                       split_sentences(_qa_q) if p.strip()
+                       and _sent_key(p) not in _have]
+            if _prefix and not any(
+                    _sent_key(p)[:50] in _sent_key(sents[0])
+                    for p in _prefix if sents):
+                sents = _prefix + sents
+                gaps = [False] * len(_prefix) + gaps
+    except Exception:
+        pass
     parts = []
     offsets = []
     pos = 0
@@ -11711,8 +11925,11 @@ def _fulltext_bounds(ch: Chunk) -> tuple[int, int]:
     sec0 = (ch.section or "").strip()
     # a sentence-length "section" is extraction noise, not a
     # heading: treating it as a unit bound shrank «متن کامل»
-    # to one chunk while the passage merged wider (نماز میت)
-    if len(sec0) > 80:
+    # to one chunk while the passage merged wider (نماز میت).
+    # A پرسش-headed section is the exception: it IS the Q&A
+    # unit, however long its question title runs, and full
+    # text must open at the question (Reza, 2026-12-29).
+    if len(sec0) > 80 and not _QA_SECTION_RE.search(sec0):
         sec0 = ""
     lo = hi = ch.chunk_index
     # section bounds first (cheap, metadata only)
@@ -11800,7 +12017,9 @@ def full_text_page(ch: Chunk, cursor: int | None = None) -> dict:
     # full text of some sources still cut/fragment-headed)
     if start <= lo:
         while len(parts) > 1 and (_is_fragment_head(parts[0])
-                                  or _is_continuation_head(parts[0])):
+                                  or _is_continuation_head(parts[0])) \
+                and not _QA_SECTION_RE.search(parts[0]) \
+                and "؟" not in parts[0]:
             parts.pop(0)
     return {"text": " ".join(parts), "lo_idx": lo, "hi_idx": hi,
             "cursor": start,
@@ -12297,7 +12516,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 165  # v116 local prep (unpublished)
+_ANSWER_LOGIC_VERSION = 166  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -12937,6 +13156,36 @@ def _substance_score(query: str, result: dict,
         if any(_enum_ok(s) for s in ev_sents) \
                 and not any(_enum_ok(s) for s in _ans_sents):
             failures.append("enumeration_missing")
+    # conditions completeness (live 58/62, 2026-12-28): a
+    # شرایط/ارکان/مبطلات answer must state conditions bound
+    # to the asked topic — شرایط صحت روزه answered ذبح/زکات
+    # conditions and passed every floor because نیت appeared
+    # once. Evidence binding conditions-vocabulary to the
+    # topic exists in the sources; the answer needs at least
+    # two such bound sentences (or one enumeration sentence),
+    # else rescue/supplement, and it is never cached.
+    if _anchors & {"شرایط", "شرط", "شروط", "ارکان",
+                   "مبطلات"}:
+        _cond_vocab = {"شرط", "شرایط", "شروط", "رکن",
+                       "ارکان", "مبطلات", "باطل", "صحیح",
+                       "واجب", "نیت"}
+        _topic_a = {t for t in _anchors if t not in (
+            "شرایط", "شرط", "شروط", "صحت", "ارکان",
+            "مبطلات", "باطل", "کردن", "عمدی", "کفاره")}
+        _topic_forms = set(_topic_a)
+        for _t in _topic_a:
+            _topic_forms |= {x for x in _SYNONYMS.get(_t, [])
+                             if " " not in x}
+        if _topic_a:
+            def _bound(_s: str) -> bool:
+                _st = set(content_tokens(_s))
+                return bool(_st & _cond_vocab) and bool(
+                    _st & _topic_forms)
+            _ev_bound = sum(1 for s in ev_sents if _bound(s))
+            _ans_bound = sum(1 for s in _ans_sents
+                             if _bound(s))
+            if _ev_bound >= 2 and _ans_bound < 2:
+                failures.append("conditions_missing")
     # identity completeness: a who-is answer must bind a
     # name when its evidence does
     if _WHOIS_RE.search(query or ""):
@@ -13171,8 +13420,10 @@ def _substance_score(query: str, result: dict,
         _ev_union = set()
         for _st in _ev_toks:
             _ev_union |= _st
-        if {"شفع", "وتر"} <= _ev_union and not (
-                {"شفع", "وتر"} <= ans_toks_all):
+        if ({"شفع", "وتر"} <= _ev_union or
+                {"الشفع", "الوتر"} <= _ev_union) and not (
+                ("شفع" in ans or "الشفع" in ans) and
+                ("وتر" in ans or "الوتر" in ans)):
             failures.append("method_missing")
     # quantity facet: چند + unit — the answer must carry an
     # evidence quantity value for that unit, not just any numeral
@@ -13333,7 +13584,7 @@ def _facet_supplement(query: str, result: dict,
                     sent = str(sent).strip()
                     if not sent or _sent_key(sent) in ans_keys:
                         continue
-                    if not any(_syn_match(sent, {t})
+                    if not any(_syn_match(sent, {t, "ال" + t})
                                for t in missing):
                         continue
                     if not (anchors & set(
@@ -13350,7 +13601,8 @@ def _facet_supplement(query: str, result: dict,
                     _covered = sum(
                         1 for t in missing
                         if _syn_match(
-                            _clean_answer_text(sent), {t}))
+                            _clean_answer_text(sent),
+                            {t, "ال" + t}))
                     if not _covered:
                         continue
                     if best is None or _covered > best[4]:
@@ -13422,6 +13674,18 @@ def _wide_rescue(query: str, result: dict):
             specs.append(
                 (" ".join(sorted(anchors)[:3]) + " شفع وتر رکعت",
                  16))
+            specs.append(("نماز شب یازده رکعت شفع وتر", 16))
+        if anchors & {"شرایط", "شرط", "شروط", "ارکان",
+                      "مبطلات"}:
+            for _t in sorted(anchors, key=_token_df):
+                if _t in ("شرایط", "شرط", "شروط", "صحت",
+                          "ارکان", "مبطلات", "باطل", "کردن",
+                          "عمدی", "کفاره"):
+                    continue
+                specs += [(f"شرایط {_t}", 16),
+                          (f"ارکان {_t}", 16),
+                          (f"مبطلات {_t}", 16)]
+                break
         if _purpose_question(query):
             for _a in sorted(anchors):
                 for _t in _SYNONYMS.get(_a, []):
@@ -14009,6 +14273,41 @@ def _head_direct_first(query: str, ans: str) -> str:
         return ans
 
 
+def _missing_facet_terms(query: str, fail: list,
+                         answer: str) -> list:
+    """Deterministic supplement terms for completeness
+    failures: purpose facets, method parts (شفع/وتر), and
+    conditions vocabulary (topic synonyms absent from the
+    answer — نیت/مبطلات/امساک for روزه, صیغه/شاهد for طلاق)."""
+    terms = [f.split(":", 1)[1] for f in fail
+             if f.startswith("purpose_facet_missing:")]
+    ans_toks = set(content_tokens(answer or ""))
+    if "method_missing" in fail and "نماز" in (query or ""):
+        terms += [t for t in ("شفع", "وتر")
+                  if t not in ans_toks
+                  and ("ال" + t) not in ans_toks]
+    if "time_missing" in fail:
+        terms += [t for t in ("هلال", "عید")
+                  if t not in ans_toks]
+    if "conditions_missing" in fail or \
+            "enumeration_missing" in fail:
+        for _a in _anchor_tokens(query):
+            if _a in ("شرایط", "شرط", "شروط", "صحت",
+                      "ارکان", "مبطلات"):
+                continue
+            for _syn in _SYNONYMS.get(_a, []):
+                if " " not in _syn and _syn not in ans_toks:
+                    terms.append(_syn)
+        terms += [t for t in ("ارکان", "مبطلات", "نیت")
+                  if t not in ans_toks]
+    seen, out = set(), []
+    for t in terms:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out[:4]
+
+
 def answer_question(query: str, mode: str = "fast",
                     deadline_s: float | None = None) -> dict:
     """Returns {"answer", "hits", "related", "found"}.
@@ -14095,14 +14394,9 @@ def answer_question(query: str, mode: str = "fast",
                 _stats = result.pop("_ground_stats", {})
                 _score, _fail = _substance_score(query, result,
                                                  _stats)
-                _missing_facets = [
-                    f.split(":", 1)[1] for f in _fail
-                    if f.startswith("purpose_facet_missing:")]
-                for _supp_try in range(2):
-                    _missing_facets = [
-                        f.split(":", 1)[1] for f in _fail
-                        if f.startswith(
-                            "purpose_facet_missing:")]
+                for _supp_try in range(3):
+                    _missing_facets = _missing_facet_terms(
+                        query, _fail, _clean_answer_text(result.get("answer") or ""))
                     if not _missing_facets or not result.get(
                             "found"):
                         break
@@ -14112,9 +14406,11 @@ def answer_question(query: str, mode: str = "fast",
                         _sstats = _supp.pop("_ground_stats", {})
                         _sscore, _sfail = _substance_score(
                             query, _supp, _sstats)
-                        if sum(1 for f in _sfail if f.startswith(
-                                "purpose_facet_missing")) < len(
-                                _missing_facets) and len(
+                        if (len(_sfail) < len(_fail) or (
+                                len(_missing_facet_terms(
+                                    query, _sfail,
+                                    _supp.get("answer") or ""))
+                                < len(_missing_facets))) and len(
                                 _sfail) <= len(_fail) + 1:
                             print("substance: facet supplement "
                                   f"adopted {_missing_facets} "
@@ -14187,7 +14483,13 @@ def answer_question(query: str, mode: str = "fast",
                       f"len={len(result.get('answer') or '')} "
                       f"cleanlen={len(_clean_answer_text(result.get('answer') or ''))}",
                       flush=True)
-                if result.get("found") and not _deadline_past(0.40) and (
+                if result.get("found") and (
+                        not _deadline_past(0.40) or (
+                            any(f in _fail for f in (
+                                "conditions_missing",
+                                "enumeration_missing",
+                                "method_missing"))
+                            and not _deadline_past(0.80))) and (
                         (_fail and len(_clean_answer_text(
                             result.get("answer") or "")) < 3500)
                         or (any(f in _fail for f in (
@@ -14195,7 +14497,9 @@ def answer_question(query: str, mode: str = "fast",
                             "condition_missing", "identity_missing",
                             "interpretation_thin", "method_missing",
                             "time_missing", "surah_tafsir_missing",
-                            "kafara_missing", "ruling_missing"))
+                            "kafara_missing", "ruling_missing",
+                            "conditions_missing",
+                            "enumeration_missing"))
                         or any(f.startswith(
                             "purpose_facet_missing")
                             for f in _fail)
@@ -14246,6 +14550,35 @@ def answer_question(query: str, mode: str = "fast",
                                   f"fail={_wfail}", flush=True)
                             result, _stats = _wide, _wstats
                             _score, _fail = _wscore, _wfail
+                # second supplement pass: a wide-rescue answer
+                # can still lack the method/conditions facet
+                # sentence (degraded نماز شب, 2026-12-29)
+                for _supp_try in range(3):
+                    _missing_facets = _missing_facet_terms(
+                        query, _fail, _clean_answer_text(result.get("answer") or ""))
+                    if not _missing_facets or not result.get(
+                            "found"):
+                        break
+                    _supp = _facet_supplement(
+                        query, result, _missing_facets[:2])
+                    if _supp is None:
+                        break
+                    _sstats = _supp.pop("_ground_stats", {})
+                    _sscore, _sfail = _substance_score(
+                        query, _supp, _sstats)
+                    if len(_sfail) <= len(_fail) and (
+                            len(_sfail) < len(_fail) or len(
+                                _missing_facet_terms(
+                                    query, _sfail,
+                                    _supp.get("answer") or ""))
+                            < len(_missing_facets)):
+                        print("substance: post-wide supplement "
+                              f"adopted {_missing_facets} "
+                              f"fail={_sfail}", flush=True)
+                        result, _stats = _supp, _sstats
+                        _score, _fail = _sscore, _sfail
+                    else:
+                        break
                 if result.get("found") and not (
                         result.get("answer") or "").strip():
                     # never return an empty found answer (رجعت
@@ -14307,7 +14640,10 @@ def answer_question(query: str, mode: str = "fast",
         _cacheable_substantial = not _degraded \
             and bool(result.get("found")) \
             and not any(f.startswith("purpose_facet_missing")
-                        for f in _fail) and len(
+                        for f in _fail) \
+            and not any(f in _fail for f in (
+                "conditions_missing", "enumeration_missing",
+                "method_missing")) and len(
             result.get("answer") or "") >= 1200 and len(re.findall(
                 r"\[[0-9۰-۹٠-٩]+\]",
                 result.get("answer") or "")) >= 3
