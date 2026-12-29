@@ -3127,6 +3127,10 @@ def _homonym_only(query: str, s: str, anchors) -> bool:
     (2026-12-28)."""
     if "ماهی" in (query or ""):
         return False
+    # «شبکۀ الکوثر» (TV channel) is not سوره کوثر
+    if "سوره" in (query or "") and "شبکه" not in (query or "") \
+            and ("شبک" in (s or "") and "کوثر" in (s or "")):
+        return True
     for a in anchors:
         occ = [m.end() for m in re.finditer(
             re.escape(a), s or "")]
@@ -3569,7 +3573,8 @@ _BASE_RULES = ("تو فقط بر اساس متن‌های داده‌شده جو
 
 _QUESTION_WORDS = {"یعنی", "چی", "چیست", "چرا", "چگونه", "چطور", "کی", "کجا",
                    "معنای", "معنی", "چه", "آیا", "مگر", "چقدر", "چند", "کدام",
-                   "نحوه", "چگونگی", "طریقه"}
+                   "نحوه", "چگونگی", "طریقه", "بخورم", "بشکنم", "بدهم",
+                   "اگر", "بعد", "باید", "کسی", "شود", "می‌شود"}
 
 # Deterministic fa/ar fiqh synonyms for retrieval expansion:
 # sources phrase topics differently («سجده بر مهر» is answered
@@ -3684,6 +3689,8 @@ _SYNONYMS = {
     "تطهیر": ["پنج تن", "اصحاب کسا", "اهل بیت", "التطهير"],
     "مباهله": ["نصارا", "نجران", "مسیحیان", "المباهلة"],
     "کفاره": ["كفارة", "الكفارة"],
+    "قسم": ["حلف", "یمین", "سوگند", "الحلف", "اليمين"],
+    "کوثر": ["الکوثر", "الكوثر"],
     "قسم": ["سوگند", "یمین", "اليمين", "حلف"],
     "سوگند": ["قسم", "یمین"],
     "توسل": ["شفاعت", "التوسل", "الشفاعة"],
@@ -3804,6 +3811,12 @@ def _synonym_expansions(query: str) -> list[str]:
             out += [f"تفسير سورة ال{_sn}", f"ال{_sn} تفسیر"]
         for _syn in _SYNONYMS.get(_sn, []):
             out.append(f"تفسیر {_syn}")
+    if "کفاره" in (query or "") and "قسم" in (query or ""):
+        out = ["کفاره قسم", "کفاره شکستن قسم اطعام ده مسکین",
+               "كفارة الحلف", "کفاره یمین"] + out
+    if "کوثر" in (query or ""):
+        out = ["تفسیر سوره کوثر إنا أعطيناك الكوثر",
+               "سوره الکوثر فاطمه", "الكوثر نهر في الجنة"] + out
     # ruling pair: the two rarest topic anchors together
     # («کفاره قسم», «اجاره خانه») reach the ruling chapter that
     # single-anchor searches bury under neighbouring rulings
@@ -11569,6 +11582,8 @@ def qa_question_text(ch: Chunk) -> str:
     except Exception:
         sents = []
     try:
+        if not sents and _QA_SECTION_RE.search(ch.section or ""):
+            sents = [(ch.section or "").strip()]
         if sents:
             body = " ".join(sents).strip()
             sec = (ch.section or "").strip()
@@ -12021,6 +12036,11 @@ def full_text_page(ch: Chunk, cursor: int | None = None) -> dict:
                 and not _QA_SECTION_RE.search(parts[0]) \
                 and "؟" not in parts[0]:
             parts.pop(0)
+        # Q&A unit full text opens with its question heading
+        _sec = (ch.section or "").strip()
+        if _QA_SECTION_RE.search(_sec) and parts and \
+                _sent_key(_sec)[:40] not in _sent_key(parts[0]):
+            parts.insert(0, _sec)
     return {"text": " ".join(parts), "lo_idx": lo, "hi_idx": hi,
             "cursor": start,
             "next_cursor": end + 1 if end < hi else None,
@@ -12516,7 +12536,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 166  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 167  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -13420,6 +13440,10 @@ def _substance_score(query: str, result: dict,
         _ev_union = set()
         for _st in _ev_toks:
             _ev_union |= _st
+        if ("نماز" in _q and "شب" in _q) and not (
+                ("شفع" in ans or "الشفع" in ans) and
+                ("وتر" in ans or "الوتر" in ans)):
+            failures.append("method_missing")
         if ({"شفع", "وتر"} <= _ev_union or
                 {"الشفع", "الوتر"} <= _ev_union) and not (
                 ("شفع" in ans or "الشفع" in ans) and
