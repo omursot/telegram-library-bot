@@ -12610,7 +12610,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 175  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 176  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -13703,6 +13703,11 @@ def _facet_supplement(query: str, result: dict,
         try:
             _specs = [(" ".join(sorted(anchors)[:3])
                        + " " + t, 14) for t in missing]
+            # intent expansions reach the direct passage the
+            # judged pool dropped (کوثر verse-meaning chunk
+            # judged as بنی‌امیه narrative, live v127)
+            _specs += [(e, 14) for e in
+                       _synonym_expansions(query)[:3]]
             with _RETRIEVAL_SEM:
                 _wide_pool = []
                 _seen_w = set()
@@ -13762,6 +13767,7 @@ def _facet_supplement(query: str, result: dict,
                         _rank -= 8
                     if {"قسم", "اطعام"} <= _st or \
                             {"کوثر", "فاطمه"} <= _st or \
+                            {"کوثر", "نهر"} <= _st or \
                             {"شب", "یازده", "رکعت"} <= _st:
                         _rank += 8
                     if best is None or _rank > best[4]:
