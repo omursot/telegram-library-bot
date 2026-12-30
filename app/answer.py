@@ -12610,7 +12610,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 180  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 181  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -12779,6 +12779,10 @@ def _answer_sentence_clean(plain: str) -> str | None:
     # «منابع» counts as a specific token no passage carries and
     # strict carriage fails everywhere (نماز مسافر, 2026-12-26)
     s = re.sub(r"^بر اساس منابع\s*[:：]\s*", "", s)
+    # Arabic vowel marks on quoted verses («إِنَّا
+    # أَعْطَيْنَاكَ الْكَوْثَرَ») made the direct tafsir
+    # sentence unreadable to the gates (live v132)
+    s = re.sub(r"[\u064b-\u0652\u0670]", "", s)
     if not s:
         return None
     if "\ufffd" in s:
