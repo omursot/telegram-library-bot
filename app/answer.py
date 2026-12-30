@@ -9032,6 +9032,7 @@ def _mark_degraded(result: dict) -> dict:
 
 
 _DEGRADED = [False]  # shared: gate threads note degradations too
+_SUPP_DEBUG = [None]
 
 
 def _note_degraded() -> None:
@@ -12613,7 +12614,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 185  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 186  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -13822,6 +13823,8 @@ def _facet_supplement(query: str, result: dict,
                                 _rank)
             # scan every pool: first full-cover sentence was
             # often a neighbouring ruling/news mention
+        _SUPP_DEBUG[0] = (best[4], best[1].title[:40],
+                          best[0][:60]) if best else None
         if best is None:
             return None
         sent, ch, hi, is_related = best[:4]
@@ -13851,6 +13854,7 @@ def _facet_supplement(query: str, result: dict,
         cand["found"] = True
         return _ground_citations(query, cand)
     except Exception as e:
+        _SUPP_DEBUG[0] = f"exc:{e}"[:80]
         print(f"facet supplement failed: {e}", flush=True)
         return None
 
@@ -14932,7 +14936,8 @@ def answer_question(query: str, mode: str = "fast",
                     "ground": round(_t_ground_s, 1),
                     "rescue_wide": round(
                         _time.perf_counter() - _tg0 - _t_ground_s, 1),
-                    "fail": _fail}
+                    "fail": _fail,
+                    "supp": str(_SUPP_DEBUG[0])[:120]}
                 print(f"timing post fresh={_t_fresh_s:.2f}s "
                       f"ground={_t_ground_s:.2f}s "
                       f"substance_rescue_wide="
