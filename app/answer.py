@@ -12610,7 +12610,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 182  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 183  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -14723,7 +14723,7 @@ def answer_question(query: str, mode: str = "fast",
                         _rstats = _rescue.pop("_ground_stats", {})
                         _rscore, _rfail = _substance_score(
                             query, _rescue, _rstats)
-                        if len(_rfail) < len(_fail) or not _rfail or (len(_clean_answer_text(result.get('answer') or '')) < 700 and _rscore > _score):  # v120
+                        if (len(_rfail) < len(_fail) or not _rfail or (len(_clean_answer_text(result.get('answer') or '')) < 700 and _rscore > _score)) and not ("head_missing" in _rfail and "head_missing" not in _fail):  # v120/v135
                             print(f"substance: rescue adopted "
                                   f"score={_rscore} "
                                   f"fail={_rfail}", flush=True)
@@ -14830,7 +14830,9 @@ def answer_question(query: str, mode: str = "fast",
                                 result.get("answer") or ""))
                             >= 700
                             and len(_wfail) >= len(_fail))
-                        if not _collapse and (
+                        if not _collapse and not (
+                                "head_missing" in _wfail
+                                and "head_missing" not in _fail) and (
                                 len(_wfail) < len(_fail) or (
                                 len(_clean_answer_text(
                                     result.get("answer") or "")) < 700
