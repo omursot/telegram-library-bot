@@ -12610,7 +12610,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 183  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 184  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -14898,6 +14898,30 @@ def answer_question(query: str, mode: str = "fast",
                                       "related") or [],
                                   "found": False}
                         _fail = []
+                if "head_missing" in _fail and result.get(
+                        "found"):
+                    # final head repair: supplement adoption
+                    # gates rejected the direct sentence live
+                    # (کوثر شارون head through v135) although
+                    # the supplement itself finds it; a direct
+                    # head outranks fail-count arithmetic
+                    _terms = _missing_facet_terms(
+                        query, _fail,
+                        _clean_answer_text(
+                            result.get("answer") or ""))
+                    _supp = _facet_supplement(
+                        query, result, _terms[:2]) if _terms \
+                        else None
+                    if _supp is not None:
+                        _sstats = _supp.pop("_ground_stats", {})
+                        _sscore, _sfail = _substance_score(
+                            query, _supp, _sstats)
+                        if "head_missing" not in _sfail:
+                            print("substance: final head repair "
+                                  f"adopted fail={_sfail}",
+                                  flush=True)
+                            result, _stats = _supp, _sstats
+                            _score, _fail = _sscore, _sfail
                 result["_substance_fail"] = _fail
                 result["_stages"] = {
                     **(_t_fresh.get("_stages") or {}),
