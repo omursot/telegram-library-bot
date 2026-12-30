@@ -3836,8 +3836,8 @@ def _synonym_expansions(query: str) -> list[str]:
         out = ["کفاره قسم", "کفاره شکستن قسم اطعام ده مسکین",
                "كفارة الحلف", "کفاره یمین"] + out
     if "کوثر" in (query or ""):
-        out = ["إنا أعطيناك الكوثر فصل لربك وانحر",
-               "کوثر نهر بهشت فاطمه",
+        out = ["کوثر نهری در بهشت عطا کردیم",
+               "إنا أعطيناك الكوثر فصل لربك وانحر",
                "تفسیر سوره کوثر فاطمه زهرا"] + out
     # ruling pair: the two rarest topic anchors together
     # («کفاره قسم», «اجاره خانه») reach the ruling chapter that
@@ -12610,7 +12610,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 174  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 175  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
