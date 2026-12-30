@@ -10145,6 +10145,9 @@ def _is_fragment_head(s: str) -> bool:
 
 def _sent_key(s: str) -> str:
     from .normalize import normalize
+    # vowel marks: the answer gate strips them, the book
+    # passage keeps them — keys must meet (کوثر verse, v136)
+    s = re.sub(r"[\u064b-\u0652\u0670]", "", s or "")
     return re.sub(r"\s+", " ", normalize(s)).strip(" .،؛:؟!«»()")
 
 
@@ -12610,7 +12613,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 184  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 185  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
