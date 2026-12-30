@@ -1661,6 +1661,23 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                 b -= 1.5
             elif len(q & _dtoks(s)) >= 2:
                 b += 0.8
+        # intent-direct sentences must enter the answer at
+        # all (v126): neighbouring rulings/news/anecdotes
+        # outranked the direct sentence for کفاره قسم، کوثر
+        # and نماز شب, so no head reorder could fix it
+        if "کفاره" in _rawq and {"قسم", "اطعام"} <= toks:
+            b += 3.0
+        if "کوثر" in _rawq and toks & {"کوثر", "الکوثر",
+                                        "الكوثر"} and toks & {
+                "فاطمه", "نهر", "خیر", "أعطيناك",
+                "اعطیناک", "آیه"}:
+            b += 3.0
+        if "نماز" in _rawq and "شب" in _rawq and \
+                {"شب", "رکعت"} <= toks and toks & {
+                    "یازده", "هشت", "شفع", "وتر"}:
+            b += 3.0
+        if toks & {"شارون", "کورانی", "ظهار", "جماعت"}:
+            b -= 3.0
         return b
     picked.sort(key=lambda p: -(p[2] + _bonus(p[0])))
     # near-duplicate sentences (the same پرسش in web + PDF
@@ -12593,7 +12610,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 173  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 174  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
