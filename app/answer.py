@@ -12610,7 +12610,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 177  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 178  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -13722,7 +13722,18 @@ def _facet_supplement(query: str, result: dict,
         for pool, is_related in _pools:
             for hi, (ch, _sc) in enumerate(pool):
                 try:
-                    ms = _merged_sentences(ch)["sentences"]
+                    ms = list(_merged_sentences(ch)["sentences"])
+                    # display gates can drop the direct sentence
+                    # itself (کوثر verse sentence in روز حسین
+                    # ج۳): raw chunk sentences carrying the
+                    # missing term are candidates too
+                    _have = {_sent_key(x) for x in ms}
+                    for _rs in split_sentences(
+                            display_clean(ch.text or "")):
+                        if _sent_key(_rs) not in _have and any(
+                                _syn_match(_rs, {t, "ال" + t})
+                                for t in missing):
+                            ms.append(_rs.strip())
                 except Exception:
                     continue
                 # merged passage only for chunks carrying a
@@ -13756,7 +13767,9 @@ def _facet_supplement(query: str, result: dict,
                             or _seam_drop(sent):
                         continue
                     if not any(_sent_match(k, _sent_key(sent))
-                               for k in pk):
+                               for k in pk) and \
+                            _sent_key(sent)[:60] not in \
+                            _sent_key(display_clean(ch.text or "")):
                         continue
                     _covered = sum(
                         1 for t in missing
