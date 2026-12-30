@@ -3819,8 +3819,9 @@ def _synonym_expansions(query: str) -> list[str]:
         out = ["کفاره قسم", "کفاره شکستن قسم اطعام ده مسکین",
                "كفارة الحلف", "کفاره یمین"] + out
     if "کوثر" in (query or ""):
-        out = ["تفسیر سوره کوثر إنا أعطيناك الكوثر",
-               "سوره الکوثر فاطمه", "الكوثر نهر في الجنة"] + out
+        out = ["إنا أعطيناك الكوثر فصل لربك وانحر",
+               "کوثر نهر بهشت فاطمه",
+               "تفسیر سوره کوثر فاطمه زهرا"] + out
     # ruling pair: the two rarest topic anchors together
     # («کفاره قسم», «اجاره خانه») reach the ruling chapter that
     # single-anchor searches bury under neighbouring rulings
@@ -3891,7 +3892,22 @@ def _anchors_carried(query: str, sent_toks: set,
 
 def _anchor_tokens(query: str) -> set:
     from .normalize import topical_tokens
-    return {t for t in topical_tokens(query) if t not in _QUESTION_WORDS}
+    out = set()
+    for t in topical_tokens(query):
+        if t in _QUESTION_WORDS or t in ("ای", "اي"):
+            continue
+        # possessive suffix: «قسمم را بشکنم» anchored on قسمم
+        # (df 2) and no evidence sentence could qualify, so a
+        # sourced kafara answer refused (live v121)
+        for _suf in ("مان", "تان", "شان", "ام", "ات", "اش",
+                     "م", "ت", "ش"):
+            if t.endswith(_suf) and len(t) - len(_suf) >= 3:
+                _stem = t[:-len(_suf)]
+                if _token_df(_stem) > 20 * max(1, _token_df(t)):
+                    t = _stem
+                break
+        out.add(t)
+    return out
 
 def _chunk_anchor_count(ch: Chunk, anchors: set) -> int:
     if not anchors:
@@ -12577,7 +12593,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 169  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 170  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -14367,6 +14383,11 @@ def _head_direct_first(query: str, ans: str) -> str:
                 if any(x in p for x in (
                         "مثلاً", "مثلا", "می‌خوابید",
                         "تدریس می‌کرد", "تدریس میکرد")):
+                    sc -= 4
+                if "شب" in _q and "شب" not in toks:
+                    sc -= 6
+                if toks & {"جماعت", "ظهر", "عصر", "مغرب"} \
+                        and "شب" not in toks:
                     sc -= 4
             if any(w in _q for w in ("چیه", "یعنی چه",
                                      "یعنی چی", "چیست")):
