@@ -12614,7 +12614,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 187  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 188  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -14924,8 +14924,8 @@ def answer_question(query: str, mode: str = "fast",
                         _sscore, _sfail = _substance_score(
                             query, _supp, _sstats)
                         _SUPP_DEBUG[0] = (
-                            _SUPP_DEBUG[0], _sfail,
-                            (_supp.get("answer") or "")[:80])
+                            _sfail,
+                            (_supp.get("answer") or "")[:160])
                         if "head_missing" not in _sfail:
                             print("substance: final head repair "
                                   f"adopted fail={_sfail}",
