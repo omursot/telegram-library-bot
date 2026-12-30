@@ -12610,7 +12610,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 178  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 179  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -12870,6 +12870,14 @@ def _ground_citations(query: str, result: dict) -> dict:
                 _sents = [p for p in _ss(_mp["text"]) if p.strip()]
                 _keys = [_sent_key(p) for p in _sents]
                 _toks = set(content_tokens(_mp["text"]))
+                # raw chunk carriage: display gates can drop
+                # the direct sentence from the passage while
+                # the book chunk carries it verbatim (کوثر
+                # verse sentence, روز حسین ج۳, live v130)
+                _raw = display_clean(hits[i][0].text or "")
+                _keys += [_sent_key(p) for p in _ss(_raw)
+                          if p.strip()]
+                _toks |= set(content_tokens(_raw))
                 _passages[i] = (_keys, _toks, _sents, _mp["text"])
             return _passages[i]
 
