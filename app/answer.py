@@ -12593,7 +12593,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 172  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 173  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -14492,12 +14492,12 @@ def _missing_facet_terms(query: str, fail: list,
         terms += [t for t in ("اطعام", "مسکین")
                   if t not in ans_toks]
     if "head_missing" in fail:
+        # terms even when present in the body: the direct
+        # sentence must move to the head, not merely exist
         if "کفاره" in (query or ""):
-            terms += [t for t in ("اطعام", "مسکین")
-                      if t not in ans_toks]
+            terms += ["اطعام", "مسکین"]
         if "نماز" in (query or "") and "شب" in (query or ""):
-            terms += [t for t in ("یازده", "شفع")
-                      if t not in ans_toks]
+            terms += ["یازده", "شفع"]
         _sm = re.search(r"سوره\s+([\u0600-\u06FF]+)",
                         query or "")
         if _sm and _sm.group(1) not in terms:
