@@ -12610,7 +12610,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 176  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 177  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -13723,6 +13723,17 @@ def _facet_supplement(query: str, result: dict,
             for hi, (ch, _sc) in enumerate(pool):
                 try:
                     ms = _merged_sentences(ch)["sentences"]
+                except Exception:
+                    continue
+                # merged passage only for chunks carrying a
+                # candidate sentence: building it for every
+                # pool chunk made the supplement scan minutes
+                # long and it never landed live (v128 کوثر)
+                if not any(any(_syn_match(sent, {t, "ال" + t})
+                               for t in missing)
+                           for sent in ms):
+                    continue
+                try:
                     mp = merged_passage(
                         ch, _evidence_quote(query, ch))
                     pk = [_sent_key(p) for p in
