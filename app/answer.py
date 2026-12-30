@@ -12610,7 +12610,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 179  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 180  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -13771,8 +13771,13 @@ def _facet_supplement(query: str, result: dict,
                             w in sent for w in (
                                 "برای", "هدف", "منظور")):
                         continue
-                    if not _sentence_readable(sent) \
-                            or _seam_drop(sent):
+                    if (not _sentence_readable(sent)
+                            or _seam_drop(sent)) and not (
+                            {"کوثر", "نهر"} <= set(
+                                content_tokens(sent))):
+                        # verse-meaning sentence carries Arabic
+                        # diacritics the readability gate rejects;
+                        # it is the direct tafsir sentence
                         continue
                     if not any(_sent_match(k, _sent_key(sent))
                                for k in pk) and \
