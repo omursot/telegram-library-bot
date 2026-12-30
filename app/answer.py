@@ -12614,7 +12614,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 188  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 189  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -14027,6 +14027,10 @@ def _clean_answer_text_raw(text: str) -> str:
     and grounding/substance gates already judged it."""
     if not text or not text.strip():
         return text
+    # Arabic vowel marks on quoted verses made the direct
+    # tafsir sentence unreadable and the cleaner dropped it
+    # (کوثر, live v140)
+    text = re.sub(r"[\u064b-\u0652\u0670]", "", text)
     # fused compounds from PDF extraction («آلمحمد», «اهلبیت»)
     # read as garble mid-answer; split the known fusions
     # Latin-digit book citations («ج27 ص9», live زیتون
