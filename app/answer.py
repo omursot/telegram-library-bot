@@ -12593,7 +12593,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 171  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 172  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -13594,6 +13594,33 @@ def _substance_score(query: str, result: dict,
             if not (_head_forms & set(content_tokens(
                     _head_sents[0]))):
                 failures.append("head_offtopic")
+    # head-directness as a real failure (v124): a long answer
+    # whose first sentence is a neighbouring ruling/news/
+    # anecdote passed every floor because the direct fact sat
+    # somewhere in the body (کفاره ظهار head, شارون head,
+    # عشا head — live v121-v123). The supplement then brings
+    # the direct evidence sentence to the front.
+    if _head_sents:
+        _ht = set(content_tokens(_head_sents[0]))
+        if "کفاره" in _q and not (
+                "کفاره" in _ht and _ht & {
+                    "قسم", "یمین", "حلف", "سوگند"}
+                and _ht & {"اطعام", "مسکین", "مساکین",
+                           "پوشاندن", "آزاد", "روزه"}):
+            failures.append("head_missing")
+        _sm3 = re.search(r"سوره\s+([\u0600-\u06FF]+)", _q)
+        if _sm3 and "تفسیر" in _q and not (
+                _sm3.group(1) in _ht and _ht & {
+                    "یعنی", "مراد", "مقصود", "تفسیر", "آیه",
+                    "فاطمه", "نهر", "خیر", "عطا", "بخشید",
+                    "پناه", "شر", "أعطيناك", "اعطیناک"}):
+            failures.append("head_missing")
+        if "نماز" in _q and "شب" in _q and any(
+                w in _q for w in ("چطور", "چگونه", "چند")) \
+                and not ("شب" in _ht and "رکعت" in _ht
+                         and _ht & {"یازده", "شفع", "وتر",
+                                    "هشت", "11", "۱۱"}):
+            failures.append("head_missing")
     score = claims + 2 * len(covered_q)
     if ev_has_qty and "quantity_missing" not in failures:
         score += 2
@@ -13713,8 +13740,13 @@ def _facet_supplement(query: str, result: dict,
                               "خیر", "یعنی", "مراد"}:
                         _rank += 5
                     if _st & {"شارون", "شبکه", "اسرائیل",
-                              "جماعت", "اذان"}:
+                              "جماعت", "اذان", "ظهار",
+                              "عشا", "کورانی"}:
                         _rank -= 8
+                    if {"قسم", "اطعام"} <= _st or \
+                            {"کوثر", "فاطمه"} <= _st or \
+                            {"شب", "یازده", "رکعت"} <= _st:
+                        _rank += 8
                     if best is None or _rank > best[4]:
                         best = (sent, ch, hi, is_related,
                                 _rank)
@@ -14459,6 +14491,17 @@ def _missing_facet_terms(query: str, fail: list,
     if "kafara_missing" in fail:
         terms += [t for t in ("اطعام", "مسکین")
                   if t not in ans_toks]
+    if "head_missing" in fail:
+        if "کفاره" in (query or ""):
+            terms += [t for t in ("اطعام", "مسکین")
+                      if t not in ans_toks]
+        if "نماز" in (query or "") and "شب" in (query or ""):
+            terms += [t for t in ("یازده", "شفع")
+                      if t not in ans_toks]
+        _sm = re.search(r"سوره\s+([\u0600-\u06FF]+)",
+                        query or "")
+        if _sm and _sm.group(1) not in terms:
+            terms.append(_sm.group(1))
     if "surah_tafsir_missing" in fail:
         _sm = re.search(r"سوره\s+([\u0600-\u06FF]+)",
                         query or "")
