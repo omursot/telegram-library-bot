@@ -525,7 +525,7 @@ def _start_web():
     threading.Thread(
         target=uvicorn.run, args=(web_app,),
         kwargs={"host": "0.0.0.0", "port": int(port), "log_level": "warning",
-                "timeout_keep_alive": 30},
+                "timeout_keep_alive": 75, "limit_concurrency": 64, "backlog": 512},
         daemon=True).start()
     print(f"Web app listening on port {port}", flush=True)
 

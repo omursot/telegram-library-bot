@@ -11,5 +11,6 @@ ENV FTS_URL=https://github.com/omursot/telegram-library-bot/releases/download/v5
 ENV PHRASE_HASH_URL=https://github.com/omursot/telegram-library-bot/releases/download/v6/phrase_hash.bin.gz
 # glibc arena retention pushed anon to the 512MB cap live
 # (2026-12-27 health anon_mb=508); bound arenas + trim eagerly
+ENV OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 ENV MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=65536
 CMD ["python", "-u", "bot.py"]

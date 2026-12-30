@@ -16,7 +16,7 @@ NOT_FOUND = "در منابع موجود پاسخی برای این سؤال پی
 # deploy re-paid full cleaning (v110 live median worsened). Bump
 # this only when sentence-level cleaning itself changes; new
 # return-time gates still re-judge cached passages on first use.
-_DISPLAY_LOGIC_VERSION = 148
+_DISPLAY_LOGIC_VERSION = 149
 
 def _rss_mb() -> float:
     """Anonymous MB (the 512MB cap bites anon; mmap file pages
@@ -2689,7 +2689,7 @@ def _llm_chat(client, model, system, user, max_tokens,
             # hole (live v109/v110 judge/translate stages). Every
             # caller has a deterministic fallback — fail fast.
             if getattr(e, "status_code", None) == 429:
-                _LLM_429_UNTIL[0] = _time.time() + 45.0
+                _LLM_429_UNTIL[0] = _time.time() + 10.0  # v120: 45s poisoned judge+compose whole question
                 # compose is the one stage whose fallback
                 # (thin extractive) cost completeness live
                 # (v111: 50/62 extractive, 10 incomplete): one
@@ -3473,7 +3473,7 @@ def _judge_pool(query: str, understanding: dict | None,
                 "اما اگر متنی تیتر فصل یا فهرست دارد ولی جمله‌های محتوایی و احکام واقعی هم دارد، نمره را بر اساس همان جمله‌های محتوایی بده؛ فقط متنی که هیچ جمله محتوایی ندارد و صرفاً عنوان یا فهرست است ۰ یا ۱ می‌گیرد. "
                 "متن‌های فقهی که به صورت مسئله و حکم پشت سر هم آمده‌اند محتوای واقعی‌اند و اگر حکم سؤال را بیان کنند نمره ۲ یا ۳ می‌گیرند. "
                 'فقط JSON برگردان: [{"i":1,"s":3},{"i":2,"s":0}]', 300,
-                timeout=13.0, retries=1)
+                timeout=10.0, retries=0)  # v120
             out: dict[int, int] = {}
             data = _parse_json(text)
             if isinstance(data, list):
@@ -3491,8 +3491,12 @@ def _judge_pool(query: str, understanding: dict | None,
         # (judging used to cost one serial LLM round trip per batch).
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=min(2, len(starts))) as ex:
-            for part_scores in ex.map(_judge_batch, starts):
-                scores.update(part_scores)
+            _futs = [ex.submit(_judge_batch, st) for st in starts]
+            for _f in _futs:
+                try:
+                    scores.update(_f.result())
+                except Exception as _e:
+                    print(f"judge batch failed: {_e}", flush=True)
         if not scores:
             return None
         kept = _select_judged(pool, scores, anchors, limit)
@@ -3691,7 +3695,6 @@ _SYNONYMS = {
     "کفاره": ["كفارة", "الكفارة"],
     "قسم": ["حلف", "یمین", "سوگند", "الحلف", "اليمين"],
     "کوثر": ["الکوثر", "الكوثر"],
-    "قسم": ["سوگند", "یمین", "اليمين", "حلف"],
     "سوگند": ["قسم", "یمین"],
     "توسل": ["شفاعت", "التوسل", "الشفاعة"],
     "ذبح": ["تذکیه", "الذبح", "التذكية"],
@@ -3811,7 +3814,8 @@ def _synonym_expansions(query: str) -> list[str]:
             out += [f"تفسير سورة ال{_sn}", f"ال{_sn} تفسیر"]
         for _syn in _SYNONYMS.get(_sn, []):
             out.append(f"تفسیر {_syn}")
-    if "کفاره" in (query or "") and "قسم" in (query or ""):
+    if ("کفاره" in (query or "") or "كفارة" in (query or "")) and any(
+            w in (query or "") for w in ("قسم", "سوگند", "یمین", "حلف")):
         out = ["کفاره قسم", "کفاره شکستن قسم اطعام ده مسکین",
                "كفارة الحلف", "کفاره یمین"] + out
     if "کوثر" in (query or ""):
@@ -11479,7 +11483,7 @@ _MERGED_PASSAGE_CACHE: dict[tuple, dict] = {}
 
 
 _QA_SECTION_RE = re.compile(
-    r"^\s*(?:پرسش|سؤال|سوال|مسئله|مسأله)\s*[/:]?\s*"
+    r"^\s*(?:پرسش|سؤال|سوال|مسئله|مسأله|السؤال|المسألة|سؤال)\s*[/:]?\s*"
     r"[0-9۰-۹٠-٩]*\s*[:：\-]")
 _QA_ANSWER_MARK_RE = re.compile(
     r"(?:^|\s)(?:پاسخ|جواب|الجواب)\s*[:：]")
@@ -11546,7 +11550,9 @@ def qa_question_text(ch: Chunk) -> str:
     _sec_t = (ch.section or "") + " " + (ch.title or "")
     if not _QA_SECTION_RE.search(ch.section or "") and not any(
             w in _sec_t for w in ("پرسش", "پاسخ", "جواب",
-                                  "متشابهات", "سؤال")) and not \
+                                  "متشابهات", "سؤال", "السؤال",
+                                  "الجواب", "مسئله", "مسأله",
+                                  "أجوبة", "اجوبه", "ردود")) and not \
             _QA_ANSWER_MARK_RE.search(ch.text or ""):
         _QA_PREFIX_CACHE[ch.chunk_id] = ""
         return ""
@@ -12435,11 +12441,12 @@ def _release_memory() -> None:
         _ret._chunk_memo.clear()
         _ret._fts_result_cache.clear()
         _ret._df_cache.clear()
+        _ret._SEARCH_MEMO.clear()
     except Exception:
         pass
     try:
         import gc as _gc
-        _gc.collect()
+        _gc.collect(1)  # v120: full collect froze event loop
         import ctypes as _ct
         _ct.CDLL("libc.so.6").malloc_trim(0)
     except Exception:
@@ -12536,7 +12543,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 167  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 168  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -14271,6 +14278,8 @@ def _head_direct_first(query: str, ans: str) -> str:
                                     "مکروه", "حلال", "است"}
                        else 0))
         def _broken(p):
+            if _homonym_only(query, p, anchors):
+                return True  # v120: شبکۀ الکوثر never heads کوثر
             # spliced/garbled head («امام فرمود: «.ای اباصلت…
             # » و شروع کرد به نزد از مأمون و 1 عباسیان…»,
             # شهادت امام رضا 2026-12-28): broken quote, Latin
@@ -14458,7 +14467,7 @@ def answer_question(query: str, mode: str = "fast",
                         _rstats = _rescue.pop("_ground_stats", {})
                         _rscore, _rfail = _substance_score(
                             query, _rescue, _rstats)
-                        if not _rfail or _rscore > _score:
+                        if len(_rfail) < len(_fail) or not _rfail or (len(_clean_answer_text(result.get('answer') or '')) < 700 and _rscore > _score):  # v120
                             print(f"substance: rescue adopted "
                                   f"score={_rscore} "
                                   f"fail={_rfail}", flush=True)
@@ -14532,7 +14541,18 @@ def answer_question(query: str, mode: str = "fast",
                             < 7500)
                         or (not _fail and len(_clean_answer_text(
                             result.get("answer") or "")) < 350)):
-                    _wide = _wide_rescue(query, result)
+                    _hard = {"conditions_missing","enumeration_missing",
+                             "method_missing","kafara_missing",
+                             "surah_tafsir_missing","time_missing",
+                             "no_qualifying_evidence","ruling_missing"}
+                    if _deadline_past(0.32) and not (
+                            set(_fail) & _hard) and len(
+                            _clean_answer_text(
+                                result.get("answer") or "")) >= 1800:
+                        print("substance: wide skipped soft-fail", flush=True)
+                        _wide = None
+                    else:
+                        _wide = _wide_rescue(query, result)
                     print(f"substance: wide rescue "
                           f"{'candidate' if _wide else 'none'} "
                           f"len={len((_wide or {}).get('answer') or '')}",
@@ -14555,8 +14575,10 @@ def answer_question(query: str, mode: str = "fast",
                             >= 700
                             and len(_wfail) >= len(_fail))
                         if not _collapse and (
-                                _wscore > _score or (
-                                len(_wide.get("answer") or "")
+                                len(_wfail) < len(_fail) or (
+                                len(_clean_answer_text(
+                                    result.get("answer") or "")) < 700
+                                and len(_wide.get("answer") or "")
                                 > len(result.get("answer") or "")
                                 and len(_wfail) <= len(_fail) + 1) or (
                                 len(_clean_answer_text(
@@ -14649,6 +14671,29 @@ def answer_question(query: str, mode: str = "fast",
         result = _ensure_related(query, result)
         print(f"timing post related={_time.perf_counter() - _trel0:.2f}s "
               f"total={_time.perf_counter() - t0:.2f}s", flush=True)
+        # v120: sources shown = sources actually cited; uncited
+        # hits were the guaranteed irrelevant source every
+        # question (ترامپ/داوکینز/هلال in fresh samples)
+        try:
+            _hits0 = result.get("hits") or []
+            _cited = []
+            for _m in re.finditer(r"\[([0-9۰-۹٠-٩]+)\]",
+                                  result.get("answer") or ""):
+                _n = _to_int(_m.group(1))
+                if 1 <= _n <= len(_hits0) and _n not in _cited:
+                    _cited.append(_n)
+            if _cited and len(_cited) < len(_hits0):
+                _order = sorted(_cited)
+                _remap = {old: i + 1 for i, old in enumerate(_order)}
+                result = dict(result)
+                result["hits"] = [_hits0[o - 1] for o in _order]
+                result["answer"] = re.sub(
+                    r"\[([0-9۰-۹٠-٩]+)\]",
+                    lambda m: f"[{_fa_num(_remap[_to_int(m.group(1))])}]"
+                    if _to_int(m.group(1)) in _remap else "",
+                    result["answer"])
+        except Exception:
+            pass
         _degraded = result.pop("_degraded", False)
         result["degraded"] = bool(_degraded)
         _fail = result.pop("_substance_fail", [])
@@ -14733,8 +14778,12 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     # answering chunk must not depend on LLM phrasings, and the
     # capped list must reach مبطلات/صمد before understand
     # phrasings fill it (v111)
-    expansions = _synonym_expansions(query)[:7 if deep else 6]
+    _syn_exp = _synonym_expansions(query)
+    expansions = list(_syn_exp[:7 if deep else 4])
     for _e in (understanding or {}).get("expansions") or []:
+        if _e not in expansions:
+            expansions.append(_e)
+    for _e in _syn_exp[4:]:
         if _e not in expansions:
             expansions.append(_e)
     if deep and len(expansions) <= 5:

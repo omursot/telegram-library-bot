@@ -8,6 +8,7 @@ POST /api/ask -> {job_id}; GET /api/job/{id} -> status/result.
 Optional gate: set APP_ACCESS_CODE to require a shared code for asking.
 """
 import hashlib
+import json as _json
 import os
 import threading
 import time
@@ -42,6 +43,21 @@ _WEB_DIR = os.path.join(os.path.dirname(__file__), "..", "web")
 # Jobs persist in SQLite (store.web_jobs): a restart requeues the
 # unfinished ones instead of dropping the visitor's question.
 _executor = ThreadPoolExecutor(max_workers=1)
+# v120 in-memory job registry: poll used to open a fresh SQLite
+# connection + SELECT + JSON encode + gzip per poll, competing
+# for the GIL with the heavy job (195 poll disconnects in one
+# morning, 2026-12-30). Poll now returns prebuilt bytes.
+_JOB_REGISTRY: dict[str, tuple[float, bytes]] = {}
+
+def _registry_put(job_id: str, payload: dict):
+    try:
+        raw = _json.dumps(payload, ensure_ascii=False).encode()
+        if len(_JOB_REGISTRY) > 200:
+            for k in list(_JOB_REGISTRY)[:100]:
+                _JOB_REGISTRY.pop(k, None)
+        _JOB_REGISTRY[job_id] = (time.time(), raw)
+    except Exception:
+        pass
 _hits_by_ip: dict[str, deque] = defaultdict(deque)
 _deep_by_ip: dict[str, deque] = defaultdict(deque)
 _RATE_WINDOW = 3600
@@ -92,6 +108,8 @@ def _job_deadline_s(mode: str) -> float:
 
 def _run_job(job_id: str, question: str, mode: str):
     job_start(job_id)
+    _registry_put(job_id, {"status": "running", "mode": mode,
+                           "started": time.time(), "attempts": 1})
     try:
         import time as _time
         _tj0 = _time.perf_counter()
@@ -179,6 +197,8 @@ def _run_job(job_id: str, question: str, mode: str):
                        "stages": result.get("_stages") or {},
                        "anon_mb": round(_rss_mb())}}
         job_finish(job_id, result=_payload)
+        _registry_put(job_id, {"status": "done", "mode": mode,
+                               **_payload})
         # rendered-payload cache for instant repeats; only real
         # answers/refusals, never an empty found payload
         # degraded (LLM 429/timeout) answers never enter the
@@ -190,6 +210,8 @@ def _run_job(job_id: str, question: str, mode: str):
     except Exception as e:
         print(f"web job failed: {e}", flush=True)
         job_finish(job_id, error="در پردازش سؤال خطایی پیش آمد؛ کمی بعد دوباره تلاش کن.")
+        _registry_put(job_id, {"status": "error",
+                               "error": "در پردازش سؤال خطایی پیش آمد؛ کمی بعد دوباره تلاش کن."})
     finally:
         _release_memory()
 
@@ -212,6 +234,12 @@ def _warm_up():
 
 @app.on_event("startup")
 def _startup():
+    try:
+        import anyio
+        anyio.to_thread.current_default_thread_limiter(
+        ).total_tokens = 8  # v120: bound GIL contenders
+    except Exception:
+        pass
     try:
         from .store import prune_disk, recover_disk_space
         recover_disk_space()
@@ -363,29 +391,32 @@ def ask(payload: AskIn, request: Request, x_access_code: str = Header(default=""
         _t["web_cache"] = True
         _cached["timing"] = _t
         job_finish(job_id, result=_cached)
+        _registry_put(job_id, {"status": "done", "mode": mode,
+                               **_cached})
         return {"job_id": job_id, "mode": mode, "cached": True}
     _executor.submit(_run_job, job_id, question, mode)
     return {"job_id": job_id, "mode": mode}
 
 
 @app.get("/api/job/{job_id}")
-def job(job_id: str):
+async def job(job_id: str):
+    from fastapi.responses import Response as _Resp
+    ent = _JOB_REGISTRY.get(job_id)
+    if ent is not None:
+        return _Resp(content=ent[1], media_type="application/json",
+                     headers={"Cache-Control": "no-store"})
+    # registry miss (post-restart): DB fallback, then populate
     j = get_job(job_id)
     if not j:
-        # Unknown id (never existed, or pruned after 7 days): say
-        # so in the shape the UI understands instead of a bare 404
-        # the poller would spin on until its own timeout.
         return {"status": "error",
                 "error": "این سؤال پیدا نشد؛ دوباره بپرس."}
-    # Watchdog: a job running far past its deadline is wedged;
-    # report it as failed so the user can re-ask instead of
-    # watching a spinner forever. If the worker later finishes,
-    # its stored result overwrites this error.
     if j.get("status") == "running" and j.get("started"):
         limit = _job_deadline_s(j.get("mode", "fast")) + 180
         if time.time() - j["started"] > limit:
             job_finish(job_id, error="پاسخ این سؤال بیش از حد طول کشید؛ دوباره بپرس.")
             j = get_job(job_id) or j
+    if j.get("status") in ("done", "error"):
+        _registry_put(job_id, j)
     return j
 
 

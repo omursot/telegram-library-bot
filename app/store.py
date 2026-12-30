@@ -38,11 +38,16 @@ def _conn():
         # poll reads and connections dropped live (2026-12-27)
         try:
             c.execute("PRAGMA journal_mode=WAL")
-            c.execute("PRAGMA synchronous=NORMAL")
-            c.execute("PRAGMA wal_autocheckpoint=256")
         except Exception:
             pass
         _WAL_DONE[0] = True
+    # v120: synchronous/autocheckpoint are per-connection; set on
+    # every connection (later conns ran FULL fsync per commit)
+    try:
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("PRAGMA wal_autocheckpoint=256")
+    except Exception:
+        pass
     c.row_factory = sqlite3.Row
     # 20s, not 120s: a locked DB must degrade a question, not wedge
     # a worker for two minutes (2026-12-19 queue lock)
@@ -704,6 +709,13 @@ def _jobs_conn():
     return c
 
 _JOB_COUNT = [0]
+_LAST_PRUNE = [0.0]
+
+def _safe_prune():
+    try:
+        prune_disk()
+    except Exception:
+        pass
 
 def find_active_job(question: str, mode: str) -> str | None:
     """A queued/running job for the same question+mode, if any.
@@ -727,11 +739,14 @@ def create_job(job_id: str, question: str, mode: str) -> tuple[str, bool]:
     question+mode -> the existing job, created=False."""
     import time as _t
     _JOB_COUNT[0] += 1
-    if _JOB_COUNT[0] % 10 == 0 or disk_free_mb() < 80:
-        try:
-            prune_disk()
-        except Exception:
-            pass
+    # v120: prune never synchronously in the ask request (disk
+    # free 57MB meant every POST paid cap-DELETEs + checkpoint);
+    # background single-flight, at most every 10 minutes
+    import time as _pt
+    if _pt.time() - _LAST_PRUNE[0] > 600:
+        _LAST_PRUNE[0] = _pt.time()
+        import threading as _th
+        _th.Thread(target=lambda: _safe_prune(), daemon=True).start()
     existing = find_active_job(question, mode)
     if existing and existing != job_id:
         return existing, False

@@ -395,7 +395,7 @@ async function ask(){
       }catch(e){
         // server busy under a heavy question: keep polling
         // instead of failing the whole ask (2026-12-27)
-        if(++pollFails>60)throw new Error('اتصال به سرور قطع شد؛ دوباره تلاش کن.');
+        ++pollFails; /* v120: ride out edge blips; overall budget governs */
         if(Date.now()-t0>420000)throw new Error('پاسخ خیلی طول کشید؛ دوباره تلاش کن.');
         continue;
       }

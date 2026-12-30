@@ -873,6 +873,33 @@ def search_many(specs: list[tuple[str, int]]) -> list[list[tuple[Chunk, float]]]
     457k-row scan per phrasing)."""
     if not specs:
         return []
+    # v120 per-question memo: wide rescue / facet supplement /
+    # related refill re-searched identical phrasings (26-56s)
+    _memo = _SEARCH_MEMO
+    _out: list = [None] * len(specs)
+    _todo = []
+    for _i, (_q, _k) in enumerate(specs):
+        _hit = _memo.get((_q, _k))
+        if _hit is not None:
+            _out[_i] = [(c, sc) for c, sc, _sm in _hit]
+            for c, _sc, _sm in _hit:
+                c._sem = _sm
+        else:
+            _todo.append(_i)
+    if not _todo:
+        return _out
+    _res = _search_many_fresh([specs[i] for i in _todo])
+    for _i, _r in zip(_todo, _res):
+        _out[_i] = _r
+        if len(_memo) > 256:
+            _memo.clear()
+        _memo[specs[_i]] = [(c, sc, getattr(c, "_sem", 0.0))
+                            for c, sc in _r]
+    return _out
+
+_SEARCH_MEMO: dict = {}
+
+def _search_many_fresh(specs):
     total = chunk_count()
     if not total:
         return [[] for _ in specs]
@@ -908,7 +935,7 @@ def search_many(specs: list[tuple[str, int]]) -> list[list[tuple[Chunk, float]]]
     # per expansion phrasing dominated the expansions stage live;
     # the base + first expansions already surface title books
     return [_gate(q, candidate_ids, cand_scores, dict(sem), fetched_all,
-                  top_k, total, title_inject=(i < 3))
+                  top_k, total, title_inject=(i < 1))  # v120
             for i, ((q, top_k), sem, (candidate_ids, cand_scores))
             in enumerate(zip(specs, sem_list, cand))]
 
