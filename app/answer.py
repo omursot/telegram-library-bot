@@ -3037,7 +3037,7 @@ def _identity_named(query: str, s: str) -> bool:
     if re.search(r"نام(ش| او| دارد|شان)|معروف به", s or ""):
         return True
     from .normalize import topical_tokens
-    q = set(topical_tokens(query)) - _QUESTION_WORDS
+    q = _anchor_tokens(query)
     for _m in re.finditer(r"[«(]([^»)]{2,40})[»)]", s or ""):
         _inner = content_tokens(_m.group(1))
         if not _inner or len(_inner) > 4:
@@ -3161,7 +3161,7 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
     from .normalize import compound_parts, topical_tokens
     # question words (یعنی، چی، چگونه) are not topical evidence:
     # «زیتون در قرآن یعنی چی؟» must qualify on زیتون+قرآن alone
-    q = set(topical_tokens(query)) - _QUESTION_WORDS
+    q = _anchor_tokens(query)
     if not q:
         return False
     toks = set(content_tokens(s))
@@ -12593,7 +12593,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 170  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 171  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -13705,15 +13705,21 @@ def _facet_supplement(query: str, result: dict,
                             {t, "ال" + t}))
                     if not _covered:
                         continue
-                    if best is None or _covered > best[4]:
+                    _st = set(content_tokens(sent))
+                    _rank = _covered * 10
+                    if _st & {"اطعام", "مسکین", "مساکین",
+                              "پوشاندن", "آزاد", "یازده",
+                              "شفع", "وتر", "فاطمه", "نهر",
+                              "خیر", "یعنی", "مراد"}:
+                        _rank += 5
+                    if _st & {"شارون", "شبکه", "اسرائیل",
+                              "جماعت", "اذان"}:
+                        _rank -= 8
+                    if best is None or _rank > best[4]:
                         best = (sent, ch, hi, is_related,
-                                _covered)
-                    if _covered >= len(missing):
-                        break
-                if best and best[4] >= len(missing):
-                    break
-            if best and best[4] >= len(missing):
-                break
+                                _rank)
+            # scan every pool: first full-cover sentence was
+            # often a neighbouring ruling/news mention
         if best is None:
             return None
         sent, ch, hi, is_related = best[:4]
@@ -14389,6 +14395,11 @@ def _head_direct_first(query: str, ans: str) -> str:
                 if toks & {"جماعت", "ظهر", "عصر", "مغرب"} \
                         and "شب" not in toks:
                     sc -= 4
+                if toks & {"اذان", "صبح", "سفر", "جماعت"}:
+                    sc -= 5
+                if {"شب", "رکعت"} <= toks and toks & {
+                        "یازده", "شفع", "وتر"}:
+                    sc += 6
             if any(w in _q for w in ("چیه", "یعنی چه",
                                      "یعنی چی", "چیست")):
                 if toks & anchors and toks & {
