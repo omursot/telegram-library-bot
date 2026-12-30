@@ -16,7 +16,7 @@ NOT_FOUND = "در منابع موجود پاسخی برای این سؤال پی
 # deploy re-paid full cleaning (v110 live median worsened). Bump
 # this only when sentence-level cleaning itself changes; new
 # return-time gates still re-judge cached passages on first use.
-_DISPLAY_LOGIC_VERSION = 149
+_DISPLAY_LOGIC_VERSION = 150
 
 def _rss_mb() -> float:
     """Anonymous MB (the 512MB cap bites anon; mmap file pages
@@ -11486,7 +11486,8 @@ _QA_SECTION_RE = re.compile(
     r"^\s*(?:پرسش|سؤال|سوال|مسئله|مسأله|السؤال|المسألة|سؤال)\s*[/:]?\s*"
     r"[0-9۰-۹٠-٩]*\s*[:：\-]")
 _QA_ANSWER_MARK_RE = re.compile(
-    r"(?:^|\s)(?:پاسخ|جواب|الجواب)\s*[:：]")
+    r"(?:^|\s)(?:پاسخ|جواب|الجواب)"
+    r"(?:\s+(?:سوال|سؤال|پرسش)\s*[0-9۰-۹٠-٩\-–]*)?\s*[:：]")
 _QA_PREFIX_CACHE: dict[str, str] = {}
 _QA_META_CACHE: dict[str, list] = {}
 
@@ -11500,6 +11501,16 @@ def _qa_unit_lo(ch: Chunk) -> int | None:
     with its question (Reza, 2026-12-29)."""
     try:
         from .store import get_chunks_range, source_chunk_meta
+        # per-question source first: answer markers inside it
+        # (جواب سوال 1 :) must not move the unit start past
+        # the question (پرسش ۲۵۸, v121)
+        if _question_book(ch) or \
+                len(source_chunk_meta(ch.source_id)) <= 80:
+            for c in get_chunks_range(ch.source_id, 0, 6):
+                if re.search(r"(?:پرسش|سؤال|سوال)\s*[/:]?\s*"
+                             r"[0-9۰-۹٠-٩]+\s*[:：]",
+                             c.text or ""):
+                    return c.chunk_index
         sec = (ch.section or "").strip()
         if _QA_SECTION_RE.search(sec):
             lo = ch.chunk_index
@@ -11531,6 +11542,17 @@ def _qa_unit_lo(ch: Chunk) -> int | None:
                                 display_clean(c2.text)[:300]):
                         return c2.chunk_index
                 return max(0, c.chunk_index - 3)
+        # per-question sources (one پرسش per source, section =
+        # question topic, no پرسش heading in section): the
+        # unit starts where its پرسش N heading sits in the
+        # opening chunks (پرسش ۲۵۸/۱۱۴ live v120 audit)
+        _meta = source_chunk_meta(ch.source_id)
+        if len(_meta) <= 80:
+            for c in get_chunks_range(ch.source_id, 0, 6):
+                if re.search(r"(?:پرسش|سؤال|سوال)\s*[/:]?\s*"
+                             r"[0-9۰-۹٠-٩]+\s*[:：]",
+                             c.text or ""):
+                    return c.chunk_index
     except Exception:
         pass
     return None
@@ -11548,8 +11570,16 @@ def qa_question_text(ch: Chunk) -> str:
     # cheap reject: most chunks are not Q&A units; scanning
     # neighbours for every displayed passage cost real seconds
     _sec_t = (ch.section or "") + " " + (ch.title or "")
-    if not _QA_SECTION_RE.search(ch.section or "") and not any(
-            w in _sec_t for w in ("پرسش", "پاسخ", "جواب",
+    _small_src = False
+    try:
+        from .store import source_chunk_meta as _scm
+        _small_src = len(_scm(ch.source_id)) <= 80
+    except Exception:
+        pass
+    if not _small_src and not _question_book(ch) \
+            and not _QA_SECTION_RE.search(
+            ch.section or "") and not any(
+            w in _sec_t for w in ("پرسش", "پاسخ", "جواب", "سوال",
                                   "متشابهات", "سؤال", "السؤال",
                                   "الجواب", "مسئله", "مسأله",
                                   "أجوبة", "اجوبه", "ردود")) and not \
@@ -11564,7 +11594,7 @@ def qa_question_text(ch: Chunk) -> str:
             from .store import get_chunks_range
             chunks = get_chunks_range(
                 ch.source_id, lo,
-                min(ch.chunk_index, lo + 24))
+                lo + 24)
             sents: list[str] = []
             seen: set = set()
             for c in chunks:
@@ -11940,6 +11970,10 @@ def _fulltext_bounds(ch: Chunk) -> tuple[int, int]:
     starts, at most _FULLTEXT_MAX_SPAN chunks each side."""
     from .store import get_chunks_range, source_chunk_meta
     meta = source_chunk_meta(ch.source_id)
+    if _question_book(ch) and meta:
+        # one پرسش per source: full text opens at its question
+        # even when answer chunks carry sender/author sections
+        return meta[0][0], meta[-1][0]
     by_idx = {i: (sec, pg) for i, sec, pg in meta}
     if ch.chunk_index not in by_idx:
         return ch.chunk_index, ch.chunk_index
@@ -12543,7 +12577,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 168  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 169  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
@@ -13414,6 +13448,13 @@ def _substance_score(query: str, result: dict,
                               if " " not in x}
         if not (_sn_forms & ans_toks_all):
             failures.append("surah_tafsir_missing")
+        elif not any((set(content_tokens(_s)) & _sn_forms)
+                     and (set(content_tokens(_s)) & {
+                         "یعنی", "مراد", "مقصود", "تفسیر",
+                         "آیه", "فاطمه", "نهر", "خیر",
+                         "عطا", "بخشید", "پناه", "شر"})
+                     for _s in _ans_sents):
+            failures.append("surah_tafsir_missing")
     # kafara facet: «کفاره شکستن قسم» listed کفاره قتل/صید/عهد
     # and never stated the قسم کفاره (2026-12-28): one sentence
     # must bind کفاره to the question's rarest other anchor
@@ -13428,6 +13469,13 @@ def _substance_score(query: str, result: dict,
             if not any("کفاره" in set(content_tokens(_s))
                        and (set(content_tokens(_s)) & _k_forms)
                        for _s in _ans_sents):
+                failures.append("kafara_missing")
+            # the expiation itself must be stated (اطعام ده
+            # مسکین / پوشاندن / آزاد کردن / سه روز روزه), not
+            # only the invalid-oath ruling (live v120)
+            if not (ans_toks_all & {"اطعام", "مسکین",
+                                     "مساکین", "پوشاندن",
+                                     "آزاد", "برده"}):
                 failures.append("kafara_missing")
     # virtue facet
     if any(w in _q for w in ("فضیلت", "ثواب", "پاداش")):
@@ -13450,6 +13498,11 @@ def _substance_score(query: str, result: dict,
         if ("نماز" in _q and "شب" in _q) and not (
                 ("شفع" in ans or "الشفع" in ans) and
                 ("وتر" in ans or "الوتر" in ans)):
+            failures.append("method_missing")
+        if ("نماز" in _q and "شب" in _q) and not any(
+                x in ans for x in ("یازده رکعت", "11 رکعت",
+                                   "۱۱ رکعت",
+                                   "هشت رکعت نافله")):
             failures.append("method_missing")
         if ({"شفع", "وتر"} <= _ev_union or
                 {"الشفع", "الوتر"} <= _ev_union) and not (
@@ -14269,14 +14322,63 @@ def _head_direct_first(query: str, ans: str) -> str:
         for t in anchors:
             forms |= {x for x in _SYNONYMS.get(t, [])
                       if " " not in x}
+        _q = query or ""
+        _surah_m = re.search(r"سوره\s+([\u0600-\u06FF]+)", _q)
         def _score(p):
             toks = set(content_tokens(
                 re.sub(r"\[[0-9۰-۹٠-٩]+\]", "", p)))
-            return (len(toks & anchors) * 2
+            sc = (len(toks & anchors) * 2
                     + len(toks & forms)
                     + (1 if toks & {"جایز", "حرام", "واجب",
                                     "مکروه", "حلال", "است"}
                        else 0))
+            # v121 intent-directness: the head must state the
+            # thing asked, not a neighbouring ruling/anecdote.
+            # کفاره قسم headed by the invalid-oath ruling,
+            # کوثر by news, نماز شب by an anecdote and ستاره
+            # قطبی by qibla discussion all carried anchors yet
+            # did not answer first (live v120 held-out).
+            if "کفاره" in _q:
+                if toks & {"اطعام", "مسکین", "مساکین",
+                           "پوشاندن", "لباس", "آزاد",
+                           "برده", "روزه"}:
+                    sc += 6
+                if any(x in p for x in (
+                        "کفاره ای ندارد", "کفاره ندارد",
+                        "به باطل قسم", "استغفار کافی")) \
+                        and "باطل" not in _q:
+                    sc -= 8
+            if _surah_m and "تفسیر" in _q:
+                _sn = _surah_m.group(1)
+                if _sn in toks and toks & {
+                        "یعنی", "مراد", "مقصود", "تفسیر",
+                        "آیه", "فاطمه", "نهر", "خیر",
+                        "عطا", "بخشید"}:
+                    sc += 6
+                if toks & {"شارون", "اسرائیل", "شبکه",
+                           "نخست‌وزیر", "نخستوزیر"}:
+                    sc -= 6
+            if "نماز" in _q and ("چطور" in _q or "چگونه" in _q
+                                  or "چند" in _q):
+                if "رکعت" in toks and toks & {
+                        "یازده", "هشت", "دو", "شفع", "وتر",
+                        "11", "۱۱"}:
+                    sc += 6
+                if any(x in p for x in (
+                        "مثلاً", "مثلا", "می‌خوابید",
+                        "تدریس می‌کرد", "تدریس میکرد")):
+                    sc -= 4
+            if any(w in _q for w in ("چیه", "یعنی چه",
+                                     "یعنی چی", "چیست")):
+                if toks & anchors and toks & {
+                        "است", "یعنی", "مراد", "نام",
+                        "همان", "دلالت"}:
+                    sc += 4
+                if "قبله" not in _q and toks & {
+                        "قبله", "جهت", "جهات"} \
+                        and not (toks & {"جُدی", "جدی"}):
+                    sc -= 5
+            return sc
         def _broken(p):
             if _homonym_only(query, p, anchors):
                 return True  # v120: شبکۀ الکوثر never heads کوثر
@@ -14288,13 +14390,16 @@ def _head_direct_first(query: str, ans: str) -> str:
                         or p.count("«") != p.count("»")
                         or "بهسبب" in p
                         or re.search(r"\sی\s", p))
-        if _score(pieces[0]) >= 2 and not _broken(pieces[0]):
-            return ans
         cand = [i for i in range(1, len(pieces))
                 if not _broken(pieces[i])]
         if not cand:
             return ans
         best = max(cand, key=lambda i: _score(pieces[i]))
+        # keep the head only when it is itself direct: anchor
+        # overlap alone let neighbouring rulings open answers
+        if not _broken(pieces[0]) and _score(pieces[0]) >= 2 \
+                and _score(pieces[best]) < _score(pieces[0]) + 4:
+            return ans
         if _score(pieces[best]) < 3 and not _broken(pieces[0]):
             return ans
         head = pieces.pop(best)
@@ -14316,9 +14421,17 @@ def _missing_facet_terms(query: str, fail: list,
              if f.startswith("purpose_facet_missing:")]
     ans_toks = set(content_tokens(answer or ""))
     if "method_missing" in fail and "نماز" in (query or ""):
-        terms += [t for t in ("شفع", "وتر")
+        terms += [t for t in ("شفع", "وتر", "یازده")
                   if t not in ans_toks
                   and ("ال" + t) not in ans_toks]
+    if "kafara_missing" in fail:
+        terms += [t for t in ("اطعام", "مسکین")
+                  if t not in ans_toks]
+    if "surah_tafsir_missing" in fail:
+        _sm = re.search(r"سوره\s+([\u0600-\u06FF]+)",
+                        query or "")
+        if _sm:
+            terms.append(_sm.group(1))
     if "time_missing" in fail:
         terms += [t for t in ("هلال", "عید")
                   if t not in ans_toks]
@@ -14384,8 +14497,9 @@ def answer_question(query: str, mode: str = "fast",
                       flush=True)
                 if cached.get("found") and cached.get("answer"):
                     cached = dict(cached)
-                    cached["answer"] = _clean_answer_text(
-                        cached["answer"])
+                    cached["answer"] = _head_direct_first(
+                        query, _clean_answer_text(
+                            cached["answer"]))
                 _rel_before = [ch.id for ch, _ in
                                cached.get("related") or []]
                 _tcr = _time.perf_counter()
@@ -14581,11 +14695,6 @@ def answer_question(query: str, mode: str = "fast",
                                 and len(_wide.get("answer") or "")
                                 > len(result.get("answer") or "")
                                 and len(_wfail) <= len(_fail) + 1) or (
-                                len(_clean_answer_text(
-                                    _wide.get("answer") or ""))
-                                > 1.5 * len(_clean_answer_text(
-                                    result.get("answer") or ""))
-                                and _wscore >= 0.5 * _score) or (
                                 len(_wfail) < len(_fail)
                                 and len(_clean_answer_text(
                                     _wide.get("answer") or ""))

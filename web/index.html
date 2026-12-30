@@ -294,9 +294,9 @@ async function fillFull(f,s){
     try{
       const url='/api/fulltext/'+s.chunk_id+(cursor===null?'':'?cursor='+cursor);
       let j=null;
-      for(let attempt=0;attempt<3;attempt++){
+      for(let attempt=0;attempt<6;attempt++){
         try{const r=await fetch(url);j=await r.json();break;}
-        catch(e){if(attempt===2)throw e;await new Promise(res=>setTimeout(res,1200*(attempt+1)));}
+        catch(e){if(attempt===5)throw e;await new Promise(res=>setTimeout(res,1200*(attempt+1)));}
       }
       const text=j.translation||j.text||'';
       const span=document.createElement('span');
@@ -384,7 +384,7 @@ async function ask(){
     if(!r.ok)throw new Error(j.detail||'خطا پیش آمد.');
     let pollFails=0;
     while(true){
-      await new Promise(res=>setTimeout(res,2000));
+      await new Promise(res=>setTimeout(res,2500+Math.min(pollFails,6)*1000));
       let jj;
       try{
         const ctl=new AbortController();
