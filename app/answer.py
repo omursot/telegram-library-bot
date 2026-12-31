@@ -3245,6 +3245,12 @@ def _is_interrogative_sentence(s: str) -> bool:
             return True
         if len(t.split()) <= 25:
             return True
+        # quoted ruling question with declarative prefix
+        # («پرسش بانک: … اجاره ماهانه … حلال است یا حرام؟»)
+        # headed اجاره supplement ranking (v123)
+        if re.search(r"(حلال|جایز|حرام|مکروه) است یا "
+                     r"(حلال|جایز|حرام|مکروه)", t):
+            return True
     return False
 
 
@@ -3379,6 +3385,21 @@ def _secondary_sentence(query: str, s: str) -> bool:
                 "کفاره ای ندارد", "کفاره ندارد",
                 "به باطل قسم", "استغفار کافی")):
         return True
+    # modern-news anecdote continuation («وی همچنین گفت:
+    # شارون که در آن زمان نخست‌وزیر…»): the شبکه sentence is
+    # pruned as homonym, its next sentence carries neither
+    # شبکه nor the topic and survived in کوثر body (v123)
+    _news = {"شارون", "نخست‌وزیر", "نخستوزیر", "ماهواره",
+             "تلویزیون", "شبکه", "کورانی"}
+    _stoks = set(content_tokens(s or ""))
+    _sn2 = (s or "").replace("ك", "ک").replace("ي", "ی")
+    if not (_news & set(content_tokens(query or ""))) and (
+            _news & _stoks or "شارون" in _sn2
+            or "نخست‌وزیر" in _sn2) and not (
+            _stoks & _topic_forms_of(query)) and not (
+            _stoks & {"یعنی", "مراد", "آیه", "نهر", "فاطمه",
+                      "جایز", "حرام", "واجب", "مکروه"}):
+        return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
 
@@ -3451,7 +3472,24 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         # a sentence binding اجاره to حرام, not by any اجاره
         # ruling (اجرت شیر دادن headed it, v122)
         if "حرام" in q and has_rare:
-            sc += 6.0 if "حرام" in toks else -3.0
+            # حرام must bind near the rare anchor, not merely
+            # co-occur («اجاره ماهانه اصل وام … حرام» bank
+            # sentence outscored صفوان principle, v123)
+            _words = (s or "").split()
+            _bound = any(
+                "حرام" in w and any(
+                    rf in w2 for w2 in _words[max(0, i - 8):i + 9]
+                    for rf in rare_forms)
+                for i, w in enumerate(_words))
+            sc += 6.0 if _bound else (-3.0 if "حرام" not in toks
+                                       else 0.0)
+        # principle sentence for forbidden-purpose ruling:
+        # یاری ظالم/معاونت گناه + جایز نیست is the citable
+        # head when no sentence binds topic to حرام (v123)
+        if "حرام" in q and toks & {"یاری", "معاونت", "کمک"} \
+                and toks & {"ظالم", "گناه", "حرام"} \
+                and "جایز" in toks:
+            sc += 8.0
         if "کفاره" in q and toks & {"اطعام", "مسکین", "مساکین",
                                      "پوشاندن", "آزاد", "برده"}:
             sc += 4.0
@@ -3500,6 +3538,11 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     if (_head_toks & _neighbour_subj) - set(
             content_tokens(q)):
         sc -= 8.0
+    # neighbour subject beside the ruling word anywhere in
+    # the sentence (bank loan ruling ≠ اجاره ruling, v123)
+    if (toks & _neighbour_subj) - set(content_tokens(q)) \
+            and toks & _RULING_WORDS:
+        sc -= 6.0
     return sc
 
 
@@ -4114,6 +4157,13 @@ _SYNONYMS = {
     "شهادت": ["مسموم", "شهید", "قتل", "به شهادت رساند"],
     "وفات": ["درگذشت", "رحلت", "شهادت"],
     "عدل": ["عدالت", "ظلم", "اختیار"],
+    # معوذتین surahs: their tafsir/refuge material is filed
+    # under معوذتین/اعوذ, never «تفسیر سوره ناس» (0 chunks);
+    # الناس is the everyday word مردم (df 22169), so the
+    # ال-form expansion is pure noise for ناس (v123)
+    "ناس": ["معوذتین", "اعوذ", "وسواس"],
+    "فلق": ["معوذتین", "اعوذ"],
+    "پناه": ["معوذتین", "اعوذ"],
 }
 
 
@@ -4227,8 +4277,21 @@ def _synonym_expansions(query: str) -> list[str]:
         _sn = _surah_m.group(1)
         out += [f"تفسیر سوره {_sn}", f"سوره {_sn} تفسیر",
                 f"تفسير سورة {_sn}"]
-        if not _sn.startswith("ال"):
+        # ال-form only when it is not the everyday word
+        # (الناس = مردم df 22169: 170 noise chunks, v123)
+        if not _sn.startswith("ال") and \
+                _token_df("ال" + _sn) <= _specific_df_cap():
             out += [f"تفسير سورة ال{_sn}", f"ال{_sn} تفسیر"]
+        # named-surah + rarest other anchor pair must survive
+        # the fast cap: «ناس پناه» is the one search reaching
+        # the معوذتین refuge sentence (v123)
+        _pair2 = [t for t in sorted(
+            set(content_tokens(query)), key=lambda t: _token_df(t))
+            if t not in (_sn, "سوره", "تفسیر")
+            and t in _anchor_tokens(query)
+            and _token_df(t) > 0][:1]
+        if _pair2:
+            out.insert(0, f"{_sn} {_pair2[0]}")
         for _syn in _SYNONYMS.get(_sn, []):
             out.append(f"تفسیر {_syn}")
     if ("کفاره" in (query or "") or "كفارة" in (query or "")) and any(
@@ -4254,6 +4317,21 @@ def _synonym_expansions(query: str) -> list[str]:
     # shares only the anchor), while «خرگوش مکروه» tops it.
     # A rare anchor + each ruling word is the deterministic
     # recall path for catalogued rulings (2026-12-28).
+    # ruling for a forbidden purpose («اجاره برای کار حرام»):
+    # no single sentence binds اجاره to حرام in the library;
+    # the citable principle is یاری ظالم/معاونت گناه + صفوان
+    # کرایه narrative, unreachable while کرایه sat 6th past
+    # the fast cap (v123)
+    if "حکم" in (query or "") and any(
+            w in (query or "") for w in ("حرام", "گناه", "معصیت")):
+        _rare0 = _rarest_anchor(query)
+        _prin = ["یاری ظالم جایز نیست", "معاونت گناه جایز نیست",
+                 "کمک حرام جایز نیست"]
+        if _rare0:
+            _prin = [f"{_rare0} جایز نیست"] + _prin + \
+                [x for x in _SYNONYMS.get(_rare0, [])
+                 if " " not in x][:1]
+        out = _prin + out
     if any(w in (query or "") for w in ("حکم", "خوردن")):
         _rare = [t for t in sorted(
             set(content_tokens(query)),
@@ -4324,6 +4402,13 @@ def _anchor_tokens(query: str) -> set:
                     t = _stem
                 break
         out.add(t)
+    # auxiliary-verb fragments split by ZWNJ («می‌بریم» ->
+    # بریم df 364) became the rarest topic anchor and steered
+    # pair searches + supplement to generic sentences
+    # (تفسیر سوره ناس, v123); they are grammar, not topic
+    out -= {"بریم", "کنیم", "دهیم", "شویم", "رویم", "آوریم",
+            "جوییم", "گیریم", "خواهیم", "توانیم", "باشیم",
+            "داریم", "گوییم", "زنیم", "خوریم", "بینیم"}
     return out
 
 def _chunk_anchor_count(ch: Chunk, anchors: set) -> int:
@@ -13022,7 +13107,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 201  # v122 enumeration evidence, direct heads, body prune, poll
+_ANSWER_LOGIC_VERSION = 202  # v123 nas/ejare/kowsar heads, supplement break, wide budget
 
 _CACHE_PURGED = [False]
 
@@ -14922,11 +15007,18 @@ def _prune_secondary(query: str, ans: str) -> str:
         prefix = "بر اساس منابع: " if _pm else ""
         pieces = [p.strip() for p in split_sentences(body)
                   if p.strip()]
-        if len(pieces) < 4:
+        if len(pieces) < 3:
             return ans
         kept = [p for p in pieces
                 if not _secondary_sentence(query, p)]
-        if len(kept) < 3 or len(kept) == len(pieces):
+        if len(kept) == len(pieces):
+            return ans
+        # short bodies: prune when a direct head survives
+        # (3-piece کوثر body kept شارون under <4/<3 guards)
+        if len(kept) < 3 and not (
+                len(kept) >= 2
+                and sum(len(k) for k in kept) >= 80
+                and _direct_head_score(query, kept[0]) > 0):
             return ans
         print(f"prune secondary: {len(pieces)}->{len(kept)}",
               flush=True)
@@ -15102,6 +15194,11 @@ def _missing_facet_terms(query: str, fail: list,
         _rare = _rarest_anchor(query)
         if _rare and _rare not in terms:
             terms.append(_rare)
+        if "حکم" in (query or "") and "حرام" in (query or ""):
+            # supplement must see the forbidden facet, else
+            # any اجاره sentence wins (bank, v123)
+            terms += [t for t in ("حرام", "یاری", "ظالم")
+                      if t not in terms]
         if any(w in (query or "") for w in ("شهادت", "وفات")):
             terms += [t for t in ("مسموم", "قتل", "ضربت")
                       if t not in terms]
@@ -15157,6 +15254,7 @@ def answer_question(query: str, mode: str = "fast",
     _DEADLINE_TLS.start = t0
     _DEADLINE_TLS.end = t0 + max(30.0, float(deadline_s))
     _DEGRADED[0] = False
+    _SUPP_DEBUG[0] = None
     # Current-market-price questions («قیمت طلا امروز چقدر است؟»)
     # are unanswerable from books by construction; topical fiqh
     # sentences about gold/sales once "answered" one on the
@@ -15261,6 +15359,10 @@ def answer_question(query: str, mode: str = "fast",
                                   f"fail={_sfail}", flush=True)
                             result, _stats = _supp, _sstats
                             _score, _fail = _sscore, _sfail
+                        else:
+                            break  # identical retry cannot win
+                    else:
+                        break  # None scan retried 3x (v123)
                 # head-only failure on a long answer: reorder
                 # the head deterministically below instead of a
                 # full extractive rebuild (38-47s rescue_wide
@@ -15356,10 +15458,10 @@ def answer_question(query: str, mode: str = "fast",
                              "method_missing","kafara_missing",
                              "surah_tafsir_missing","time_missing",
                              "no_qualifying_evidence","ruling_missing"}
-                    if _deadline_past(0.32) and not (
+                    if _deadline_past(0.25) and not (
                             set(_fail) & _hard) and len(
                             _clean_answer_text(
-                                result.get("answer") or "")) >= 1800:
+                                result.get("answer") or "")) >= 1200:
                         print("substance: wide skipped soft-fail", flush=True)
                         _wide = None
                     else:
@@ -15556,7 +15658,8 @@ def answer_question(query: str, mode: str = "fast",
                         for f in _fail) \
             and not any(f in _fail for f in (
                 "conditions_missing", "enumeration_missing",
-                "method_missing")) and len(
+                "method_missing", "head_missing",
+                "ruling_missing")) and len(
             result.get("answer") or "") >= 1200 and len(re.findall(
                 r"\[[0-9۰-۹٠-٩]+\]",
                 result.get("answer") or "")) >= 3
