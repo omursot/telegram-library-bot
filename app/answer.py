@@ -3485,6 +3485,13 @@ def _secondary_sentence(query: str, s: str) -> bool:
                 s or "") and any(
             x in (s or "") for x in ("مباحث", "فهرست", "مبحث")):
         return True
+    # bibliography / imprint line («تفسیر سمرقندی … تحقیق دکتر
+    # … دار الفکر بیروت» headed سوره نصر, v155)
+    if sum(1 for x in ("تحقیق", "دار الفکر", "دار النشر",
+                       "بیروت", "چاپ اول", "انتشارات")
+           if x in (s or "")) >= 2 and not (
+            _stoks & {"یعنی", "مراد", "جایز", "حرام", "واجب"}):
+        return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
 
@@ -13274,7 +13281,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 211  # v153 speed: 429 breaker/no sleep-retry, memoised ground/supplement; prayer/catalog/TOC/anecdote heads, surah facet+thin, clause terms
+_ANSWER_LOGIC_VERSION = 212  # v153 speed: 429 breaker/no sleep-retry, memoised ground/supplement; prayer/catalog/TOC/anecdote heads, surah facet+thin, clause terms
 
 _CACHE_PURGED = [False]
 
