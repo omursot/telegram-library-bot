@@ -1,5 +1,6 @@
 import re
 import unicodedata
+from functools import lru_cache
 
 # Persian / Arabic normalization so search works across ي/ی, ك/ک, diacritics, etc.
 _MAP = {
@@ -23,13 +24,21 @@ def normalize(text: str) -> str:
 
 _EDGE_PUNCT = "؟?،؛.:«»()[]{}\"'«»…ـ"
 
-def tokenize(text: str) -> list[str]:
+@lru_cache(maxsize=8192)
+def _tokenize_cached(text: str) -> tuple:
     out = []
     for t in normalize(text).split():
         t = t.strip(_EDGE_PUNCT)
         if len(t) > 1:
             out.append(t)
-    return out
+    return tuple(out)
+
+def tokenize(text: str) -> list[str]:
+    # sentence tokenization repeats across extract/ground/prune
+    # stages of one question (speed, 2026-12-31)
+    if len(text or "") > 4000:
+        return list(_tokenize_cached.__wrapped__(text))
+    return list(_tokenize_cached(text or ""))
 
 # Very small stopword list (fa/ar/en) - keep meaning words for BM25
 STOP = set("""و در به از که این آن را با برای است می شود شده بود خواهد کرد کند کنند

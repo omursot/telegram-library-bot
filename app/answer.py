@@ -3407,6 +3407,14 @@ def _secondary_sentence(query: str, s: str) -> bool:
             _stoks & {"یعنی", "مراد", "آیه", "نهر", "فاطمه",
                       "جایز", "حرام", "واجب", "مکروه"}):
         return True
+    # greetings/closings/letter furniture never answer body
+    # (بادمجان live 2026-12-31: «عزیز من، خداوند تو را زنده
+    # بدارد»، «والسلام علیکم و رحمة الله و برکاته»)
+    if any(x in (s or "") for x in (
+            "والسلام علیکم", "خداوند شما را به هر خیری",
+            "عزیز من، خداوند", "از شما خواهش می‌کنم این سؤال را",
+            "خداوند تو را زنده بدارد")):
+        return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
 
@@ -13187,7 +13195,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 206  # v149 indirect-head penalties, surah meaning facet, thin supplement, rescue timebox
+_ANSWER_LOGIC_VERSION = 207  # v149 indirect-head penalties, surah meaning facet, thin supplement, rescue timebox
 
 _CACHE_PURGED = [False]
 
@@ -14033,6 +14041,11 @@ def _substance_score(query: str, result: dict,
             w in _q for w in ("یعنی", "معنای", "معنی")) and not (
             ans_toks_all & {"یعنی", "مراد", "مقصود", "فاطمه",
                             "خیر", "نسل", "ذریه"}):
+        failures.append("interpretation_thin")
+    # کوثر tafsir in the books is نهر + فاطمه/خیر کثیر; نهر
+    # alone (853 chars, held-out v148/v149) is half the answer
+    if "کوثر" in _q and not (ans_toks_all & {
+            "فاطمه", "خیر", "نسل", "ذریه", "زهرا"}):
         failures.append("interpretation_thin")
     # time facet: a «چه زمانی» clause answered without any time
     # marker has not answered that part (زکات فطره multi-part)
@@ -15144,6 +15157,26 @@ def _prune_secondary(query: str, ans: str) -> str:
             return ans
         kept = [p for p in pieces
                 if not _secondary_sentence(query, p)]
+        # body topic-binding (بادمجان live 2026-12-31: correct
+        # head, then pork/chicken/hemp/khums filler): when the
+        # question has a rare topic anchor and at least two
+        # sentences bind it, sentences carrying no topic form
+        # and no directness are filler, not body. Enumeration
+        # continuations (اول: … دوم: …) stay.
+        _rare_b = _rarest_anchor(query)
+        if _rare_b:
+            _forms_b = {_rare_b} | {x for x in _SYNONYMS.get(_rare_b, []) if ' ' not in x}
+            def _bound(p):
+                _t = set(content_tokens(
+                    re.sub(r"\[[0-9۰-۹٠-٩]+\]", " ", p)))
+                return bool(_t & _forms_b) or _rare_b in p
+            _bound_n = sum(1 for p in kept if _bound(p))
+            if _bound_n >= 2 and _bound_n * 3 <= len(kept):
+                kept = [p for p in kept if _bound(p)
+                        or re.match(
+                            r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
+                            r"هفتم|هشتم|نهم|دهم)\s*[:：]", p)
+                        or _direct_head_score(query, p) > 6]
         if len(kept) == len(pieces):
             return ans
         # v147 collapse guard: pruning after substance checks
@@ -15152,7 +15185,8 @@ def _prune_secondary(query: str, ans: str) -> str:
         # secondary sentences until the body is substantial;
         # a slightly secondary body beats a thin non-answer.
         _orig_len = sum(len(p) for p in pieces)
-        if _orig_len >= 700 and sum(len(k) for k in kept) < 700:
+        if _orig_len >= 700 and sum(len(k) for k in kept) < 700 \
+                and sum(len(k) for k in kept) < 250:
             _dropped = [p for p in pieces if p not in kept]
             _dropped.sort(key=lambda p: -_direct_head_score(query, p))
             for _p in _dropped:
@@ -15445,7 +15479,7 @@ def answer_question(query: str, mode: str = "fast",
                     _pre_c = _clean_answer_text(cached["answer"])
                     _fin_c = _head_direct_first(
                         query, _prune_secondary(query, _pre_c))
-                    if len(_pre_c) >= 700 and len(_fin_c) < 700:
+                    if len(_pre_c) >= 700 and len(_fin_c) < 250:
                         _fin_c = _head_direct_first(query, _pre_c)
                     cached["answer"] = _fin_c
                 _rel_before = [ch.id for ch, _ in
@@ -15784,7 +15818,7 @@ def answer_question(query: str, mode: str = "fast",
             # v147: final reader gate runs after substance
             # rescue; it must never collapse a substantial
             # answer into a thin one (live v146 83-109 chars)
-            if len(_pre_final) >= 700 and len(_final) < 700:
+            if len(_pre_final) >= 700 and len(_final) < 250:
                 _final = _head_direct_first(query, _pre_final)
             result["answer"] = _final
         _trel0 = _time.perf_counter()

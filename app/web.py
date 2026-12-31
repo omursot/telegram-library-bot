@@ -380,9 +380,9 @@ def health():
 # new APK: build it, upload it as a GitHub release asset, then bump
 # these three values in the same commit (see APK_RELEASE.md).
 APP_VERSION = {
-    "versionCode": 5,
-    "versionName": "1.4",
-    "apkUrl": "https://github.com/omursot/telegram-library-bot/releases/download/apk-v1.4/yamani-library.apk",
+    "versionCode": 6,
+    "versionName": "1.5",
+    "apkUrl": "https://github.com/omursot/telegram-library-bot/releases/download/apk-v1.5/yamani-library.apk",
 }
 
 
