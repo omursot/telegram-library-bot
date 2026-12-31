@@ -228,7 +228,7 @@ footer .ornament{margin-bottom:8px}
         <button type="button" class="spd" data-rate="1.5">۱٫۵×</button>
         <button type="button" class="spd" data-rate="2">۲×</button>
       </span>
-      <div class="tts-note" id="ttsNote"></div>
+      <div class="tts-note" id="ttsNote" role="status" aria-live="polite"></div>
     </div>
     <div class="answer" id="answer"></div>
     <div class="sources" id="sourcesBox" style="display:none">
@@ -295,76 +295,163 @@ wireToggle('relatedToggle','related');
 // and no install step is needed. Play / pause-resume / stop,
 // speed 0.5x-2x via playbackRate (immediate), sentence chunks
 // with the next chunk prefetched while one plays.
-let ttsRate=1,ttsChunks=[],ttsIdx=0,ttsState='idle',ttsText='',ttsGen=0;
+let ttsRate=1,ttsChunks=[],ttsIdx=0,ttsState='idle',ttsText='',ttsGen=0,ttsSession=0,ttsLoadedIdx=-1;
 const ttsAudio=new Audio();ttsAudio.preload='auto';
-let ttsUrls={},ttsFetching={};
-function ttsClean(t){return (t||'').replace(/\[[0-9۰-۹]+\]/g,'').replace(/\*\*/g,'')
-  .replace(/^بر اساس منابع\s*[:：]\s*/,'').replace(/\s+/g,' ').trim();}
+try{ttsAudio.preservesPitch=true;ttsAudio.webkitPreservesPitch=true;}catch(e){}
+let ttsUrls={},ttsFetching={},ttsAborts={};
+function ttsClean(t){return (t||'')
+  .replace(/\[([^\]]+)\]\([^)]*\)/g,'$1')            // markdown link -> its text
+  .replace(/https?:\/\/\S+/g,' ')                    // never read a URL aloud
+  .replace(/\[[0-9۰-۹٠-٩\s,،]+\]/g,' ')              // citations [۱] [2,۳]
+  .replace(/^\s*بر اساس منابع\s*[:：]\s*/gm,'')
+  .replace(/^\s{0,3}#{1,6}\s+/gm,'')                 // headings
+  .replace(/^\s*>\s?/gm,'')                          // blockquote
+  .replace(/^\s*[-*•]\s+/gm,'')                      // bullets
+  .replace(/(\*\*|__|`+|~~)/g,'').replace(/[*_#<>]/g,' ')
+  .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu,' ')
+  .replace(/\s+/g,' ').trim();}
+function ttsSplit(text){
+  // sentence chunks packed to <=340 chars (first <=200 so audio
+  // starts sooner); a long sentence is cut at a word boundary,
+  // never mid-word; decimals (1.5 / ۱.۵) are not sentence ends
+  const prot=text.replace(/([0-9۰-۹٠-٩])\.([0-9۰-۹٠-٩])/g,'$1\u0001$2');
+  const sents=(prot.match(/[^.!؟؛\n]+(?:[.!؟؛]+|$)/g)||[prot])
+    .map(c=>c.trim()).filter(Boolean);
+  const out=[];let cur='';
+  const limit=()=>out.length===0?200:340;
+  for(let sent of sents){
+    while(sent.length>limit()){
+      if(cur){out.push(cur);cur='';continue;}
+      let cut=sent.lastIndexOf(' ',limit());
+      if(cut<limit()*0.5)cut=limit();
+      out.push(sent.slice(0,cut).trim());sent=sent.slice(cut).trim();}
+    if(cur&&(cur+' '+sent).length>limit()){out.push(cur);cur=sent;}
+    else cur=cur?cur+' '+sent:sent;}
+  if(cur)out.push(cur);
+  return out.map(c=>c.replace(/\u0001/g,'.')).filter(Boolean);}
 function ttsUI(){
   $('ttsPlay').style.display=ttsState==='idle'?'':'none';
   $('ttsPause').style.display=ttsState==='idle'?'none':'';
   $('ttsStop').style.display=ttsState==='idle'?'none':'';
   $('ttsPause').textContent=ttsState==='paused'?'▶ ادامه':'⏸ توقف موقت';}
-function ttsNote(html){const n=$('ttsNote');n.innerHTML=html||'';n.style.display=html?'block':'none';}
-async function ttsFetch(i){
+function ttsNote(html){const n=$('ttsNote');n.textContent=html||'';n.style.display=html?'block':'none';}
+function ttsApplyRate(){ttsAudio.defaultPlaybackRate=ttsRate;ttsAudio.playbackRate=ttsRate;}
+async function ttsFetch(i,session){
   if(ttsUrls[i])return ttsUrls[i];
   if(ttsFetching[i])return ttsFetching[i];
-  ttsFetching[i]=(async()=>{
-    const r=await fetch('/api/tts',{method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({text:ttsChunks[i]})});
-    if(!r.ok)throw new Error('tts '+r.status);
-    const blob=await r.blob();
-    ttsUrls[i]=URL.createObjectURL(blob);return ttsUrls[i];})();
-  try{return await ttsFetching[i];}
-  finally{delete ttsFetching[i];}}
+  const p=(async()=>{
+    const t0=Date.now();let lastErr=null;
+    for(let attempt=0;attempt<2;attempt++){  // one bounded retry
+      if(session!==ttsSession)throw new Error('stale');
+      const ctl=new AbortController();ttsAborts[i]=ctl;
+      let timedOut=false;
+      const to=setTimeout(()=>{timedOut=true;ctl.abort();},65000);
+      try{
+        const headers={'Content-Type':'application/json'};
+        const code=localStorage.getItem('accessCode');
+        if(code)headers['X-Access-Code']=code;
+        const r=await fetch('/api/tts',{method:'POST',headers,
+          body:JSON.stringify({text:ttsChunks[i]}),signal:ctl.signal});
+        if(!r.ok){
+          let detail='';try{detail=(await r.json()).detail||'';}catch(e){}
+          const err=new Error(/[\u0600-\u06FF]/.test(detail)?detail
+            :'صدا در این لحظه ساخته نشد؛ کمی بعد دوباره «پخش پاسخ» را بزن.');
+          err.status=r.status;
+          err.retryable=[502,503,504].includes(r.status);
+          err.retryAfter=Math.min(6000,((r.headers&&parseInt(r.headers.get('Retry-After')))||0)*1000);
+          throw err;}
+        const blob=await r.blob();
+        if(blob.size<1000||(blob.type&&!blob.type.includes('audio')
+            &&!blob.type.includes('octet'))){
+          const err=new Error('صدا در این لحظه ساخته نشد؛ کمی بعد دوباره «پخش پاسخ» را بزن.');
+          err.retryable=true;throw err;}
+        const url=URL.createObjectURL(blob);
+        // a fetch from a previous answer must never become this
+        // answer's audio (stop/new question while it was in flight)
+        if(session!==ttsSession){URL.revokeObjectURL(url);throw new Error('stale');}
+        ttsUrls[i]=url;return url;
+      }catch(e){
+        lastErr=e;
+        if(session!==ttsSession||e.message==='stale')throw e;
+        const retryable=e.retryable||timedOut||e.name==='TypeError';
+        if(attempt===0&&retryable&&Date.now()-t0<30000){
+          await new Promise(res=>setTimeout(res,Math.max(1500,e.retryAfter||0)));continue;}
+        throw e;
+      }finally{clearTimeout(to);
+        if(ttsAborts[i]===ctl)delete ttsAborts[i];}}
+    throw lastErr;})();
+  ttsFetching[i]=p;
+  try{return await p;}
+  finally{if(ttsFetching[i]===p)delete ttsFetching[i];}}
 async function ttsPlayFrom(i){
-  const gen=++ttsGen;ttsIdx=i;ttsState='playing';ttsUI();ttsNote('');
+  const gen=++ttsGen,session=ttsSession;
+  ttsIdx=i;ttsLoadedIdx=-1;ttsState='loading';ttsUI();
+  ttsNote(ttsUrls[i]?'':'در حال آماده کردن صدا…');
   try{
-    const url=await ttsFetch(i);
-    if(gen!==ttsGen||ttsState!=='playing')return;
-    ttsAudio.src=url;ttsAudio.playbackRate=ttsRate;
-    await ttsAudio.play();
-    if(i+1<ttsChunks.length)ttsFetch(i+1).catch(()=>{}); // prefetch
+    const url=await ttsFetch(i,session);
+    if(gen!==ttsGen||session!==ttsSession)return;
+    if(ttsState!=='loading'&&ttsState!=='paused')return;
+    ttsLoadedIdx=i;
+    if(ttsAudio.src!==url)ttsAudio.src=url;
+    try{ttsAudio.currentTime=0;}catch(e){} // replay starts at the chunk start
+    ttsApplyRate();
+    if(i+1<ttsChunks.length)ttsFetch(i+1,session).catch(()=>{}); // prefetch
+    if(ttsState==='paused'){ttsNote('');ttsUI();return;} // paused while loading
+    ttsState='playing';ttsUI();ttsNote('');
+    try{await ttsAudio.play();}
+    catch(e){ // browser blocked autoplay after the async fetch:
+      if(gen!==ttsGen)return;   // the loaded chunk waits for «ادامه»
+      if(e&&e.name==='NotAllowedError'){ttsState='paused';ttsUI();
+        ttsNote('صدا آماده است؛ برای شنیدن «ادامه» را بزن.');}
+      else{ttsState='idle';ttsLoadedIdx=-1;ttsUI();
+        ttsNote('پخش صدا قطع شد؛ دوباره «پخش پاسخ» را بزن.');}
+      return;}
+    if(gen===ttsGen)ttsApplyRate(); // some browsers reset rate on play
   }catch(e){
-    if(gen!==ttsGen)return;
-    ttsState='idle';ttsUI();
-    ttsNote('صدا در این لحظه ساخته نشد؛ کمی بعد دوباره «پخش پاسخ» را بزن.');}}
+    if(gen!==ttsGen||session!==ttsSession)return;
+    ttsState='idle';ttsLoadedIdx=-1;ttsUI();
+    ttsNote(/[\u0600-\u06FF]/.test(e.message||'')?e.message
+      :'صدا در این لحظه ساخته نشد؛ کمی بعد دوباره «پخش پاسخ» را بزن.');}}
 ttsAudio.onended=()=>{
   if(ttsState!=='playing')return;
   if(ttsIdx+1<ttsChunks.length)ttsPlayFrom(ttsIdx+1);
-  else{ttsState='idle';ttsIdx=0;ttsUI();}};
+  else{ttsState='idle';ttsIdx=0;ttsLoadedIdx=-1;ttsUI();ttsNote('');}};
 ttsAudio.onerror=()=>{
-  if(ttsState!=='playing')return;
-  ttsState='idle';ttsUI();
+  if(ttsState!=='playing'&&ttsState!=='loading')return;
+  if(ttsLoadedIdx!==ttsIdx)return;
+  ttsState='idle';ttsLoadedIdx=-1;ttsUI();
   ttsNote('پخش صدا قطع شد؛ دوباره «پخش پاسخ» را بزن.');};
-function ttsStopAll(){ttsGen++;ttsAudio.pause();
-  try{ttsAudio.removeAttribute('src');ttsAudio.load();}catch(e){}
-  ttsState='idle';ttsIdx=0;ttsUI();}
+function ttsStopAll(){ttsGen++;ttsSession++;
+  Object.values(ttsAborts).forEach(c=>{try{c.abort();}catch(e){}});
+  ttsAborts={};ttsFetching={};
+  ttsAudio.pause(); // keep src: clearing it fires a stale error event
+  ttsState='idle';ttsIdx=0;ttsLoadedIdx=-1;ttsUI();ttsNote('');}
 function ttsSetRate(r){ttsRate=r;
   document.querySelectorAll('.tts .spd').forEach(b=>b.classList.toggle('on',parseFloat(b.dataset.rate)===r));
-  ttsAudio.playbackRate=r;} // immediate, mid-sentence too
-function ttsShow(text){ttsStopAll();ttsText=ttsClean(text);
+  ttsApplyRate();} // immediate, mid-sentence and while paused too
+function ttsShow(text){ttsStopAll();
   Object.values(ttsUrls).forEach(u=>{try{URL.revokeObjectURL(u);}catch(e){}});
-  ttsUrls={};ttsFetching={};ttsNote('');
+  ttsUrls={};ttsChunks=[];ttsText=ttsClean(text);ttsNote('');
   $('ttsBox').style.display=ttsText?'flex':'none';}
 document.querySelectorAll('.tts .spd').forEach(b=>b.onclick=()=>ttsSetRate(parseFloat(b.dataset.rate)));
 $('ttsPlay').onclick=()=>{
   if(!ttsText)return;
-  ttsChunks=(ttsText.match(/[^.!؟؛\n]+[.!؟؛]?/g)||[ttsText])
-    .map(c=>c.trim()).filter(Boolean);
-  const merged=[];for(const c of ttsChunks){
-    if(merged.length&&merged[merged.length-1].length<80)merged[merged.length-1]+=' '+c;
-    else merged.push(c);}
-  // cap chunk size so first audio starts fast
-  ttsChunks=[];for(const c of merged){
-    if(c.length<=420)ttsChunks.push(c);
-    else for(let k=0;k<c.length;k+=420)ttsChunks.push(c.slice(k,k+420));}
-  ttsPlayFrom(0);};
+  ttsChunks=ttsSplit(ttsText);
+  if(ttsChunks.length)ttsPlayFrom(0);};
 $('ttsPause').onclick=()=>{
   if(ttsState==='playing'){ttsAudio.pause();ttsState='paused';ttsUI();}
-  else if(ttsState==='paused'){ttsState='playing';ttsUI();
-    ttsAudio.playbackRate=ttsRate;ttsAudio.play().catch(()=>{});}};
+  else if(ttsState==='loading'){ttsState='paused';ttsUI();} // loads, waits
+  else if(ttsState==='paused'){
+    if(ttsLoadedIdx===ttsIdx&&ttsAudio.src){
+      ttsState='playing';ttsUI();ttsNote('');ttsApplyRate();
+      ttsAudio.play().then(()=>ttsApplyRate()).catch(e=>{
+        if(e&&e.name==='NotAllowedError'){ttsState='paused';ttsUI();
+          ttsNote('صدا آماده است؛ برای شنیدن «ادامه» را بزن.');}
+        else{ttsState='idle';ttsLoadedIdx=-1;ttsUI();
+          ttsNote('پخش صدا قطع شد؛ دوباره «پخش پاسخ» را بزن.');}});
+      if(ttsIdx+1<ttsChunks.length)
+        ttsFetch(ttsIdx+1,ttsSession).catch(()=>{});
+    }else ttsPlayFrom(ttsIdx);}};
 $('ttsStop').onclick=()=>ttsStopAll();
 
 function renderAnswer(text){
@@ -456,6 +543,7 @@ async function ask(){
   const q=$('q').value.trim();
   if(q.length<3){$('q').focus();return;}
   $('askBtn').disabled=true;
+  ttsStopAll();
   $('result').style.display='none';
   $('status').style.display='flex';
   const t0=Date.now();
@@ -512,6 +600,7 @@ async function ask(){
       if(Date.now()-t0>420000)throw new Error('پاسخ خیلی طول کشید؛ دوباره تلاش کن.');
     }
   }catch(e){
+    ttsShow('');
     $('modeBadge').textContent='خطا';
     $('answer').innerHTML='<span class="err">'+esc(e.message)+'</span>';
     $('sourcesBox').style.display='none';

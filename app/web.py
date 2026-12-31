@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -24,6 +25,7 @@ from pydantic import BaseModel
 from .answer import (NOT_FOUND, _chunk_lang, _cite_label, _evidence_quote,
                      _release_memory, answer_question, display_clean,
                      full_text_page, merged_passage, qa_prefix,
+                     _with_qa_prefix,
                      translate_full_text_page, translate_passages)
 from .store import (create_job, get_chunk, get_job, get_web_result,
                     job_finish, job_start, log_qa, put_web_result,
@@ -163,9 +165,7 @@ def _run_job(job_id: str, question: str, mode: str):
             # Q&A unit, the displayed quote carries the full
             # question first, never the answer alone
             try:
-                _qa_q = qa_prefix(ch)
-                if _qa_q and _qa_q[:60] not in _quote:
-                    _quote = _qa_q + " " + _quote
+                _quote = _with_qa_prefix(_quote, ch)
                 # Q&A both ways (Reza 2026-12-29 + daily
                 # 2026-12-31 نماز قضا source was question-only):
                 # a quote carrying only the book question must
@@ -395,24 +395,199 @@ class TtsIn(BaseModel):
     text: str
 
 
+# TTS robustness (2026-12-31 night): the synthesis itself lives
+# in app/tts.py (fa-IR voice, hash cache in /tmp); this layer
+# bounds abuse and races around it — per-IP rate, input size
+# (never silently truncate a long text mid-sentence), a
+# singleflight lock per cleaned text (identical concurrent
+# requests share one synthesis instead of racing the same
+# cache tmp file / duplicating the external call), MP3
+# validation with corrupt-cache eviction, one fast-failure
+# retry, and a byte cap on the /tmp cache.
+_tts_by_ip: dict[str, deque] = defaultdict(deque)
+_TTS_RATE_MAX = 240          # chunks per IP per hour
+_TTS_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_tts_locks: dict[str, list] = {}
+_tts_locks_guard = threading.Lock()
+_tts_pruned_at = 0.0
+
+
+def _tts_rate_ok(ip: str) -> bool:
+    now = time.time()
+    q = _tts_by_ip[ip]
+    while q and now - q[0] > _RATE_WINDOW:
+        q.popleft()
+    if len(q) >= _TTS_RATE_MAX:
+        return False
+    q.append(now)
+    if len(_tts_by_ip) > 10000:  # bound the IP table itself
+        for old_ip in [k for k, v in _tts_by_ip.items()
+                       if not v or now - v[-1] > _RATE_WINDOW]:
+            _tts_by_ip.pop(old_ip, None)
+    return True
+
+
+@contextmanager
+def _tts_singleflight(key: str):
+    with _tts_locks_guard:
+        ent = _tts_locks.get(key)
+        if ent is None:
+            ent = _tts_locks[key] = [threading.Lock(), 0]
+        ent[1] += 1
+    if not ent[0].acquire(timeout=70):
+        with _tts_locks_guard:
+            ent[1] -= 1
+            if ent[1] <= 0:
+                _tts_locks.pop(key, None)
+        raise RuntimeError("tts busy")
+    try:
+        yield
+    finally:
+        ent[0].release()
+        with _tts_locks_guard:
+            ent[1] -= 1
+            if ent[1] <= 0:
+                _tts_locks.pop(key, None)
+
+
+def _tts_valid_mp3(data: bytes) -> bool:
+    return len(data) > 1000 and (
+        data[:3] == b"ID3"
+        or (data[0] == 0xFF and data[1] & 0xE0 == 0xE0))
+
+
+def _tts_cache_path(cleaned: str) -> str:
+    from .tts import VOICE, _CACHE_DIR
+    key = hashlib.sha256((VOICE + "|" + cleaned).encode()).hexdigest()
+    return os.path.join(_CACHE_DIR, key + ".mp3")
+
+
+def _tts_prune_cache():
+    """Byte cap on the hash cache (tts.py caps file count only)
+    plus stale .tmp cleanup; throttled, best-effort, and never
+    deletes a file touched in the last two minutes (it may be
+    the one just synthesized / being read)."""
+    global _tts_pruned_at
+    now = time.time()
+    if now - _tts_pruned_at < 30:
+        return
+    _tts_pruned_at = now
+    try:
+        from .tts import _CACHE_DIR
+        entries = []
+        total = 0
+        for name in os.listdir(_CACHE_DIR):
+            path = os.path.join(_CACHE_DIR, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if name.endswith(".tmp"):
+                if now - st.st_mtime > 3600:
+                    os.remove(path)
+                continue
+            if name.endswith(".mp3"):
+                entries.append((st.st_mtime, st.st_size, path))
+                total += st.st_size
+        entries.sort()
+        for mtime, size, path in entries:
+            if total <= _TTS_CACHE_MAX_BYTES:
+                break
+            if now - mtime < 120:
+                continue
+            try:
+                os.remove(path)
+                total -= size
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
 @app.post("/api/tts")
-def tts(body: TtsIn):
+def tts(body: TtsIn, request: Request,
+        x_access_code: str = Header(default="")):
     """Persian read-aloud audio synthesized on the server
     (voice embedded in the software; no phone voice/install
-    needed — Reza, 2026-12-31 night)."""
+    needed — Reza, 2026-12-31 night). On any failure the
+    answer is an honest Persian message, never a fallback
+    voice in another language."""
     from fastapi.responses import Response as _Resp
-    from .tts import synthesize
+    from .tts import clean_tts_text, synthesize
+    code = os.getenv("APP_ACCESS_CODE", "")
+    if code and x_access_code != code:
+        raise HTTPException(status_code=401,
+                            detail="کد دسترسی لازم است.")
+    raw = body.text or ""
+    if len(raw) > 2000:
+        raise HTTPException(
+            status_code=400,
+            detail="متن برای خواندن طولانی است.")
+    cleaned = clean_tts_text(raw)
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="متنی نیست.")
+    if len(cleaned) >= 800:
+        # clean_tts_text truncates at 800 mid-sentence, so a
+        # cleaned text at the cap may already be cut; the UI
+        # sends <=340-char sentence chunks, so refuse instead
+        # of reading a silently truncated text
+        raise HTTPException(
+            status_code=400,
+            detail="متن برای خواندن طولانی است.")
+    if not _tts_rate_ok(_client_ip(request)):
+        raise HTTPException(
+            status_code=429,
+            detail="درخواست صدا زیاد شده؛ کمی بعد دوباره تلاش کن.",
+            headers={"Retry-After": "60"})
+    key = hashlib.sha256(cleaned.encode()).hexdigest()
+    data = b""
     try:
-        data = synthesize(body.text or "")
-    except Exception as e:
-        print(f"tts failed: {e}", flush=True)
+        with _tts_singleflight(key):
+            for attempt in range(2):
+                t0 = time.time()
+                try:
+                    data = synthesize(cleaned)
+                except Exception as e:
+                    if str(e) == "tts busy":
+                        raise HTTPException(
+                            status_code=503,
+                            detail="صدا الان شلوغ است؛ چند لحظه بعد دوباره «پخش پاسخ» را بزن.",
+                            headers={"Retry-After": "5"})
+                    # one retry, only for a fast failure (a slow
+                    # one already burned the 30s synth timeout;
+                    # the UI may retry and hit the cache)
+                    if attempt == 0 and time.time() - t0 < 8:
+                        print(f"tts retry after: {e}", flush=True)
+                        time.sleep(0.8)
+                        continue
+                    print(f"tts failed: {e}", flush=True)
+                    raise HTTPException(
+                        status_code=503,
+                        detail="صدا در این لحظه ساخته نشد؛ کمی بعد دوباره «پخش پاسخ» را بزن.")
+                if _tts_valid_mp3(data):
+                    break
+                # empty/corrupt audio (e.g. a damaged cache
+                # file): evict it and synthesize once more
+                print("tts invalid audio, evicting cache entry",
+                      flush=True)
+                try:
+                    os.remove(_tts_cache_path(cleaned))
+                except Exception:
+                    pass
+                data = b""
+                if attempt == 1:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="صدا در این لحظه ساخته نشد؛ کمی بعد دوباره «پخش پاسخ» را بزن.")
+    except RuntimeError:
         raise HTTPException(
             status_code=503,
-            detail="صدا در این لحظه ساخته نشد؛ کمی بعد دوباره تلاش کن.")
-    if not data:
-        raise HTTPException(status_code=400, detail="متنی نیست.")
+            detail="صدا الان شلوغ است؛ چند لحظه بعد دوباره «پخش پاسخ» را بزن.",
+            headers={"Retry-After": "5"})
+    _tts_prune_cache()
     return _Resp(content=data, media_type="audio/mpeg",
-                 headers={"Cache-Control": "public, max-age=86400"})
+                 headers={"Cache-Control": "private, max-age=86400",
+                          "ETag": '"' + key[:32] + '"'})
 
 
 @app.post("/api/ask")
