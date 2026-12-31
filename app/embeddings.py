@@ -635,8 +635,13 @@ def sentence_scores(query: str, sentences: list[str]) -> list[float]:
                 if k not in _SENT_VEC_CACHE]
         if miss:
             fresh = embed_texts([sentences[i] for i in miss])
-            if len(_SENT_VEC_CACHE) > 1024:
-                _SENT_VEC_CACHE.clear()
+            if len(_SENT_VEC_CACHE) > 4096:
+                # evict oldest half, never clear-all: one question
+                # scores >1024 sentences and clear-all thrashed the
+                # cache, re-embedding the same sentences in every
+                # rescue stage (v153 speed)
+                for _k in list(_SENT_VEC_CACHE)[:2048]:
+                    del _SENT_VEC_CACHE[_k]
             for i, v in zip(miss, fresh):
                 _SENT_VEC_CACHE[keys[i]] = v
         vecs = [_SENT_VEC_CACHE[k] for k in keys]

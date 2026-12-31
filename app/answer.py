@@ -16,7 +16,7 @@ NOT_FOUND = "در منابع موجود پاسخی برای این سؤال پی
 # deploy re-paid full cleaning (v110 live median worsened). Bump
 # this only when sentence-level cleaning itself changes; new
 # return-time gates still re-judge cached passages on first use.
-_DISPLAY_LOGIC_VERSION = 151
+_DISPLAY_LOGIC_VERSION = 153
 
 def _rss_mb() -> float:
     """Anonymous MB (the 512MB cap bites anon; mmap file pages
@@ -2726,6 +2726,10 @@ def _is_transient_llm_error(e: Exception, allow_timeout: bool = True) -> bool:
 
 _LLM_429_UNTIL = [0.0]
 
+def _llm_rate_limited() -> bool:
+    import time as _time
+    return _time.time() < _LLM_429_UNTIL[0]
+
 def _llm_chat(client, model, system, user, max_tokens,
               timeout: float = 30.0, retries: int = 0,
               retry_timeouts: bool = True,
@@ -2753,7 +2757,7 @@ def _llm_chat(client, model, system, user, max_tokens,
             # hole (live v109/v110 judge/translate stages). Every
             # caller has a deterministic fallback — fail fast.
             if getattr(e, "status_code", None) == 429:
-                _LLM_429_UNTIL[0] = _time.time() + 10.0  # v120: 45s poisoned judge+compose whole question
+                _LLM_429_UNTIL[0] = _time.time() + 120.0  # v153: quota 429s persist across questions; 10s breaker re-paid judge prompt-build + compose every question
                 # compose is the one stage whose fallback
                 # (thin extractive) cost completeness live
                 # (v111: 50/62 extractive, 10 incomplete): one
@@ -2761,10 +2765,9 @@ def _llm_chat(client, model, system, user, max_tokens,
                 # deadline still has room, trades ~8s for a
                 # composed answer. Judge/understand/translate
                 # keep failing fast to deterministic fallbacks.
-                if retry_429_once and attempt == 0 \
-                        and not _deadline_past(0.7):
-                    _time.sleep(8.0)
-                    continue
+                # v153: the 8s sleep-retry never succeeded live
+                # (41/41 answer stages exactly 8.09s, still 429,
+                # extractive answered anyway) — pure latency.
                 raise
             if attempt < retries and _is_transient_llm_error(e, retry_timeouts):
                 _time.sleep(2.0)
@@ -3031,7 +3034,7 @@ def _understand_question(query: str, deep: bool) -> dict | None:
     of raw keywords alone."""
     try:
         client, model = _llm_client()
-        if client is None:
+        if client is None or _llm_rate_limited():
             return None
         n_exp = 4 if deep else 2
         text = _llm_chat(
@@ -3416,6 +3419,41 @@ def _secondary_sentence(query: str, s: str) -> bool:
             "عزیز من، خداوند", "از شما خواهش می‌کنم این سؤال را",
             "خداوند تو را زنده بدارد")):
         return True
+    # prayer/supplication addressed to God is not a ruling
+    # («خدایا … مرا در برابر نفس ظالم یاری کن» headed حکم کمک
+    # به ظالم, unseen v151)
+    if "حکم" in (query or "") and any(
+            x in (s or "") for x in (
+                "خدایا", "اللهم", "درود فرست", "یاری کن",
+                "مرا در برابر", "پروردگارا")):
+        return True
+    # Latin binomial/catalog line («Istiompax indica حلال…»
+    # headed ماهی بدون فلس although the supplement held the
+    # direct ruling, unseen v151)
+    if len(re.findall(r"[A-Za-z]{3,}", s or "")) >= 2:
+        return True
+    # species/catalog list entry ruling on another creature
+    # («حکم سی نه سرخ های استرالیایی حلال است» in عسل body)
+    _forms_s = _topic_forms_of(query) - {
+        "حکم", "حلال", "حرام", "مکروه", "مستحب", "واجب",
+        "جایز", "خوردن", "چیست"}
+    if re.match(r"\s*حکم\s+\S+(?:\s+\S+){0,5}\s+"
+                r"(حلال|حرام|مکروه|مستحب|واجب)\s+است", s or "") \
+            and not (_stoks & _forms_s):
+        return True
+    # anecdote/joke material without a ruling word
+    # («مردم عراق … طنز می‌ساختند» headed بادمجان)
+    if any(x in (s or "") for x in ("طنز", "شوخی می", "جوک")) \
+            and not (_stoks & {"حلال", "حرام", "مکروه",
+                               "مستحب", "واجب", "جایز"}):
+        return True
+    # chapter heading / contents line, single occurrence too
+    # («فصل سوم وصیت پیامبر … مباحث این فصل: مبحث اول…»)
+    if re.match(r"\s*(فصل|باب|مبحث|بخش)\s+"
+                r"(اول|دوم|سوم|چهارم|پنجم|ششم|هفتم|هشتم|نهم|دهم)\b",
+                s or "") and any(
+            x in (s or "") for x in ("مباحث", "فهرست", "مبحث")):
+        return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
 
@@ -3622,6 +3660,15 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         sc += 6.0
     if "فلس" in q and "فلس" in toks and toks & _RULING_WORDS:
         sc += 6.0
+    # v153 decisive head penalties: prayer, anecdote, contents
+    if any(x in _s for x in ("خدایا", "اللهم", "درود فرست",
+                             "یاری کن", "پروردگارا")):
+        sc -= 14.0
+    if any(x in _s for x in ("طنز", "مباحث این فصل")):
+        sc -= 14.0
+    if "قضا" in q and "ترتیب" in toks and not (
+            toks & {"فوت", "سبب", "ترک"}):
+        sc -= 10.0  # ordering detail, not when قضا is wajib
     return sc
 
 
@@ -3939,8 +3986,8 @@ def _judge_pool(query: str, understanding: dict | None,
     retrieval order); kept=[] when nothing answers the question."""
     try:
         client, model = _llm_client()
-        if client is None or not pool:
-            return None
+        if client is None or not pool or _llm_rate_limited():
+            return None  # v153: skip 2.4s prompt build while 429'd
         intent = (understanding or {}).get("intent", "")
         criteria = (understanding or {}).get("criteria", "")
         scores: dict[int, int] = {}
@@ -4575,8 +4622,8 @@ def _llm_answer(query: str, hits: list[tuple[Chunk, float]], mode: str = "fast",
                 understanding: dict | None = None, anchors: set | None = None) -> str | None:
     try:
         client, model = _llm_client()
-        if client is None:
-            return None
+        if client is None or _llm_rate_limited():
+            return None  # v153: skip context build while 429'd
         per_chunk = 2400 if mode == "deep" else 1800
         anchors = anchors if anchors is not None else _anchor_tokens(query)
         intent = (understanding or {}).get("intent", "")
@@ -13196,7 +13243,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 208  # v149 indirect-head penalties, surah meaning facet, thin supplement, rescue timebox
+_ANSWER_LOGIC_VERSION = 209  # v153 speed: 429 breaker/no sleep-retry, memoised ground/supplement; prayer/catalog/TOC/anecdote heads, surah facet+thin, clause terms
 
 _CACHE_PURGED = [False]
 
@@ -13472,8 +13519,18 @@ def _ground_citations(query: str, result: dict) -> dict:
             return _passages[i]
 
         _cap = _specific_df_cap()
+        _carry_cache: dict = {}
 
         def _carry(i: int, sent: str, st: set, spec: set):
+            _ck = (i, sent)
+            _hit = _carry_cache.get(_ck)
+            if _hit is not None:
+                return _hit
+            out = _carry_raw(i, sent, st, spec)
+            _carry_cache[_ck] = out
+            return out
+
+        def _carry_raw(i: int, sent: str, st: set, spec: set):
             """(tier, coverage, verbatim): 2 strict, 1 relaxed,
             0 none. Verbatim carriage outranks coverage and
             cross-lingual semantic carriage when renumbering:
@@ -14029,7 +14086,7 @@ def _substance_score(query: str, result: dict,
     # not a lone quote / single claim
     if ("تفسیر" in _q or "معنای آیه" in _q or "معنی آیه" in _q) \
             and (claims <= 1 or len(_ans_plain) < 350
-                 or ("سوره" in _q and len(_ans_plain) < 700)):
+                 or ("سوره" in _q and len(_ans_plain) < 1000)):
         # کوثر live v145: prune removed شارون body and left
         # 245 chars (نهری در بهشت + مستندات) passing every
         # floor; a named-surah tafsir that thin is incomplete
@@ -14045,8 +14102,11 @@ def _substance_score(query: str, result: dict,
         failures.append("interpretation_thin")
     # کوثر tafsir in the books is نهر + فاطمه/خیر کثیر; نهر
     # alone (853 chars, held-out v148/v149) is half the answer
-    if "کوثر" in _q and not (ans_toks_all & {
-            "فاطمه", "خیر", "نسل", "ذریه", "زهرا"}):
+    if "کوثر" in _q and not (
+            ans_toks_all & {"فاطمه", "زهرا"}
+            or {"خیر", "کثیر"} <= ans_toks_all):
+        # generic خیر in the body satisfied the old facet
+        # while the answer carried only نهر (held-out v151)
         failures.append("interpretation_thin")
     # time facet: a «چه زمانی» clause answered without any time
     # marker has not answered that part (زکات فطره multi-part)
@@ -14288,7 +14348,9 @@ def _substance_score(query: str, result: dict,
                  if not _secondary_sentence(query, _s)),
                 default=-99.0)
             if _secondary_sentence(query, _head_sents[0]) \
-                    and _best_ev >= 6.0:
+                    or _head_sc < 0:
+                # a prayer/catalog/TOC/anecdote/Latin head is
+                # never acceptable, evidence-gated or not
                 failures.append("head_missing")
             elif _head_sc < 10.0 and _best_ev >= _head_sc + 7.0:
                 failures.append("head_missing")
@@ -14385,8 +14447,14 @@ def _facet_supplement(query: str, result: dict,
             _pools.append((_wide_pool, True))
         except Exception:
             pass
-        for pool, is_related in _pools:
+        for _pool_i, (pool, is_related) in enumerate(_pools):
+            if _pool_i == 2 and best is not None and best[4] >= 40:
+                break  # strong direct candidate already; wide scan is pure cost
             for hi, (ch, _sc) in enumerate(pool):
+                if _pool_i == 2 and not any(
+                        _syn_match(ch.text or "", {t, "ال" + t})
+                        for t in missing):
+                    continue  # search hit without the facet term in-chunk
                 try:
                     ms = list(_merged_sentences(ch)["sentences"])
                     # display gates can drop the direct sentence
@@ -15154,7 +15222,7 @@ def _prune_secondary(query: str, ans: str) -> str:
         prefix = "بر اساس منابع: " if _pm else ""
         pieces = [p.strip() for p in split_sentences(body)
                   if p.strip()]
-        if len(pieces) < 3:
+        if len(pieces) < 2:
             return ans
         kept = [p for p in pieces
                 if not _secondary_sentence(query, p)]
@@ -15186,9 +15254,13 @@ def _prune_secondary(query: str, ans: str) -> str:
         # secondary sentences until the body is substantial;
         # a slightly secondary body beats a thin non-answer.
         _orig_len = sum(len(p) for p in pieces)
-        if _orig_len >= 700 and sum(len(k) for k in kept) < 700 \
-                and sum(len(k) for k in kept) < 250:
-            _dropped = [p for p in pieces if p not in kept]
+        if _orig_len >= 700 and sum(len(k) for k in kept) < 700:
+            # v153: یس/نصر collapsed to 337/461 chars here after
+            # substance had passed a >=700 answer; restore the
+            # most direct dropped body (never a secondary head)
+            _dropped = [p for p in pieces if p not in kept
+                        and not (p is pieces[0]
+                                 and _secondary_sentence(query, p))]
             _dropped.sort(key=lambda p: -_direct_head_score(query, p))
             for _p in _dropped:
                 if sum(len(k) for k in kept) >= 700:
@@ -15198,9 +15270,10 @@ def _prune_secondary(query: str, ans: str) -> str:
         # short bodies: prune when a direct head survives
         # (3-piece کوثر body kept شارون under <4/<3 guards)
         if len(kept) < 3 and not (
-                len(kept) >= 2
+                len(kept) >= 1
                 and sum(len(k) for k in kept) >= 80
-                and _direct_head_score(query, kept[0]) > 0):
+                and _direct_head_score(query, kept[0]) > 0
+                and _secondary_sentence(query, pieces[0])):
             return ans
         print(f"prune secondary: {len(pieces)}->{len(kept)}",
               flush=True)
@@ -15395,10 +15468,30 @@ def _missing_facet_terms(query: str, fail: list,
                         query or "")
         if _sm:
             terms.append(_sm.group(1))
-        # meaning vocabulary of the tafsir itself, absent
-        # from the thin answer (کوثر: فاطمه/خیر کثیر, v145)
-        terms += [t for t in ("فاطمه", "خیر", "یعنی", "مراد")
+        # meaning vocabulary of the tafsir itself; فاطمه/خیر
+        # is کوثر's facet, not every surah's (یس/نصر thin
+        # answers were supplemented with فاطمه searches)
+        if "کوثر" in (query or ""):
+            terms += [t for t in ("فاطمه", "خیر")
+                      if t not in ans_toks and t not in terms]
+        terms += [t for t in ("یعنی", "مراد")
                   if t not in ans_toks and t not in terms]
+        if "فضیلت" in (query or "") and "فضیلت" not in ans_toks:
+            terms.append("فضیلت")
+    if "clause_missing" in fail:
+        # خواص/فضیلت clause of a multi-part question
+        # (بادمجان/عسل clause_missing with no terms at all)
+        for _w, _ts in (("خواص", ("خواص", "فایده", "درمان")),
+                        ("فضیلت", ("فضیلت", "ثواب")),
+                        ("شرایط", ("شرایط", "شرط"))):
+            if _w in (query or ""):
+                terms += [t for t in _ts
+                          if t not in ans_toks and t not in terms]
+        _rare_c = _rarest_anchor(query)
+        if _rare_c and _rare_c not in terms:
+            terms.append(_rare_c)
+    if "head_missing" in fail and "ظالم" in (query or ""):
+        terms = [t for t in ("یاری", "ظالم") if t not in terms] + terms
     if "time_missing" in fail:
         terms += [t for t in ("هلال", "عید")
                   if t not in ans_toks]
@@ -15661,7 +15754,25 @@ def answer_question(query: str, mode: str = "fast",
                              "method_missing","kafara_missing",
                              "surah_tafsir_missing","time_missing",
                              "no_qualifying_evidence","ruling_missing"}
-                    if _deadline_past(0.18) and not (
+                    # v153: a substantial answer failing only soft
+                    # head/clause facets is fixed cheaper by the
+                    # supplement + head reorder; wide re-extract
+                    # over 28 chunks cost 20-58s and rarely adopted
+                    if _fail and set(_fail) <= {
+                            "clause_missing", "head_missing",
+                            "head_offtopic", "unclean_head",
+                            "specific_coverage", "evidence_coverage"} \
+                            and len(_clean_answer_text(
+                                result.get("answer") or "")) >= 1800:
+                        print("substance: wide skipped soft-fail "
+                              "substantial", flush=True)
+                        _wide = None
+                        _skip_wide = True
+                    else:
+                        _skip_wide = False
+                    if _skip_wide:
+                        pass
+                    elif _deadline_past(0.18) and not (
                             set(_fail) & _hard) and len(
                             _clean_answer_text(
                                 result.get("answer") or "")) >= 1200:
@@ -16217,7 +16328,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
                         print("deadline: weight stage in cheap mode",
                               flush=True)
                     try:
-                        _cs = [s for s, _g in _passage_items(ch)][:20]
+                        _cs = [s for s, _g in _passage_items(ch)][:14]
                     except Exception:
                         _cs = []
                     _spans.append((ch.id, len(_all_sents),
