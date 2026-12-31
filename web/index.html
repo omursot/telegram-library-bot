@@ -384,12 +384,14 @@ async function ask(){
     if(!r.ok)throw new Error(j.detail||'خطا پیش آمد.');
     let pollFails=0;
     while(true){
-      await new Promise(res=>setTimeout(res,2500+Math.min(pollFails,6)*1000));
+      /* long-poll: server holds up to 12s, so far fewer edge
+         requests than polling every 2.5s (v122) */
+      await new Promise(res=>setTimeout(res,pollFails?2500+Math.min(pollFails,6)*1000:300));
       let jj;
       try{
         const ctl=new AbortController();
-        const to=setTimeout(()=>ctl.abort(),15000);
-        const jr=await fetch('/api/job/'+j.job_id,{signal:ctl.signal});
+        const to=setTimeout(()=>ctl.abort(),20000);
+        const jr=await fetch('/api/job/'+j.job_id+'?wait=12',{signal:ctl.signal});
         clearTimeout(to);
         jj=await jr.json();pollFails=0;
       }catch(e){

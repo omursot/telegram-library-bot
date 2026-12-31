@@ -47,15 +47,24 @@ _executor = ThreadPoolExecutor(max_workers=1)
 # connection + SELECT + JSON encode + gzip per poll, competing
 # for the GIL with the heavy job (195 poll disconnects in one
 # morning, 2026-12-30). Poll now returns prebuilt bytes.
-_JOB_REGISTRY: dict[str, tuple[float, bytes]] = {}
+# v122: the done payload is also pre-gzipped once here —
+# GZipMiddleware was recompressing 40-80KB on the event loop
+# for every poll of a finished job, and clients polling every
+# 2.5s multiplied edge requests (hundreds of disconnects and
+# wall-clock gaps up to 160s over answer time, live v142).
+_JOB_REGISTRY: dict[str, tuple[float, bytes, bytes | None]] = {}
 
 def _registry_put(job_id: str, payload: dict):
     try:
         raw = _json.dumps(payload, ensure_ascii=False).encode()
+        gz = None
+        if len(raw) >= 1024:
+            import gzip as _gz
+            gz = _gz.compress(raw, compresslevel=6)
         if len(_JOB_REGISTRY) > 200:
             for k in list(_JOB_REGISTRY)[:100]:
                 _JOB_REGISTRY.pop(k, None)
-        _JOB_REGISTRY[job_id] = (time.time(), raw)
+        _JOB_REGISTRY[job_id] = (time.time(), raw, gz)
     except Exception:
         pass
 _hits_by_ip: dict[str, deque] = defaultdict(deque)
@@ -399,10 +408,32 @@ def ask(payload: AskIn, request: Request, x_access_code: str = Header(default=""
 
 
 @app.get("/api/job/{job_id}")
-async def job(job_id: str):
+async def job(job_id: str, request: Request, wait: float = 0.0):
     from fastapi.responses import Response as _Resp
+    # long-poll (v122): hold a running job's poll server-side
+    # up to `wait` seconds (capped 20) instead of the client
+    # re-asking every 2.5s through the edge; the wait is an
+    # asyncio sleep, costing no thread or GIL while the heavy
+    # job runs. Old clients without `wait` behave as before.
+    if wait and wait > 0:
+        import asyncio as _aio
+        _deadline = time.time() + min(float(wait), 20.0)
+        while time.time() < _deadline:
+            ent = _JOB_REGISTRY.get(job_id)
+            if ent is None or b'"running"' not in ent[1][:80] \
+                    and b'"queued"' not in ent[1][:80]:
+                break
+            await _aio.sleep(0.25)
     ent = _JOB_REGISTRY.get(job_id)
     if ent is not None:
+        _accepts_gz = "gzip" in request.headers.get(
+            "accept-encoding", "")
+        if ent[2] is not None and _accepts_gz:
+            return _Resp(
+                content=ent[2], media_type="application/json",
+                headers={"Cache-Control": "no-store",
+                         "Content-Encoding": "gzip",
+                         "Vary": "Accept-Encoding"})
         return _Resp(content=ent[1], media_type="application/json",
                      headers={"Cache-Control": "no-store"})
     # registry miss (post-restart): DB fallback, then populate
