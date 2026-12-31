@@ -16,7 +16,7 @@ NOT_FOUND = "در منابع موجود پاسخی برای این سؤال پی
 # deploy re-paid full cleaning (v110 live median worsened). Bump
 # this only when sentence-level cleaning itself changes; new
 # return-time gates still re-judge cached passages on first use.
-_DISPLAY_LOGIC_VERSION = 154
+_DISPLAY_LOGIC_VERSION = 151  # unchanged display cleaning; bumping invalidates persistent passage cache
 
 def _rss_mb() -> float:
     """Anonymous MB (the 512MB cap bites anon; mmap file pages
@@ -13274,7 +13274,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 210  # v153 speed: 429 breaker/no sleep-retry, memoised ground/supplement; prayer/catalog/TOC/anecdote heads, surah facet+thin, clause terms
+_ANSWER_LOGIC_VERSION = 211  # v153 speed: 429 breaker/no sleep-retry, memoised ground/supplement; prayer/catalog/TOC/anecdote heads, surah facet+thin, clause terms
 
 _CACHE_PURGED = [False]
 
@@ -14393,6 +14393,15 @@ def _substance_score(query: str, result: dict,
                         query, drop=_COND_Q_WORDS)) \
                     and _best_ev >= _head_sc + 4.0:
                 failures.append("head_missing")
+            elif "حکم" in _q and _rarest_anchor(query) \
+                    and not (_ht & ({_rarest_anchor(query)} | {
+                        x for x in _SYNONYMS.get(
+                            _rarest_anchor(query), [])
+                        if " " not in x})) \
+                    and _rarest_anchor(query) not in _head_sents[0]:
+                # neighbouring ruling head with none of the
+                # asked topic (آبجو headed بادمجان, v154)
+                failures.append("head_missing")
             elif "حرام" in _q and "حرام" not in _ht \
                     and _best_ev >= _head_sc + 4.0:
                 # facet-unbound head («اجرت شیر دادن» for
@@ -14538,6 +14547,15 @@ def _facet_supplement(query: str, result: dict,
                     if _secondary_sentence(query, sent):
                         continue  # a quoted question / other
                         # subtype never supplements the head
+                    if any(t in missing for t in (
+                            "خواص", "فایده", "درمان")):
+                        _rare_s = _rarest_anchor(query)
+                        if _rare_s and _rare_s not in sent and not (
+                                set(content_tokens(sent)) & {
+                                    x for x in _SYNONYMS.get(
+                                        _rare_s, [])
+                                    if " " not in x}):
+                            continue  # فایده of something else
                     if re.match(r"\s*(با|در|به|از)\s+(فقط\s+)?"
                                 r"(می‌شود|میشود|است)\s+را\b",
                                 sent or ""):
@@ -14736,6 +14754,11 @@ def _wide_rescue(query: str, result: dict):
         # the rescue pool again lacks the missing part
         if any(w in query for w in ("چه زمانی", "چه وقت")):
             _protect |= {"عید", "هلال"}
+        _sm_w = re.search(r"سوره\s+([\u0600-\u06FF]+)", query)
+        if _sm_w:
+            _protect |= {_sm_w.group(1), "یعنی", "مراد"}
+            if "کوثر" in query:
+                _protect |= {"فاطمه", "خیر", "نهر"}
         if "نماز" in query:
             _protect |= {"شفع", "وتر"}
         if _purpose_question(query):
@@ -15576,9 +15599,9 @@ def answer_question(query: str, mode: str = "fast",
     if deadline_s is None:
         try:
             deadline_s = float(os.getenv("ANSWER_DEADLINE_S", "") or 0) \
-                or (240.0 if mode == "deep" else 120.0)
+                or (240.0 if mode == "deep" else 90.0)
         except Exception:
-            deadline_s = 240.0 if mode == "deep" else 120.0
+            deadline_s = 240.0 if mode == "deep" else 90.0
     _DEADLINE_TLS.start = t0
     _DEADLINE_TLS.end = t0 + max(30.0, float(deadline_s))
     _DEGRADED[0] = False
