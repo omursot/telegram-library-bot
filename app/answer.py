@@ -16,7 +16,7 @@ NOT_FOUND = "در منابع موجود پاسخی برای این سؤال پی
 # deploy re-paid full cleaning (v110 live median worsened). Bump
 # this only when sentence-level cleaning itself changes; new
 # return-time gates still re-judge cached passages on first use.
-_DISPLAY_LOGIC_VERSION = 153
+_DISPLAY_LOGIC_VERSION = 154
 
 def _rss_mb() -> float:
     """Anonymous MB (the 512MB cap bites anon; mmap file pages
@@ -1078,7 +1078,32 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
         _m = _merged_sentences(ch)
         _cited_sents = [s for s, c in zip(_m["sentences"], _m["cited_flags"])
                         if c]
-        sents = [s for s in (_cited_sents or _m["sentences"])
+        _cand_all = _cited_sents or _m["sentences"]
+        if len(_cand_all) > 30:
+            # v154 speed: usable gates + embeddings over every
+            # merged sentence of 20 chunks was the extract cost;
+            # cheap-rank first, keep 30 + every rare-anchor /
+            # synonym / condition sentence (recall guard)
+            _syn_all_c = {syn for t in q
+                          for syn in _SYNONYMS.get(t, [])}
+            def _cheap(s):
+                _dt = _dtoks(s)
+                return (_ov_syn(s, effective_overlap(
+                            q, compounds, _dt)) * 2
+                        + (2 if _syn_match(s, _syn_all_c) else 0)
+                        + (1 if set(content_tokens(s)) & {
+                            "اگر", "مگر", "شرط", "باید", "واجب",
+                            "جایز", "حرام", "مبطلات", "باطل",
+                            "قضا", "صحیح", "یعنی", "مراد"} else 0))
+            _ranked_c = sorted(_cand_all, key=lambda s: -_cheap(s))
+            _keep_c = set(_ranked_c[:30])
+            for _s_c in _cand_all:
+                if any(_token_df(t) <= 1000
+                       for t in (q & _dtoks(_s_c))) or _syn_match(
+                        _s_c, _syn_all_c):
+                    _keep_c.add(_s_c)
+            _cand_all = [s for s in _cand_all if s in _keep_c]
+        sents = [s for s in _cand_all
                  if _usable(s, "sem" if mode == "judged" else mode)]
         if _cited_sents and not any(
                 effective_overlap(q, compounds, _dtoks(s)) >= 1
@@ -1095,11 +1120,17 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
             # 2026-12-17): admit strong neighbour sentences
             _extra = []
             for s in _m["sentences"]:
-                if s in sents or not _usable(
-                        s, "sem" if mode == "judged" else mode):
+                if s in sents:
                     continue
                 _ovx = _ov_syn(s, effective_overlap(
                     q, compounds, _dtoks(s)))
+                if _ovx < 1 and not _syn_match(
+                        s, {syn for t in q
+                            for syn in _SYNONYMS.get(t, [])}):
+                    continue  # cheap gate before usable (v154)
+                if not _usable(
+                        s, "sem" if mode == "judged" else mode):
+                    continue
                 # a neighbour sentence stating the ruling in the
                 # source's own vocabulary («بنابراین هر صاع، سه
                 # کیلوگرم می‌باشد» beside the فطره sentences)
@@ -13243,7 +13274,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 209  # v153 speed: 429 breaker/no sleep-retry, memoised ground/supplement; prayer/catalog/TOC/anecdote heads, surah facet+thin, clause terms
+_ANSWER_LOGIC_VERSION = 210  # v153 speed: 429 breaker/no sleep-retry, memoised ground/supplement; prayer/catalog/TOC/anecdote heads, surah facet+thin, clause terms
 
 _CACHE_PURGED = [False]
 
@@ -13515,7 +13546,8 @@ def _ground_citations(query: str, result: dict) -> dict:
                 _keys += [_sent_key(p) for p in _ss(_raw)
                           if p.strip()]
                 _toks |= set(content_tokens(_raw))
-                _passages[i] = (_keys, _toks, _sents, _mp["text"])
+                _passages[i] = (_keys, _toks, _sents, _mp["text"],
+                                set(_keys), "\n".join(_keys))
             return _passages[i]
 
         _cap = _specific_df_cap()
@@ -13537,10 +13569,11 @@ def _ground_citations(query: str, result: dict) -> dict:
             a Persian sentence semantically carried by an
             Arabic passage still belongs to the Persian
             passage that prints it (2026-12-21 مهدی اول)."""
-            keys, toks, sents, ptext = _passage(i)
+            keys, toks, sents, ptext, keyset, joined = _passage(i)
             sk = _sent_key(sent)
-            if sk and any(_sent_match(k, sk) or sk in k
-                          for k in keys):
+            if sk and (sk in keyset or sk in joined or any(
+                    _sent_match(k, sk) for k in keys
+                    if abs(len(k) - len(sk)) <= 12)):
                 return 2, 1.0, True
             if not st:
                 return 0, 0.0, False
@@ -14548,7 +14581,7 @@ def _facet_supplement(query: str, result: dict,
                     if not _covered:
                         continue
                     _st = set(content_tokens(sent))
-                    _rank = _covered * 10
+                    _rank = _covered * 25  # facet coverage outranks directness (کوثر فاطمه vs نهر)
                     if _st & {"اطعام", "مسکین", "مساکین",
                               "پوشاندن", "آزاد", "یازده",
                               "شفع", "وتر", "فاطمه", "نهر",
@@ -14583,6 +14616,7 @@ def _facet_supplement(query: str, result: dict,
             return None  # neighbouring-topic sentence (بانک/وام
             # for اجاره) must not supplement the head
         sent, ch, hi, is_related = best[:4]
+        sent = re.sub(r"^\s*(پاسخ|جواب)\s*[:：]\s*", "", sent).strip()
         new_hits = list(hits)
         new_related = list(related)
         if is_related:
@@ -16076,7 +16110,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     for _pair in _pairs[:4]:
         if _pair not in expansions:
             expansions.append(_pair)
-    expansions = expansions[:11 if deep else 6]  # v116c speed
+    expansions = expansions[:11 if deep else 5]  # v154 speed
     for a in (understanding or {}).get("anchors") or []:
         anchors |= set(content_tokens(a))
     # early refusal (live v110: off-topic refusals cost 66-92s of
@@ -16147,7 +16181,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
             merged.append((ch, sc))
         elif sc > merged[_mpos[ch.id]][1]:
             merged[_mpos[ch.id]] = (merged[_mpos[ch.id]][0], sc)
-    pool = _diversify(merged, limit=36 if deep else 22,
+    pool = _diversify(merged, limit=36 if deep else 20,
                       per_source=4 if deep else 3, pinned=len(book_hits),
                       protect_terms={syn for t in anchors
                                      for syn in _SYNONYMS.get(t, [])})
@@ -16328,7 +16362,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
                         print("deadline: weight stage in cheap mode",
                               flush=True)
                     try:
-                        _cs = [s for s, _g in _passage_items(ch)][:14]
+                        _cs = [s for s, _g in _passage_items(ch)][:10]
                     except Exception:
                         _cs = []
                     _spans.append((ch.id, len(_all_sents),
@@ -16347,7 +16381,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
                 pool,
                 key=lambda x: -(_weighted(x[0])
                                 + 3.0 * _sem_of.get(x[0].id, 0.0)))[
-                :24 if deep else 20]
+                :24 if deep else 14]  # v154: extract/ground over 20 chunks was the constant cost; related+rescue keep the rest
         _mark("weight", _twgt)
         # Nearby topics without a judge: pool chunks beyond the answer
         # set that still carry an anchor word.
