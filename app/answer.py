@@ -1217,6 +1217,11 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                     # question topic word (e.g. قبله)
                     ok = sims[j] >= 0.25 and effective_overlap(
                         q, compounds, set(content_tokens(sents[j]))) >= 1
+                    if not ok and getattr(
+                            hits[i][0], "_named_book", False) and (
+                            _ABOUT_BOOK_RE.search(query or "")
+                            or not _scope_topic_tokens(query)):
+                        ok = sims[j] >= 0.15  # intro sentence
                 elif mode == "judged":
                     ok = ov >= 2 or (ov >= 1 and sims[j] >= 0.30) \
                         or (ov >= 1 and _topic_j and _cond_j) \
@@ -1601,6 +1606,25 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                         "مناسب", "برتری", "افضل", "بهترین"}
                     and _dtoks(_s) & _spec_q
                     for _s, _, _sc, _ov, _sim in picked)
+            if not _collective_ok and _scope_intent(query):
+                # named-book evidence: a picked sentence from the
+                # named book itself carrying a topic word (or an
+                # intro sentence for «کتاب درباره چیست») is the
+                # answer, however paraphrased («بعثتش… مکارم
+                # اخلاق» shares only اخلاق with the question)
+                _topic_s = _scope_topic_tokens(query)
+                _about_s = bool(_ABOUT_BOOK_RE.search(query or "")) \
+                    or not _topic_s
+                for _s, _i, _sc, _ov, _sim in picked:
+                    _ch_s = hits[_i][0]
+                    if getattr(_ch_s, "_named_book", False) and (
+                            _about_s or _topic_s & _dtoks(_s)):
+                        _collective_ok = True
+                        break
+                    if _anecdote_intent(query) and len(
+                            _topic_s & _dtoks(_s)) >= 2:
+                        _collective_ok = True
+                        break
             if not _collective_ok:
                 return NOT_FOUND, []
     # Global selection: rank candidates across all hits (not per
@@ -3502,8 +3526,11 @@ _RAREST_CACHE: dict[str, str | None] = {}
 def _rarest_anchor(query: str) -> str | None:
     if query in _RAREST_CACHE:
         return _RAREST_CACHE[query]
+    _nb_r = _named_book(query)
+    _title_r = set(_nb_r[0].split()) if _nb_r else set()
     cands = [t for t in _anchor_tokens(query)
-             if t not in _COND_Q_WORDS
+             if t not in _title_r
+             and t not in _COND_Q_WORDS
              and t not in ("حکم", "حکمی", "چیست", "کتاب",
                            "قرآن", "سوره", "تفسیر", "شرائع",
                            "الإسلام", "اسلام", "حضرت", "امام")
@@ -3585,6 +3612,23 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         if "کفاره" in q and toks & {"اطعام", "مسکین", "مساکین",
                                      "پوشاندن", "آزاد", "برده"}:
             sc += 4.0
+    # helping-the-oppressor principle head, with or without the
+    # word حرام in the question («حکم کمک کردن به ظالم» headed
+    # by an irrelevant narrative, live v156)
+    if toks & {"یاری", "معاونت", "کمک"} and toks & {
+            "ظالم", "گناه", "ستم"} and (
+            "جایز" in toks or "نباید" in toks):
+        sc += 8.0
+    # a ruling sentence for another topic (آبجو headed بادمجان)
+    if any(w in q for w in ("حکم", "خوردن")) and (
+            toks & _RULING_WORDS) and not has_rare and not (
+            toks & {"یاری", "معاونت", "کمک"}
+            and toks & {"ظالم", "گناه"}):
+        sc -= 6.0
+    # anecdote/named-book narrative carrying the rare topic is
+    # the direct head, not secondary material (v157)
+    if _scope_intent(query) and has_rare:
+        sc += 6.0
     if _conditions_enumeration(query, s):
         sc += 10.0
     # conditions head must bind the asked topic, not another
@@ -3732,8 +3776,14 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
     # question words (یعنی، چی، چگونه) are not topical evidence:
     # «زیتون در قرآن یعنی چی؟» must qualify on زیتون+قرآن alone
     q = _anchor_tokens(query)
+    _nb_q = _named_book(query)
+    if _nb_q:
+        q = q - set(_nb_q[0].split()) - _SCOPE_GENERIC
     if not q:
-        return False
+        # «کتاب X درباره چیست»: an intro sentence of that book
+        # qualifies by scope, not by topic vocabulary
+        return bool(_nb_q and len(s or "") >= 60
+                    and not _secondary_sentence(query, s))
     toks = set(content_tokens(s))
     toks |= {t[2:] for t in toks if t.startswith("ال") and len(t) > 4}
     toks |= {t[:-1] for t in toks if t.endswith("ی") and len(t) >= 4}
@@ -3862,6 +3912,13 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
     # question's rare vocabulary qualifies at lower sim, a
     # ≥4-word overlap bypasses the floor for terse rulings.
     if len(shared) >= 4:
+        return True
+    # anecdote / named-book narrative: the answering sentence
+    # paraphrases the question («همیشه قرآن در جیب داشت» for
+    # «خاطرهٔ قرآن در جیب…») and MiniLM sim sits in mention
+    # territory; rare-topic coverage IS the evidence (v157)
+    if _scope_intent(query) and len(shared) >= 2 and (
+            shared & rare or specific_covered):
         return True
     if any(w in (query or "") for w in ("حکم", "خوردن")) \
             and (shared & rare) and (toks & {
@@ -4063,6 +4120,8 @@ def _judge_pool(query: str, understanding: dict | None,
                 "صفحه عنوان، مشخصات چاپ یا فهرست مطالب یک کتاب پاسخ هیچ سؤال محتوایی نیست و نمره ۰ یا ۱ می‌گیرد، حتی اگر نام کتاب با سؤال یکی باشد. "
                 "اما اگر متنی تیتر فصل یا فهرست دارد ولی جمله‌های محتوایی و احکام واقعی هم دارد، نمره را بر اساس همان جمله‌های محتوایی بده؛ فقط متنی که هیچ جمله محتوایی ندارد و صرفاً عنوان یا فهرست است ۰ یا ۱ می‌گیرد. "
                 "متن‌های فقهی که به صورت مسئله و حکم پشت سر هم آمده‌اند محتوای واقعی‌اند و اگر حکم سؤال را بیان کنند نمره ۲ یا ۳ می‌گیرند. "
+                "اگر سؤال خاطره، داستان یا ماجرایی را می‌خواهد یا می‌پرسد در کتاب مشخصی چه آمده است، متن روایی و خاطره‌ای که همان ماجرا یا همان مطلب را از همان کتاب نقل می‌کند پاسخ مستقیم است و نمره ۲ یا ۳ می‌گیرد؛ روایی بودن متن دلیل کم کردن نمره نیست. فقط هم‌نامی کتاب کافی نیست و محتوای متن باید همان موضوع سؤال باشد. "
+                "اگر سؤال می‌پرسد کتاب مشخصی درباره چیست، مقدمه و معرفی همان کتاب پاسخ مستقیم است و نمره ۲ یا ۳ می‌گیرد. "
                 'فقط JSON برگردان: [{"i":1,"s":3},{"i":2,"s":0}]', 300,
                 timeout=10.0, retries=0)  # v120
             out: dict[int, int] = {}
@@ -4104,7 +4163,11 @@ def _judge_pool(query: str, understanding: dict | None,
         _verified = []
         _verdicts = _evidence_verdicts(
             query, [ch for ch, _ in kept], anchors)
+        _nb_j = _named_book(query)
+        _nb_sids = set(_nb_j[1]) if _nb_j else set()
         for (_ch, _sc), _ok in zip(kept, _verdicts):
+            if _nb_sids and _ch.source_id in _nb_sids:
+                _ok = True  # scope-bound evidence (v157)
             if _ok:
                 _verified.append((_ch, _sc))
             else:
@@ -4509,9 +4572,11 @@ def _synonym_expansions(query: str) -> list[str]:
     # not consume the capped list before روزه→مبطلات (v111);
     # generic condition words never expand alone at all — a
     # bare «شروط» search is شرایط ذبح/زکات, not the asked topic
+    _nb_syn = _named_book(query)
+    _title_toks = set(_nb_syn[0].split()) if _nb_syn else set()
     for tok in sorted(set(content_tokens(query)),
                       key=lambda t: _token_df(t)):
-        if tok in _COND_Q:
+        if tok in _COND_Q or tok in _title_toks:
             continue
         for syn in _SYNONYMS.get(tok, []):
             # synonym alone first: the capped expansion list
@@ -4754,6 +4819,251 @@ def _pointer_title_maps() -> tuple[dict, list]:
                 titles.setdefault(t[2:], []).append(sid)
     _pointer_titles_cache = (total, titles, norm_titles)
     return titles, norm_titles
+
+
+# --- named-book / anecdote scope (v157) ---------------------------
+# «در کتاب از تبار مهر دربارهٔ آیهٔ اعدلوا چه آمده؟» and anecdote
+# questions («خاطرهٔ قرآن در جیب… را تعریف کن») refused live although
+# the chunks are indexed: the title words (مهر) polluted anchors and
+# synonym expansion (مهر->تربت), retrieval never bound to the named
+# book, the judge scored narrative as passing mention (1), and the
+# substance floors (clause coverage on the title clause, sim floor
+# on paraphrased narrative) rejected what survived. General fix:
+# detect the named book from source titles, bind retrieval to it,
+# strip title words from topic anchors, and let narrative sentences
+# qualify when the question asks for a خاطره/داستان or what a named
+# book says. No per-book or per-question special cases.
+_ANECDOTE_RE = re.compile(
+    r"خاطره|خاطرات|داستان|ماجرا|تعریف کن|نقل کن|روایت کن|"
+    r"چه آمده|چه گفته شده|دربارهٔ? چیست|موضوع (?:این )?کتاب|"
+    r"چند خاطره|شرح حال|سیرهٔ|سیره ")
+_ABOUT_BOOK_RE = re.compile(
+    r"دربارهٔ? چیست|موضوع (?:این )?کتاب|چند خاطره|"
+    r"این کتاب (?:درباره|چیست)|کتاب درباره")
+_NAMED_BOOK_CACHE: dict[str, tuple | None] = {}
+_SCOPE_GENERIC = {"کتاب", "آمده", "درباره", "دربارهٔ", "چیست",
+                  "خاطره", "خاطرهٔ", "خاطرات", "داستان", "ماجرا",
+                  "تعریف", "نقل", "روایت", "موضوع", "چند",
+                  "گفته", "شده", "روی", "ها", "دارد"}
+
+
+def _anecdote_intent(query: str) -> bool:
+    return bool(_ANECDOTE_RE.search(query or ""))
+
+
+def _named_book(query: str):
+    """(normalized_title, [source_id]) when the question names a
+    library book by its title, else None. Longest title wins;
+    single-token titles count only after کتاب or inside quotes."""
+    if query in _NAMED_BOOK_CACHE:
+        return _NAMED_BOOK_CACHE[query]
+    out = None
+    try:
+        from .normalize import normalize
+        nq = " " + normalize(query) + " "
+        _titles, norm_titles = _pointer_title_maps()
+        best = ""
+        for _sid, nt in norm_titles:
+            if len(nt) < 7 or nt.startswith(("پرسش", "سوال", "سؤال")):
+                continue
+            if len(nt.split()) < 2:
+                continue
+            if (" " + nt + " ") in nq and len(nt) > len(best):
+                best = nt
+        if not best:
+            # «کتاب سرگردانی» / «سرگردانی»: exact-title phrase
+            cands = []
+            for m in re.finditer(r"کتاب\s+([^؟?،؛]+)", query or ""):
+                toks = normalize(m.group(1)).split()
+                for k in range(min(4, len(toks)), 0, -1):
+                    cands.append(" ".join(toks[:k]))
+            for m in re.finditer(r"[«\"]([^»\"]{3,60})[»\"]",
+                                 query or ""):
+                cands.append(normalize(m.group(1)))
+            for cand in cands:
+                if len(cand) >= 5 and cand in _titles:
+                    best = cand
+                    break
+        if best and "کتاب" not in (query or "") \
+                and "«" not in (query or ""):
+            # a chapter/source title that merely restates the
+            # topic («نماز جمعه», «وصیت پیامبر», «مبطلات روزه»)
+            # is not a named book: without an explicit book
+            # marker the title must carry a rare word and leave
+            # a topic behind, else anchors would be stripped
+            # to nothing and intro chunks pinned (v157 guard)
+            _tt = best.split()
+            _topic_left = _anchor_tokens(query) - set(_tt) \
+                - _SCOPE_GENERIC
+            if not _topic_left or min(
+                    _token_df(t) for t in _tt) > 1500:
+                best = ""
+        if best:
+            sids = [sid for sid, nt in norm_titles
+                    if nt == best or nt.startswith(best + " ")]
+            if sids:
+                out = (best, list(dict.fromkeys(sids))[:12])
+    except Exception:
+        out = None
+    if len(_NAMED_BOOK_CACHE) > 256:
+        _NAMED_BOOK_CACHE.clear()
+    _NAMED_BOOK_CACHE[query] = out
+    return out
+
+
+def _scope_topic_tokens(query: str) -> set:
+    """Topic anchors with the named book's title words and scope
+    framing removed: مهر in «از تبار مهر» is the book's name, not
+    the topic (and must not expand to تربت/خاک)."""
+    toks = _anchor_tokens(query) - _SCOPE_GENERIC
+    nb = _named_book(query)
+    if nb:
+        toks -= set(nb[0].split())
+    return toks
+
+
+def _scope_intent(query: str) -> bool:
+    return _anecdote_intent(query) or _named_book(query) is not None
+
+
+def _named_book_hits(query: str, have: set) -> list:
+    """Top chunks of the named book for the question's topic
+    (intro chunks for «کتاب درباره چیست»), pinned into the pool.
+    FTS-intersect bounds the scan for large books."""
+    nb = _named_book(query)
+    if not nb:
+        return []
+    _title, sids = nb
+    topic = _scope_topic_tokens(query)
+    about = bool(_ABOUT_BOOK_RE.search(query or "")) or not topic
+    try:
+        from .store import (get_chunks_by_ids, iter_source_chunks,
+                            source_chunk_ids)
+        chunks = []
+        if about:
+            ids = []
+            for sid in sids[:3]:
+                ids += source_chunk_ids(sid, limit=60)
+            chunks = get_chunks_by_ids(ids[:120])
+        else:
+            book_ids = []
+            for sid in sids:
+                book_ids += source_chunk_ids(sid, limit=8000)
+            book_id_set = set(book_ids)
+            cand_ids = None
+            try:
+                from .retrieval import _fts_search_ids
+                fts = _fts_search_ids(
+                    " ".join(sorted(topic)), top_k=800,
+                    and_only=False)
+                cand_ids = [cid for cid, _ in fts
+                            if cid in book_id_set]
+            except Exception:
+                cand_ids = None
+            if cand_ids:
+                chunks = get_chunks_by_ids(cand_ids[:300])
+            elif len(book_ids) <= 3000:
+                chunks = [ch for sid in sids
+                          for ch in iter_source_chunks(sid)]
+            else:
+                chunks = get_chunks_by_ids(book_ids[:300])
+        import math
+        scored = []
+        for pos, ch in enumerate(chunks):
+            if ch.id in have or _is_nav_chunk(ch.text) \
+                    or _is_title_toc_chunk(ch):
+                continue
+            if about:
+                sec = ch.section or ""
+                intro = any(w in sec for w in (
+                    "مقدمه", "پیشگفتار", "سخنی", "دیباچه",
+                    "درآمد", "معرفی"))
+                # early content chunks state what the book is;
+                # title/imprint chunks are already TOC-dropped
+                sc = (3.0 if intro else 0.0) \
+                    + max(0.0, 2.0 - pos * 0.05) \
+                    + (1.0 if len(ch.text or "") > 400 else 0.0)
+                scored.append((sc, ch))
+                continue
+            toks = set(content_tokens(ch.text))
+            toks |= {t[2:] for t in toks
+                     if t.startswith("ال") and len(t) > 4}
+            matched = topic & toks
+            if not matched:
+                continue
+            rare = [t for t in matched
+                    if _token_df(t) <= _specific_df_cap()]
+            if len(matched) < 2 and not rare:
+                continue
+            sc = sum(1.0 + 2.0 / math.log10(
+                max(10, _token_df(t))) for t in matched)
+            sec_toks = set(content_tokens(ch.section or ""))
+            sc += 2.0 * len(topic & sec_toks)
+            from .normalize import normalize as _nz
+            ntext = _nz(ch.text)
+            tl = sorted(topic)
+            for i in range(len(tl)):
+                for j in range(len(tl)):
+                    if i != j and f"{tl[i]} {tl[j]}" in ntext:
+                        sc += 1.5
+            scored.append((sc, ch))
+        scored.sort(key=lambda x: -x[0])
+        out = []
+        for sc, ch in scored[:8]:
+            ch._book = True
+            ch._named_book = True
+            out.append((ch, 0.95))
+        if out:
+            print(f"named book {_title}: {len(out)} chunks "
+                  f"topic={sorted(topic)[:6]} about={about}",
+                  flush=True)
+        return out
+    except Exception as e:
+        print(f"named book hits failed: {e}", flush=True)
+        return []
+
+
+def _scope_kept(query: str, pool: list, related: list) -> list:
+    """Deterministic keep when the judge scored narrative/scope
+    chunks as passing mentions: named-book chunks (or, for a pure
+    anecdote question, pool chunks) carrying the topic's rare
+    vocabulary are the answer's evidence, not a refusal."""
+    if not _scope_intent(query):
+        return []
+    nb = _named_book(query)
+    sids = set(nb[1]) if nb else set()
+    topic = _scope_topic_tokens(query)
+    about = bool(_ABOUT_BOOK_RE.search(query or "")) or not topic
+    seen, scored = set(), []
+    for ch, sc in list(pool) + list(related):
+        if ch.id in seen or _is_title_toc_chunk(ch) \
+                or _is_nav_chunk(ch.text):
+            continue
+        seen.add(ch.id)
+        if sids and ch.source_id not in sids:
+            continue
+        if about:
+            if sids:
+                scored.append((1.0, ch, sc))
+            continue
+        toks = set(content_tokens(ch.text))
+        matched = topic & toks
+        rare = [t for t in matched
+                if _token_df(t) <= _specific_df_cap()]
+        if len(matched) >= 2 or rare:
+            scored.append((len(matched) + 2 * len(rare), ch, sc))
+    scored.sort(key=lambda x: -x[0])
+    out = []
+    for _sc, ch, sc in scored[:6]:
+        ch._book = True
+        if sids:
+            ch._named_book = True
+        out.append((ch, sc))
+    if out:
+        print(f"scope kept {len(out)} chunks (judge empty)",
+              flush=True)
+    return out
+
 
 def _pointer_followup(query: str, hits: list[tuple[Chunk, float]]) -> list[tuple[Chunk, float]]:
     """If a top hit only *points* to the answer in another book by question
@@ -13281,7 +13591,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 212  # v153 speed: 429 breaker/no sleep-retry, memoised ground/supplement; prayer/catalog/TOC/anecdote heads, surah facet+thin, clause terms
+_ANSWER_LOGIC_VERSION = 213  # v153 speed: 429 breaker/no sleep-retry, memoised ground/supplement; prayer/catalog/TOC/anecdote heads, surah facet+thin, clause terms
 
 _CACHE_PURGED = [False]
 
@@ -14301,6 +14611,9 @@ def _substance_score(query: str, result: dict,
         for _c in _clauses:
             _ct = {t for t in _anchor_tokens(_c)
                    if _token_df(t) <= _specific_df_cap()}
+            _nb_c = _named_book(query)
+            if _nb_c:
+                _ct -= set(_nb_c[0].split()) | _SCOPE_GENERIC
             if not _ct:
                 continue
             _forms = set(_ct)
@@ -14387,7 +14700,11 @@ def _substance_score(query: str, result: dict,
                  for _s in ev_sents[:200]
                  if not _secondary_sentence(query, _s)),
                 default=-99.0)
-            if _secondary_sentence(query, _head_sents[0]) \
+            if _scope_intent(query) and (
+                    set(content_tokens(_head_sents[0]))
+                    & _scope_topic_tokens(query)):
+                pass  # narrative head carrying the topic (v157)
+            elif _secondary_sentence(query, _head_sents[0]) \
                     or _head_sc < 0:
                 # a prayer/catalog/TOC/anecdote/Latin head is
                 # never acceptable, evidence-gated or not
@@ -15536,8 +15853,10 @@ def _missing_facet_terms(query: str, fail: list,
         # is کوثر's facet, not every surah's (یس/نصر thin
         # answers were supplemented with فاطمه searches)
         if "کوثر" in (query or ""):
-            terms += [t for t in ("فاطمه", "خیر")
-                      if t not in ans_toks and t not in terms]
+            # فاطمه first: supplement takes terms[:2] and the
+            # missing facet is فاطمه/خیر کثیر, not کوثر itself
+            terms = [t for t in ("فاطمه", "خیر")
+                     if t not in ans_toks] + terms
         terms += [t for t in ("یعنی", "مراد")
                   if t not in ans_toks and t not in terms]
         if "فضیلت" in (query or "") and "فضیلت" not in ans_toks:
@@ -16143,6 +16462,9 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     expansions = expansions[:11 if deep else 5]  # v154 speed
     for a in (understanding or {}).get("anchors") or []:
         anchors |= set(content_tokens(a))
+    _nb_f = _named_book(query)
+    if _nb_f:
+        anchors -= set(_nb_f[0].split()) | {"کتاب"}
     # early refusal (live v110: off-topic refusals cost 66-92s of
     # full pipeline): a clearly external/current intent with no
     # religious anchor, or a discriminating word absent from the
@@ -16201,6 +16523,10 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
             return _done({"answer": NOT_FOUND, "hits": [], "related": [], "found": False})
         _tp = _time.perf_counter()
         book_hits, topic_hits = _pointer_followup(query, hits)
+        _named_hits = _named_book_hits(
+            query, {ch.id for ch, _ in hits + book_hits})
+        if _named_hits:
+            book_hits = _named_hits + book_hits
         _mark("pointer", _tp)
     merged, seen = [], set()
     _mpos: dict[str, int] = {}
@@ -16258,6 +16584,18 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     _had_toc = len(_non_toc) < len(pool)
     if _non_toc:
         pool = _non_toc
+    # «در کتاب X چه آمده / کتاب X درباره چیست»: the evidence
+    # must come from X itself — generic خاطره/مشورت chunks from
+    # other books headed those answers locally (v157)
+    _nb_pool = _named_book(query)
+    if _nb_pool and (_ABOUT_BOOK_RE.search(query or "")
+                     or "در کتاب" in (query or "")
+                     or _anecdote_intent(query)):
+        _named_pool = [(ch, sc) for ch, sc in pool
+                       if ch.source_id in set(_nb_pool[1])]
+        if len(_named_pool) >= 3:
+            pool = _named_pool
+            _non_toc = pool
     if (not _non_toc or (len(pool) < 3 and _had_toc)) \
             and not _deadline_past(0.78):
         _tw = _time.perf_counter()
@@ -16318,6 +16656,8 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
                     hits, related = _drop_toc(_judged2[0]), _drop_toc(_judged2[1])
                 else:
                     hits = _pool2[:24 if deep else 12]
+        if not hits:
+            hits = _scope_kept(query, pool, related)
         if not hits:
             return _done({"answer": NOT_FOUND, "hits": [], "related": related,
                           "found": False})
