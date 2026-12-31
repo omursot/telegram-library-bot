@@ -11,3 +11,4 @@ uvicorn>=0.30
 # Optional semantic search (recommended for Persian/Arabic/English meaning search):
 # sentence-transformers>=3.0
 # numpy>=1.26
+edge-tts>=7.0

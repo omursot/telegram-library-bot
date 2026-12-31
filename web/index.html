@@ -289,14 +289,15 @@ function wireToggle(btnId,bodyId){
 wireToggle('sourcesToggle','sources');
 wireToggle('relatedToggle','related');
 
-// Read-aloud speaker (Reza, 2026-12-31): Persian voice only,
-// never a silent Hindi/Urdu/Arabic fallback; play / pause /
-// stop and 0.5x-2x speed applied live on every chunk, in the
-// browser (speechSynthesis) and in the Android app (native
-// bridge, chunk-by-chunk so pause/speed truly work there too).
+// Read-aloud speaker (Reza, 2026-12-31): the Persian voice
+// lives in the software itself — audio is synthesized on the
+// server (/api/tts, fa-IR neural voice), so no phone voice
+// and no install step is needed. Play / pause-resume / stop,
+// speed 0.5x-2x via playbackRate (immediate), sentence chunks
+// with the next chunk prefetched while one plays.
 let ttsRate=1,ttsChunks=[],ttsIdx=0,ttsState='idle',ttsText='',ttsGen=0;
-const ttsNative=()=>window.AndroidTTS||null;
-const ttsChunkNative=()=>{const n=ttsNative();return n&&n.speakChunk?n:null;};
+const ttsAudio=new Audio();ttsAudio.preload='auto';
+let ttsUrls={},ttsFetching={};
 function ttsClean(t){return (t||'').replace(/\[[0-9۰-۹]+\]/g,'').replace(/\*\*/g,'')
   .replace(/^بر اساس منابع\s*[:：]\s*/,'').replace(/\s+/g,' ').trim();}
 function ttsUI(){
@@ -305,82 +306,66 @@ function ttsUI(){
   $('ttsStop').style.display=ttsState==='idle'?'none':'';
   $('ttsPause').textContent=ttsState==='paused'?'▶ ادامه':'⏸ توقف موقت';}
 function ttsNote(html){const n=$('ttsNote');n.innerHTML=html||'';n.style.display=html?'block':'none';}
-const TTS_INSTALL_FA='صدای فارسی روی این گوشی نصب نیست، برای همین پاسخ با صدای فارسی خوانده نمی‌شود. '+
-  'برای نصب: تنظیمات گوشی ← مدیریت عمومی (یا زبان و ورودی) ← خروجی متن به گفتار ← '+
-  'موتور Google ← نصب داده‌های صوتی ← فارسی را نصب کن، بعد برگرد و دوباره «پخش پاسخ» را بزن.';
-function ttsFaVoice(){
-  try{const vs=speechSynthesis.getVoices()||[];
-    return vs.find(v=>/^fa[-_]/i.test(v.lang))||vs.find(v=>/^fa$/i.test(v.lang))||null;
-  }catch(e){return null;}}
-function ttsCheckVoice(){
-  const n=ttsNative();
-  if(n&&n.persianState){
-    const st=n.persianState();
-    if(st==='missing'||st==='unsupported'){
-      ttsNote(TTS_INSTALL_FA+' <button type="button" id="ttsInstall">نصب صدای فارسی</button>');
-      const b=$('ttsInstall');if(b)b.onclick=()=>{try{n.installPersian();}catch(e){}};
-      return false;}
-    ttsNote('');return true;}
-  if('speechSynthesis' in window){
-    const vs=speechSynthesis.getVoices()||[];
-    if(vs.length&&!ttsFaVoice()){ttsNote(TTS_INSTALL_FA);return false;}
-    ttsNote('');return true;}
-  return true;}
-window.__ttsNoPersian=()=>{ttsState='idle';ttsUI();ttsCheckVoice();};
-window.__ttsChunkDone=(id)=>{
-  if(ttsState!=='playing'||id!==ttsGen)return;
-  if(ttsIdx+1<ttsChunks.length)ttsSpeakFrom(ttsIdx+1);
+async function ttsFetch(i){
+  if(ttsUrls[i])return ttsUrls[i];
+  if(ttsFetching[i])return ttsFetching[i];
+  ttsFetching[i]=(async()=>{
+    const r=await fetch('/api/tts',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({text:ttsChunks[i]})});
+    if(!r.ok)throw new Error('tts '+r.status);
+    const blob=await r.blob();
+    ttsUrls[i]=URL.createObjectURL(blob);return ttsUrls[i];})();
+  try{return await ttsFetching[i];}
+  finally{delete ttsFetching[i];}}
+async function ttsPlayFrom(i){
+  const gen=++ttsGen;ttsIdx=i;ttsState='playing';ttsUI();ttsNote('');
+  try{
+    const url=await ttsFetch(i);
+    if(gen!==ttsGen||ttsState!=='playing')return;
+    ttsAudio.src=url;ttsAudio.playbackRate=ttsRate;
+    await ttsAudio.play();
+    if(i+1<ttsChunks.length)ttsFetch(i+1).catch(()=>{}); // prefetch
+  }catch(e){
+    if(gen!==ttsGen)return;
+    ttsState='idle';ttsUI();
+    ttsNote('صدا در این لحظه ساخته نشد؛ کمی بعد دوباره «پخش پاسخ» را بزن.');}}
+ttsAudio.onended=()=>{
+  if(ttsState!=='playing')return;
+  if(ttsIdx+1<ttsChunks.length)ttsPlayFrom(ttsIdx+1);
   else{ttsState='idle';ttsIdx=0;ttsUI();}};
-function ttsSpeakFrom(i){
-  ttsIdx=i;ttsState='playing';ttsUI();
-  const gen=++ttsGen,chunk=ttsChunks[i];
-  const n=ttsChunkNative();
-  if(n){n.speakChunk(chunk,ttsRate,gen);return;}
-  const old=ttsNative();
-  if(old&&old.speak){ // old APK (pre-1.6): whole text at once
-    old.speak(ttsChunks.slice(i).join(' '),ttsRate);return;}
-  if(!('speechSynthesis' in window))return;
-  speechSynthesis.cancel();
-  const u=new SpeechSynthesisUtterance(chunk);
-  u.lang='fa-IR';u.rate=ttsRate;
-  const v=ttsFaVoice();if(v)u.voice=v; // fa voice only, never ar/hi/ur
-  u.onend=()=>window.__ttsChunkDone(gen);
-  u.onerror=(e)=>{if(e&&(e.error==='interrupted'||e.error==='canceled'))return;
-    window.__ttsChunkDone(gen);};
-  speechSynthesis.speak(u);}
-function ttsCancelEngine(){
-  ttsGen++; // stale onend/onerror from the cancelled chunk is ignored
-  const n=ttsNative();if(n&&n.stop){try{n.stop();}catch(e){}}
-  if('speechSynthesis' in window){try{speechSynthesis.cancel();}catch(e){}}}
-function ttsStopAll(){ttsCancelEngine();ttsState='idle';ttsIdx=0;ttsUI();}
+ttsAudio.onerror=()=>{
+  if(ttsState!=='playing')return;
+  ttsState='idle';ttsUI();
+  ttsNote('پخش صدا قطع شد؛ دوباره «پخش پاسخ» را بزن.');};
+function ttsStopAll(){ttsGen++;ttsAudio.pause();
+  try{ttsAudio.removeAttribute('src');ttsAudio.load();}catch(e){}
+  ttsState='idle';ttsIdx=0;ttsUI();}
 function ttsSetRate(r){ttsRate=r;
   document.querySelectorAll('.tts .spd').forEach(b=>b.classList.toggle('on',parseFloat(b.dataset.rate)===r));
-  // audible at once: restart the current chunk at the new rate
-  if(ttsState==='playing'){const i=ttsIdx;ttsCancelEngine();ttsSpeakFrom(i);}}
+  ttsAudio.playbackRate=r;} // immediate, mid-sentence too
 function ttsShow(text){ttsStopAll();ttsText=ttsClean(text);
-  $('ttsBox').style.display=ttsText?'flex':'none';
-  if(ttsText)ttsCheckVoice();}
+  Object.values(ttsUrls).forEach(u=>{try{URL.revokeObjectURL(u);}catch(e){}});
+  ttsUrls={};ttsFetching={};ttsNote('');
+  $('ttsBox').style.display=ttsText?'flex':'none';}
 document.querySelectorAll('.tts .spd').forEach(b=>b.onclick=()=>ttsSetRate(parseFloat(b.dataset.rate)));
 $('ttsPlay').onclick=()=>{
   if(!ttsText)return;
-  ttsCheckVoice();
-  if(!ttsNative()&&!('speechSynthesis' in window)){
-    ttsNote('خواندن پاسخ در این مرورگر نیست.');return;}
   ttsChunks=(ttsText.match(/[^.!؟؛\n]+[.!؟؛]?/g)||[ttsText])
     .map(c=>c.trim()).filter(Boolean);
-  // merge tiny fragments so pause/speed restarts stay natural
   const merged=[];for(const c of ttsChunks){
-    if(merged.length&&merged[merged.length-1].length<60)merged[merged.length-1]+=' '+c;
+    if(merged.length&&merged[merged.length-1].length<80)merged[merged.length-1]+=' '+c;
     else merged.push(c);}
-  ttsChunks=merged;
-  ttsSpeakFrom(0);};
+  // cap chunk size so first audio starts fast
+  ttsChunks=[];for(const c of merged){
+    if(c.length<=420)ttsChunks.push(c);
+    else for(let k=0;k<c.length;k+=420)ttsChunks.push(c.slice(k,k+420));}
+  ttsPlayFrom(0);};
 $('ttsPause').onclick=()=>{
-  if(ttsState==='playing'){ttsCancelEngine();ttsState='paused';ttsUI();}
-  else if(ttsState==='paused'){ttsSpeakFrom(ttsIdx);}};
+  if(ttsState==='playing'){ttsAudio.pause();ttsState='paused';ttsUI();}
+  else if(ttsState==='paused'){ttsState='playing';ttsUI();
+    ttsAudio.playbackRate=ttsRate;ttsAudio.play().catch(()=>{});}};
 $('ttsStop').onclick=()=>ttsStopAll();
-if('speechSynthesis' in window){
-  speechSynthesis.getVoices();
-  speechSynthesis.onvoiceschanged=()=>{if(ttsText)ttsCheckVoice();};}
 
 function renderAnswer(text){
   let h=esc(text);

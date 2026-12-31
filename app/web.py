@@ -391,6 +391,30 @@ def app_version():
     return APP_VERSION
 
 
+class TtsIn(BaseModel):
+    text: str
+
+
+@app.post("/api/tts")
+def tts(body: TtsIn):
+    """Persian read-aloud audio synthesized on the server
+    (voice embedded in the software; no phone voice/install
+    needed — Reza, 2026-12-31 night)."""
+    from fastapi.responses import Response as _Resp
+    from .tts import synthesize
+    try:
+        data = synthesize(body.text or "")
+    except Exception as e:
+        print(f"tts failed: {e}", flush=True)
+        raise HTTPException(
+            status_code=503,
+            detail="صدا در این لحظه ساخته نشد؛ کمی بعد دوباره تلاش کن.")
+    if not data:
+        raise HTTPException(status_code=400, detail="متنی نیست.")
+    return _Resp(content=data, media_type="audio/mpeg",
+                 headers={"Cache-Control": "public, max-age=86400"})
+
+
 @app.post("/api/ask")
 def ask(payload: AskIn, request: Request, x_access_code: str = Header(default="")):
     code = os.getenv("APP_ACCESS_CODE", "")
