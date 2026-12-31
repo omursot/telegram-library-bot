@@ -3333,6 +3333,8 @@ _KAFARA_SUBTYPES = {
     "صید": {"صید", "شکار"},
     "احرام": {"احرام", "محرم"},
     "اعتکاف": {"اعتکاف"},
+    "مصیبت": {"مصیبت", "موهایش", "گریبان"},
+    "ظهار2": {"ظهار", "ظاهر کند"},
 }
 
 
@@ -3561,7 +3563,8 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # a sentence whose subject is another chapter's topic is
     # not the direct ruling, however many anchors it carries
     _neighbour_subj = {"رضاع", "شیر", "بانک", "وام", "ربا",
-                       "طلاق", "عدّه", "عده", "نیابت", "قربانی"}
+                       "طلاق", "عدّه", "عده", "نیابت", "قربانی",
+                       "سفر", "مسافر", "ظهار", "مصیبت"}
     _head_toks = set(content_tokens(
         " ".join((s or "").split()[:14])))
     if (_head_toks & _neighbour_subj) - set(
@@ -3572,6 +3575,12 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     if (toks & _neighbour_subj) - set(content_tokens(q)) \
             and toks & _RULING_WORDS:
         sc -= 6.0
+    # catalog entry head («اسم فارسی: … اسم عربی: … اسم
+    # علمی: …») is a species list, not the ruling (ماهی
+    # بدون فلس head, daily 2026-12-31)
+    if sum(1 for w in ("اسم فارسی", "اسم عربی", "اسم انگلیسی",
+                       "اسم علمی") if w in (s or "")) >= 2:
+        sc -= 10.0
     return sc
 
 
@@ -13146,7 +13155,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 204  # v147 thin-collapse guard, direct heads, related dedupe, QA both ways
+_ANSWER_LOGIC_VERSION = 205  # v147 thin-collapse guard, direct heads, related dedupe, QA both ways
 
 _CACHE_PURGED = [False]
 
@@ -14360,6 +14369,16 @@ def _facet_supplement(query: str, result: dict,
                     if not any(_syn_match(sent, {t, "ال" + t})
                                for t in missing):
                         continue
+                    if "کفاره" in query and set(
+                            content_tokens(query)) & {
+                            "قسم", "یمین", "سوگند", "حلف"}:
+                        _st2 = set(content_tokens(sent))
+                        if not (_st2 & {"قسم", "یمین", "سوگند",
+                                        "حلف"}) and not (
+                                {"اطعام", "ده"} <= _st2
+                                and _st2 & {"مسکین", "مساکین"}):
+                            continue  # مصیبت/ظهار kafara must
+                            # not supplement قسم (live v147)
                     if _secondary_sentence(query, sent):
                         continue  # a quoted question / other
                         # subtype never supplements the head
