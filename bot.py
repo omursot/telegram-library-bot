@@ -30,14 +30,14 @@ from app.store import get_chunk, get_mode, list_sources, log_qa, recent_qa, set_
 load_dotenv()
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 
-# Library asset release shipped with this code (v110: +«لمن الملك اليوم»,
-# 8,061 sources / 456,952 chunks). Railway dashboard variables still
+# Library asset release shipped with this code (+«از تبار مهر»,
+# 8,062 sources / 457,843 chunks). Railway dashboard variables still
 # point at the v3 assets and cannot be edited from here, so a stale
 # (older-release) LIBRARY_DB_URL / EMBEDDINGS_URL / FTS_URL is ignored
 # in favour of the matching asset below; a same-or-newer dashboard
 # variable still wins. Bump _ASSET_RELEASE with every library change
 # so code, library, embeddings and FTS always swap together.
-_ASSET_RELEASE = 5
+_ASSET_RELEASE = 7
 _ASSET_BASE = ("https://github.com/omursot/telegram-library-bot"
                f"/releases/download/v{_ASSET_RELEASE}")
 
@@ -257,7 +257,7 @@ def ensure_phrase_asset():
     phrase_df table inside the FTS asset remains as fallback."""
     url = os.getenv("PHRASE_HASH_URL") or (
         "https://github.com/omursot/telegram-library-bot"
-        "/releases/download/v6/phrase_hash.bin.gz")
+        "/releases/download/v7/phrase_hash.bin.gz")
     from app.retrieval import _phrase_asset_path
     dest = _phrase_asset_path()
     marker = dest + ".url"
