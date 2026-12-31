@@ -13107,7 +13107,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 202  # v123 nas/ejare/kowsar heads, supplement break, wide budget
+_ANSWER_LOGIC_VERSION = 203  # v146 ejare principle supplement, thin surah tafsir
 
 _CACHE_PURGED = [False]
 
@@ -13939,7 +13939,11 @@ def _substance_score(query: str, result: dict,
     # interpretation facet: تفسیر/معنای آیه needs an explanation,
     # not a lone quote / single claim
     if ("تفسیر" in _q or "معنای آیه" in _q or "معنی آیه" in _q) \
-            and (claims <= 1 or len(_ans_plain) < 350):
+            and (claims <= 1 or len(_ans_plain) < 350
+                 or ("سوره" in _q and len(_ans_plain) < 700)):
+        # کوثر live v145: prune removed شارون body and left
+        # 245 chars (نهری در بهشت + مستندات) passing every
+        # floor; a named-surah tafsir that thin is incomplete
         failures.append("interpretation_thin")
     # time facet: a «چه زمانی» clause answered without any time
     # marker has not answered that part (زکات فطره multi-part)
@@ -14320,7 +14324,17 @@ def _facet_supplement(query: str, result: dict,
                     if not (anchors & set(
                             content_tokens(sent))) and not any(
                             w in sent for w in (
-                                "برای", "هدف", "منظور")):
+                                "برای", "هدف", "منظور")) and not (
+                            set(content_tokens(sent)) & {
+                                "یاری", "معاونت"}
+                            and set(content_tokens(sent)) & {
+                                "ظالم", "گناه"}
+                            and "جایز" in set(
+                                content_tokens(sent))):
+                        # principle sentence («یاری ظالم در
+                        # ستمش جایز نیست») carries no اجاره
+                        # anchor; it is the citable ruling head
+                        # for forbidden-purpose questions
                         continue
                     if (not _sentence_readable(sent)
                             or _seam_drop(sent)) and not (
@@ -15191,25 +15205,32 @@ def _missing_facet_terms(query: str, fail: list,
         # general direct-head terms (v122): the rarest topic
         # anchor plus the shape word the direct sentence binds
         # it to (ruling / narrative / enumeration)
+        if "حکم" in (query or "") and "حرام" in (query or ""):
+            # principle terms first: supplement receives
+            # missing[:2], and [اجاره, حرام] structurally
+            # excluded the یاری ظالم principle sentence,
+            # which carries neither word (live v145)
+            terms += [t for t in ("یاری", "ظالم")
+                      if t not in terms]
         _rare = _rarest_anchor(query)
         if _rare and _rare not in terms:
             terms.append(_rare)
-        if "حکم" in (query or "") and "حرام" in (query or ""):
-            # supplement must see the forbidden facet, else
-            # any اجاره sentence wins (bank, v123)
-            terms += [t for t in ("حرام", "یاری", "ظالم")
-                      if t not in terms]
         if any(w in (query or "") for w in ("شهادت", "وفات")):
             terms += [t for t in ("مسموم", "قتل", "ضربت")
                       if t not in terms]
         if "نماز" in (query or "") and "مسافر" in (query or ""):
             terms += [t for t in ("شکسته", "تمام")
                       if t not in terms]
-    if "surah_tafsir_missing" in fail:
+    if "surah_tafsir_missing" in fail or \
+            "interpretation_thin" in fail:
         _sm = re.search(r"سوره\s+([\u0600-\u06FF]+)",
                         query or "")
         if _sm:
             terms.append(_sm.group(1))
+        # meaning vocabulary of the tafsir itself, absent
+        # from the thin answer (کوثر: فاطمه/خیر کثیر, v145)
+        terms += [t for t in ("فاطمه", "خیر", "یعنی", "مراد")
+                  if t not in ans_toks and t not in terms]
     if "time_missing" in fail:
         terms += [t for t in ("هلال", "عید")
                   if t not in ans_toks]

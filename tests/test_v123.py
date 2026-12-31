@@ -32,3 +32,13 @@ prin = "یاری ظالم در ستمش جایز نیست و اجاره دادن
 assert _direct_head_score(qe, prin) > _direct_head_score(qe, bank), (
     _direct_head_score(qe, prin), _direct_head_score(qe, bank))
 print("test_v123 ok")
+
+from app.answer import _missing_facet_terms
+_mt = _missing_facet_terms("حکم اجاره دادن خانه برای کار حرام چیست؟",
+                           ["head_missing"], "اجاره‌بها به همان مبلغ است")
+assert _mt[:2] == ["یاری", "ظالم"], _mt
+_mt2 = _missing_facet_terms("تفسیر سوره کوثر چیست و کوثر یعنی چه؟",
+                            ["interpretation_thin"],
+                            "کوثر یعنی نهری در بهشت است")
+assert "فاطمه" in _mt2 and "خیر" in _mt2, _mt2
+print("test_v146 ok")
