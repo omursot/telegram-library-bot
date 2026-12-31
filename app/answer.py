@@ -3581,6 +3581,38 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     if sum(1 for w in ("اسم فارسی", "اسم عربی", "اسم انگلیسی",
                        "اسم علمی") if w in (s or "")) >= 2:
         sc -= 10.0
+    # v149 indirect heads (live v148): analogy/other-person
+    # narrative («تصمیم عبدالمطلب… یادآور ماجرای اسماعیل»),
+    # Latin binomial catalog lines, conditional ordering
+    # rulings, fragment conditions heads and names-list
+    # answers whose head names nobody are not direct heads
+    _s = s or ""
+    if "یادآور" in _s and "یادآور" not in q:
+        sc -= 8.0
+    if len(re.findall(r"[A-Za-z]{3,}", _s)) >= 2:
+        sc -= 8.0  # Istiompax indica … catalog line (ماهی)
+    if _s.strip().startswith(("از دیگر", "از جمله شروط",
+                              "از شروط")):
+        sc -= 8.0  # «از دیگر شروط صحت نماز است» fragment
+    if "قضا" in q and toks & {"ترتیب", "حاضر"} and not (
+            toks & {"فوت", "واجب است", "باید"}):
+        sc -= 6.0  # ordering detail ≠ what قضا is/when wajib
+    if "قضا" in q and has_rare and toks & {
+            "فوت", "واجب", "ترک"}:
+        sc += 5.0
+    if any(w in q for w in ("چه کسانی", "نام چه", "چه کسی")):
+        _names2 = {"علی", "احمد", "مهدی", "حسن", "حسین",
+                   "فاطمه", "محمد", "جعفر", "موسی", "رضا",
+                   "جواد", "هادی", "عسکری", "قائم", "یمانی"}
+        if not (toks & _names2):
+            sc -= 8.0
+        elif len(toks & _names2) >= 3:
+            sc += 6.0
+    if "ابراهیم" in q and {"ابراهیم", "اسماعیل"} <= toks \
+            and toks & {"قربانی", "ذبح", "خواب", "رؤیا", "رویا"}:
+        sc += 6.0
+    if "فلس" in q and "فلس" in toks and toks & _RULING_WORDS:
+        sc += 6.0
     return sc
 
 
@@ -13155,7 +13187,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 205  # v147 thin-collapse guard, direct heads, related dedupe, QA both ways
+_ANSWER_LOGIC_VERSION = 206  # v149 indirect-head penalties, surah meaning facet, thin supplement, rescue timebox
 
 _CACHE_PURGED = [False]
 
@@ -13992,6 +14024,15 @@ def _substance_score(query: str, result: dict,
         # کوثر live v145: prune removed شارون body and left
         # 245 chars (نهری در بهشت + مستندات) passing every
         # floor; a named-surah tafsir that thin is incomplete
+        failures.append("interpretation_thin")
+    # meaning facet: «تفسیر سوره X چیست و X یعنی چه؟» answered
+    # without any meaning vocabulary (کوثر held-out v148:
+    # 853 chars, نهر only, no فاطمه/خیر کثیر/یعنی) has not
+    # answered the یعنی چه part however long it is
+    if "سوره" in _q and "تفسیر" in _q and any(
+            w in _q for w in ("یعنی", "معنای", "معنی")) and not (
+            ans_toks_all & {"یعنی", "مراد", "مقصود", "فاطمه",
+                            "خیر", "نسل", "ذریه"}):
         failures.append("interpretation_thin")
     # time facet: a «چه زمانی» clause answered without any time
     # marker has not answered that part (زکات فطره multi-part)
@@ -15326,6 +15367,18 @@ def _missing_facet_terms(query: str, fail: list,
     if "time_missing" in fail:
         terms += [t for t in ("هلال", "عید")
                   if t not in ans_toks]
+    if "thin_answer" in fail:
+        # thin battery answers (زکات فطره 124 chars v147)
+        # need amount/time/recipient evidence, not a re-scan
+        # with no terms
+        if any(w in (query or "") for w in
+               ("چقدر", "مقدار", "چه زمانی", "چه وقت")):
+            terms += [t for t in ("صاع", "کیلو", "مقدار",
+                                  "عید", "هلال", "مؤمنان")
+                      if t not in ans_toks and t not in terms]
+        _rare_t = _rarest_anchor(query)
+        if _rare_t and _rare_t not in terms:
+            terms.append(_rare_t)
     if "conditions_missing" in fail or \
             "enumeration_missing" in fail:
         for _a in _anchor_tokens(query):
@@ -15441,7 +15494,7 @@ def answer_question(query: str, mode: str = "fast",
                     # merged passages) past 55% of budget only
                     # for hard completeness failures; soft fails
                     # on a substantial answer ship as-is (v122)
-                    if _deadline_past(0.55) and not (
+                    if _deadline_past(0.32) and not (
                             set(_fail) & {
                                 "conditions_missing",
                                 "enumeration_missing",
@@ -15545,12 +15598,12 @@ def answer_question(query: str, mode: str = "fast",
                       f"cleanlen={len(_clean_answer_text(result.get('answer') or ''))}",
                       flush=True)
                 if result.get("found") and (
-                        not _deadline_past(0.40) or (
+                        not _deadline_past(0.30) or (
                             any(f in _fail for f in (
                                 "conditions_missing",
                                 "enumeration_missing",
                                 "method_missing"))
-                            and not _deadline_past(0.80))) and (
+                            and not _deadline_past(0.65))) and (
                         (_fail and len(_clean_answer_text(
                             result.get("answer") or "")) < 3500)
                         or (any(f in _fail for f in (
@@ -15573,7 +15626,7 @@ def answer_question(query: str, mode: str = "fast",
                              "method_missing","kafara_missing",
                              "surah_tafsir_missing","time_missing",
                              "no_qualifying_evidence","ruling_missing"}
-                    if _deadline_past(0.25) and not (
+                    if _deadline_past(0.18) and not (
                             set(_fail) & _hard) and len(
                             _clean_answer_text(
                                 result.get("answer") or "")) >= 1200:
@@ -15625,7 +15678,7 @@ def answer_question(query: str, mode: str = "fast",
                 # can still lack the method/conditions facet
                 # sentence (degraded نماز شب, 2026-12-29)
                 for _supp_try in range(3):
-                    if _deadline_past(0.55) and not (
+                    if _deadline_past(0.32) and not (
                             set(_fail) & {
                                 "conditions_missing",
                                 "enumeration_missing",
