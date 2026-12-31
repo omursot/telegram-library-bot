@@ -3589,6 +3589,52 @@ def _secondary_sentence(query: str, s: str) -> bool:
     if ((_chapters & _subj) - _qtoks_s) and not (
             _stoks & _topic_forms_l):
         return True
+    # book-promotion / reading advice is not tafsir evidence
+    # («حتما کتاب گزیده‌ای از تفسیر سوره فاتحه را مطالعه کنید»
+    # filled the نصر body, live v161)
+    if any(x in (s or "") for x in (
+            "مطالعه کنید", "حتما کتاب", "حتماً کتاب",
+            "آشنا بشوید", "برتری علمی", "مقایسه تفسیر",
+            "دهها بار آن را مطالعه", "ده‌ها بار آن را مطالعه")):
+        return True
+    # Arabic bibliography / imprint («الناشر: دار الكتب
+    # العلمية سنة النشر» headed نصر body, live v161)
+    if sum(1 for x in ("الناشر", "دار الكتب", "سنة النشر",
+                       "دار الفكر", "تحقيق", "صاحب كتاب",
+                       "صاحب کتاب")
+           if x in (s or "")) >= 2 or (
+            any(x in (s or "") for x in ("صاحب كتاب", "صاحب کتاب"))
+            and not (_stoks & {"یعنی", "مراد", "تفسیر", "آیه"})):
+        return True
+    # virtue bound to another topic («فضیلت نماز جمعه» in a
+    # نماز شب answer, supplement v161): فضیلت/ثواب of a named
+    # other prayer/topic absent from the question, while the
+    # asked specific anchor never appears
+    if (_stoks & {"فضیلت", "ثواب"}) and not (
+            _stoks & {t for t in _topic_forms_of(query)
+                      if t not in ("نماز", "فضیلت", "ثواب",
+                                   "حکم", "چیست")}):
+        _others_v = {"جمعه", "ظهر", "عصر", "مغرب", "عشا",
+                     "صبح", "روزه", "حج", "زکات", "خمس"}
+        if (_others_v & _stoks) - _qtoks_s:
+            return True
+    # salutation / asker preamble («آقا و مولای من، شنیده‌ام
+    # که شما جواز خوردن…» headed میگو, live v161)
+    if any(x in (s or "") for x in (
+            "آقا و مولای من", "شنیده‌ام که شما",
+            "شنیده ام که شما", "عرض می‌کنم خدمت",
+            "خدمت شما عرض")) and not (
+            _rarest_anchor(query)
+            and _rarest_anchor(query) in (s or "")):
+        return True
+    # definition fragment instead of the ruling («تکه های
+    # سفت ایست که … پوست ماهی را : فلس می پوشاند» headed
+    # ماهی بدون فلس, live v161)
+    if any(w in (query or "") for w in ("حکم", "خوردن")) and not (
+            _stoks & _RULING_WORDS) and (
+            " : " in (s or "") or "می پوشاند" in (s or "")
+            or "می‌پوشاند" in (s or "")):
+        return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
 
@@ -3897,6 +3943,32 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     _chapters_h = {"خمس", "زکات", "اعتکاف", "طلاق", "رضاع",
                    "ربا", "نیابت", "قربانی", "ظهار", "ارث"}
     if (_chapters_h & _subj_h) - set(content_tokens(q)):
+        sc -= 10.0
+    # v162 heads (live v161): salutation preamble, promo,
+    # Arabic-dominant head for a Persian question, ruling
+    # question headed by a non-ruling definition, and a head
+    # carrying none of the rare topic (نماز شب sentence headed
+    # نماز قضا; اعتکاف headed قضای پدر)
+    if any(x in _s for x in ("آقا و مولای من", "شنیده‌ام که شما",
+                             "مطالعه کنید", "حتما کتاب")):
+        sc -= 12.0
+    if not _arabic_dominant(q) and _arabic_dominant(_s):
+        sc -= 10.0
+    if any(w in q for w in ("حکم", "خوردن")) and not (
+            toks & _RULING_WORDS) and not _facet_carrying(
+            query, s):
+        sc -= 5.0
+    if rare and not has_rare and not _scope_intent(query) \
+            and not _facet_carrying(query, s) and not (
+            toks & {"یاری", "معاونت"} and toks & {"ظالم", "گناه"}):
+        sc -= 6.0
+    if re.match(r"\s*(ولی|اما)\s+(مبحث|فصل|باب)\b", _s) \
+            or _s.strip().startswith(("از دوت", "از دو تا دیگر")):
+        sc -= 10.0  # garbled/contents head (طلاق/ستاره v161)
+    if (_st_v := toks & {"فضیلت", "ثواب"}) and (
+            {"جمعه", "ظهر", "عصر", "مغرب", "عشا"} & toks) \
+            and not ({"جمعه", "ظهر", "عصر", "مغرب", "عشا"}
+                     & set(content_tokens(q))):
         sc -= 10.0
     return sc
 
@@ -4557,6 +4629,8 @@ _FACET_TERMS = {
     "ربا": [("حرام",)],
     "اجاره": [("حرام", "یاری")],
     "ماهی": [("حرام", "مکروه")],
+    "قضا": [("فوت", "ترک")],
+    "نصر": [("فتح", "پیروزی", "یاری")],
 }
 
 
@@ -13916,7 +13990,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 217  # v161 facet vocabulary + ruling/quantity supplement, narrative/anecdote/list heads, QA heading-first, facet sentence protected in final gate
+_ANSWER_LOGIC_VERSION = 218  # v162 promo/bibliography/salutation secondary, virtue bound to topic, Arabic/rare-absent/non-ruling heads, قضا/نصر facet terms
 
 _CACHE_PURGED = [False]
 
@@ -14896,8 +14970,18 @@ def _substance_score(query: str, result: dict,
                 failures.append("kafara_missing")
     # virtue facet
     if any(w in _q for w in ("فضیلت", "ثواب", "پاداش")):
-        if not (ans_toks_all & {"فضیلت", "ثواب", "پاداش", "برتر",
-                                 "بهتر", "افضل", "مقام", "درجه"}):
+        _virt = {"فضیلت", "ثواب", "پاداش", "برتر",
+                 "بهتر", "افضل", "مقام", "درجه"}
+        _spec_v = {t for t in _anchors
+                   if t not in ("فضیلت", "ثواب", "پاداش", "نماز")
+                   and _token_df(t) <= _specific_df_cap()}
+        # virtue must bind the asked topic: «فضیلت نماز جمعه»
+        # does not answer فضیلت نماز شب (live v161)
+        if not (ans_toks_all & _virt) or (
+                _spec_v and not any(
+                    (set(content_tokens(_s)) & _virt)
+                    and (set(content_tokens(_s)) & _spec_v)
+                    for _s in _ans_sents)):
             failures.append("virtue_missing")
     # method facet
     if any(w in _q for w in ("چگونه", "چطور", "کیفیت")):
@@ -15221,6 +15305,17 @@ def _facet_supplement(query: str, result: dict,
                                         _rare_s, [])
                                     if " " not in x}):
                             continue  # فایده of something else
+                    if any(t in missing for t in (
+                            "فضیلت", "ثواب")):
+                        _spec_s = {t for t in anchors
+                                   if t not in ("فضیلت", "ثواب",
+                                                "نماز", "حکم")
+                                   and _token_df(t)
+                                   <= _specific_df_cap()}
+                        if _spec_s and not (
+                                set(content_tokens(sent))
+                                & _spec_s):
+                            continue  # فضیلت of another topic
                     if re.match(r"\s*(با|در|به|از)\s+(فقط\s+)?"
                                 r"(می‌شود|میشود|است)\s+را\b",
                                 sent or ""):
@@ -15545,6 +15640,9 @@ def _clean_answer_text_raw(text: str) -> str:
     if _pm:
         _prefix = "بر اساس منابع: "
         text = text[_pm.end():]
+        # a second lead-in spliced mid-answer («… [۲]. بر اساس
+        # منابع: 1983م …» in نصر, live v161) is furniture too
+        text = re.sub(r"بر اساس منابع\s*[:：]\s*", "", text)
         if not text.strip():
             return _prefix.rstrip()
 
@@ -16204,6 +16302,19 @@ def _missing_facet_terms(query: str, fail: list,
         terms += [t for t in ("شفع", "وتر", "یازده")
                   if t not in ans_toks
                   and ("ال" + t) not in ans_toks]
+    if "virtue_missing" in fail:
+        terms += [t for t in ("فضیلت", "ثواب")
+                  if t not in ans_toks and t not in terms]
+        _rare_v = _rarest_anchor(query)
+        if _rare_v and _rare_v not in terms:
+            terms.append(_rare_v)
+        if "نماز" in (query or "") and "شب" in (query or ""):
+            terms = [t for t in ("شفع", "وتر")
+                     if t not in terms] + terms
+    if "method_missing" in fail and "نماز" in (query or "") \
+            and "شب" in (query or ""):
+        terms = [t for t in ("هشت", "شفع", "وتر")
+                 if t not in terms] + terms
     if "kafara_missing" in fail:
         terms += [t for t in ("اطعام", "مسکین")
                   if t not in ans_toks]
@@ -17150,8 +17261,7 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
                 # pool chunk) just to score relevance cost ~49s
                 # of a 53s رجعت answer (2026-12-19). Embeddings
                 # for the whole pool run in one batched pass.
-                from .embeddings import embed_texts as _emb4, \
-                    _embed_query as _eq4
+                from .embeddings import sentence_scores as _ss4
                 _sem_of = {}
                 _all_sents: list[str] = []
                 _spans: list[tuple[str, int, int]] = []
@@ -17173,11 +17283,12 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
                                    len(_all_sents) + len(_cs)))
                     _all_sents.extend(_cs)
                 if _all_sents:
-                    _vecs = _emb4(_all_sents)
-                    _qv = _eq4(query)
-                    _sims = _vecs @ _qv
+                    # cached sentence vectors: raw embed_texts
+                    # re-embedded the whole pool every question
+                    # and every rescue (weight med 3.4s, v161)
+                    _sims = _ss4(query, _all_sents)
                     for _cid, _a, _b in _spans:
-                        _sem_of[_cid] = float(_sims[_a:_b].max()) \
+                        _sem_of[_cid] = float(max(_sims[_a:_b])) \
                             if _b > _a else 0.0
             except Exception:
                 _sem_of = {}
