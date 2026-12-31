@@ -5065,6 +5065,21 @@ def _scope_kept(query: str, pool: list, related: list) -> list:
     return out
 
 
+def _scope_filter(query: str, pool: list) -> list:
+    """Restrict a rescue/supplement pool to the named book for
+    «در کتاب X چه آمده / کتاب X درباره چیست» questions: the
+    wide/supplement scans otherwise reintroduce generic-topic
+    chunks from other books (خاطره head, live v157)."""
+    nb = _named_book(query)
+    if not nb or not (_ABOUT_BOOK_RE.search(query or "")
+                      or "در کتاب" in (query or "")
+                      or _anecdote_intent(query)):
+        return pool
+    named = [(ch, sc) for ch, sc in pool
+             if ch.source_id in set(nb[1])]
+    return named if len(named) >= 2 else pool
+
+
 def _pointer_followup(query: str, hits: list[tuple[Chunk, float]]) -> list[tuple[Chunk, float]]:
     """If a top hit only *points* to the answer in another book by question
     number (e.g. «در جلد سوم متشابهات مطرح گردید / پرسش83: معنای قبله...»),
@@ -13591,7 +13606,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 213  # v153 speed: 429 breaker/no sleep-retry, memoised ground/supplement; prayer/catalog/TOC/anecdote heads, surah facet+thin, clause terms
+_ANSWER_LOGIC_VERSION = 214  # v153 speed: 429 breaker/no sleep-retry, memoised ground/supplement; prayer/catalog/TOC/anecdote heads, surah facet+thin, clause terms
 
 _CACHE_PURGED = [False]
 
@@ -14762,6 +14777,7 @@ def _extractive_rescue(query: str, result: dict,
             if ch.id not in _seen:
                 _seen.add(ch.id)
                 _pool.append((ch, sc))
+        _pool = _scope_filter(query, _pool)
         _pool = _order_by_priority(_pool)
         text, used = _extractive_answer(
             query, _pool, max_sentences=14, judged=judged)
@@ -14810,7 +14826,7 @@ def _facet_supplement(query: str, result: dict,
                         if _ch.id not in _seen_w:
                             _seen_w.add(_ch.id)
                             _wide_pool.append((_ch, _sc))
-            _pools.append((_wide_pool, True))
+            _pools.append((_scope_filter(query, _wide_pool), True))
         except Exception:
             pass
         for _pool_i, (pool, is_related) in enumerate(_pools):
@@ -15091,6 +15107,7 @@ def _wide_rescue(query: str, result: dict):
                     _protect |= set(_t.split())
         pool = _diversify(pool, limit=28, per_source=3,
                           protect_terms=_protect)
+        pool = _scope_filter(query, pool)
         pool = _order_by_priority(pool)
         if not pool:
             return None
