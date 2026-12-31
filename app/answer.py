@@ -3673,6 +3673,41 @@ def _secondary_sentence(query: str, s: str) -> bool:
             and not (_stoks & {"مصافحه", "دست‌دادن"}) \
             and "دست دادن" not in (s or ""):
         return True
+    # single contents-list entry («سید طالب صافی، ۱ خاطره»):
+    # split_sentences breaks the list at ؛ so the >=2 rule
+    # above never sees it whole (تواضع fresh v162/v163)
+    if re.fullmatch(r"[^.؟]{0,60}[0-9۰-۹]+\s+خاطره\s*(?:\[[0-9۰-۹]+\])?\s*[؛;.]?",
+                    (s or "").strip()):
+        return True
+    # garbled Arabic splice in a Persian answer («للنيب ا٤بوعود
+    # النصر من السورة عليو…» نصر 2nd sentence, live v163):
+    # Arabic-Indic digits inside words / broken glyphs are
+    # extraction damage, never readable evidence
+    if re.search(r"[\u0600-\u06FF][٠-٩]|[٠-٩][\u0600-\u06FF]", s or "") \
+            or any(c in (s or "") for c in "ؿؾؼ�"):
+        return True
+    # neighbouring chapter without the asked act: غسل میت /
+    # حجاب discussion in a دست دادن / یونس answer
+    if "دست دادن" in (query or "") and any(
+            x in (s or "") for x in ("غسل دهد", "غسل دادن",
+                                     "میت", "حنوط")) \
+            and "دست دادن" not in (s or "") \
+            and "مصافحه" not in (s or ""):
+        return True
+    # surah-tafsir narrative anecdote / generic tafsir promo
+    # (اخلاص headed by ابراهیم منجنیق narrative; ماعون body
+    # «علم تفسیر از مهم‌ترین علوم اسلامی است», live v163)
+    if "تفسیر" in (query or "") and any(
+            x in (s or "") for x in (
+                "منجنیق", "علم تفسیر از مهم‌ترین",
+                "علم تفسیر از مهمترین", "پرده برداری از حقایق",
+                "پرده‌برداری از حقایق")):
+        return True
+    # fragment reference line («بلكه پس از مقدماتی واقعی به
+    # وقوع (1) ماعون، 1 تا7») is not a sentence of tafsir
+    if re.search(r"\([0-9۰-۹]+\)\s*\S+\s*[،,]\s*[0-9۰-۹]+\s+تا\s*[0-9۰-۹]+\s*$",
+                 (s or "").strip()):
+        return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
 
@@ -4697,8 +4732,23 @@ def _synonym_expansions(query: str) -> list[str]:
     out = []
     if "عرش" in (query or ""):
         out += ["الرحمن على العرش استوى",
-                "استواء بر عرش یعنی",
-                "عرش خدا مراد از استواء"]
+                "العرش يعني بناء عرش الله هو الخلق",
+                "عرش خدا عالم خلق دین خدا",
+                "استواء بر عرش یعنی"]
+    if "دست دادن" in (query or "") or "مصافحه" in (query or ""):
+        out += ["مصافحه با زن نامحرم لمس بدن نامحرم حرام",
+                "دست دادن نامحرم جایز نیست"]
+    if "توبه" in (query or ""):
+        out += ["توبه پشیمانی ترک گناه بازگشت به خدا",
+                "شرایط پذیرش توبه ندامت"]
+    if "یونس" in (query or ""):
+        out += ["یونس سوار کشتی شد نهنگ او را بلعید قوم خود",
+                "یونس در شکم ماهی تسبیح کرد نجات یافت"]
+    if "امر به معروف" in (query or ""):
+        out += ["شروط چهارگانه نهی از منکر مفسده ضرر تأثیر"]
+    if "اخلاص" in (query or "") or "توحید" in (query or ""):
+        out += ["الله الصمد یعنی نقص و خللی در او نیست",
+                "قل هو الله احد یگانگی ذات"]
     if "حج" in (query or "") and "استطاعت" in (query or ""):
         # conditions-template expansions («ارکان استطاعت»)
         # filled the pool with unrelated chapters and the
@@ -14037,7 +14087,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 219  # v162 promo/bibliography/salutation secondary, virtue bound to topic, Arabic/rare-absent/non-ruling heads, قضا/نصر facet terms
+_ANSWER_LOGIC_VERSION = 220  # v164 prune never restores secondary, garbled-Arabic/duplicate body drop, fresh-topic expansions
 
 _CACHE_PURGED = [False]
 
@@ -16094,7 +16144,8 @@ def _prune_secondary(query: str, ans: str) -> str:
             return ans
         kept = [p for p in pieces
                 if not _secondary_sentence(query, p)
-                or _facet_carrying(query, p)]
+                or (_facet_carrying(query, p)
+                    and _direct_head_score(query, p) > 0)]
         # body topic-binding (بادمجان live 2026-12-31: correct
         # head, then pork/chicken/hemp/khums filler): when the
         # question has a rare topic anchor and at least two
@@ -16116,6 +16167,12 @@ def _prune_secondary(query: str, ans: str) -> str:
                             r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
                             r"هفتم|هشتم|نهم|دهم)\s*[:：]", p)
                         or _direct_head_score(query, p) > 6]
+        _seen0, _dd0 = set(), []
+        for _p in kept:
+            _k0 = re.sub(r"\[[0-9۰-۹٠-٩]+\]", "", _p).strip()
+            if _k0 and _k0 not in _seen0:
+                _seen0.add(_k0); _dd0.append(_p)
+        kept = _dd0
         if len(kept) == len(pieces):
             return ans
         # v147 collapse guard: pruning after substance checks
@@ -16145,11 +16202,20 @@ def _prune_secondary(query: str, ans: str) -> str:
         # body sentence (کوثر شارون survived this guard: kept
         # 2 direct, pieces[0] clean, whole prune discarded —
         # test_v123 red on v158, live شارون body)
-        if len(kept) < 3 and not (
-                len(kept) >= 2
-                and sum(len(k) for k in kept) >= 80
-                and _direct_head_score(query, kept[0]) > 0):
-            return ans
+        if not kept:
+            # every sentence was secondary: a short honest
+            # body beats restoring filler (کوثر شارون head
+            # survived exactly through this return, v163)
+            return NOT_FOUND
+        # len(kept)<3 no longer returns the unpruned answer:
+        # that guard re-shipped شارون/نگاه/سهام heads whenever
+        # pruning left a thin-but-clean body (live v162/v163)
+        _seen_k, _dedup = set(), []
+        for _p in kept:
+            _k = re.sub(r"\[[0-9۰-۹٠-٩]+\]", "", _p).strip()
+            if _k and _k not in _seen_k:
+                _seen_k.add(_k); _dedup.append(_p)
+        kept = _dedup
         print(f"prune secondary: {len(pieces)}->{len(kept)}",
               flush=True)
         return prefix + " ".join(kept)
@@ -16518,8 +16584,8 @@ def answer_question(query: str, mode: str = "fast",
                     _pre_c = _clean_answer_text(cached["answer"])
                     _fin_c = _head_direct_first(
                         query, _prune_secondary(query, _pre_c))
-                    if len(_pre_c) >= 700 and len(_fin_c) < 250:
-                        _fin_c = _head_direct_first(query, _pre_c)
+                    # never restore the unpruned body: it
+                    # re-ships secondary filler (v164)
                     cached["answer"] = _fin_c
                 _rel_before = [ch.id for ch, _ in
                                cached.get("related") or []]
@@ -16879,9 +16945,7 @@ def answer_question(query: str, mode: str = "fast",
             # v147: final reader gate runs after substance
             # rescue; it must never collapse a substantial
             # answer into a thin one (live v146 83-109 chars)
-            if len(_pre_final) >= 700 and len(_final) < 250:
-                _final = _head_direct_first(query, _pre_final)
-            elif len(_pre_final) >= 700 and len(_final) < 700:
+            if len(_pre_final) >= 700 and len(_final) < 700:
                 # prune/head collapsed a substantial answer to
                 # thin (یس 2611 -> 472 local v161): restore the
                 # most direct dropped sentences until substantial
