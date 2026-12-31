@@ -3379,7 +3379,8 @@ def _secondary_sentence(query: str, s: str) -> bool:
     # table-of-contents listing («مبحث اول: متن وصیت… مبحث
     # دوم: پاسخ به اشکالات…») is never answer body (وصیت head,
     # speed-watch 2026-12-31)
-    if len(re.findall(r"(?:مبحث|فصل|باب|بخش)\s+(?:اول|دوم|سوم|چهارم|پنجم|ششم)\s*[:：]", s or "")) >= 2:
+    if len(re.findall(r"(?:مبحث|فصل|باب|بخش)\s+(?:اول|دوم|سوم|چهارم|پنجم|ششم)\s*[:：]", s or "")) >= 2 \
+            or "مباحث این فصل" in (s or ""):
         return True
     if _other_kafara_sentence(query, s):
         return True
@@ -3595,10 +3596,10 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # rulings, fragment conditions heads and names-list
     # answers whose head names nobody are not direct heads
     _s = s or ""
-    if "یادآور" in _s and "یادآور" not in q:
-        sc -= 8.0
+    if ("یادآور" in _s or "همانند تصمیم" in _s or "عبدالمطلب" in _s) and "عبدالمطلب" not in q:
+        sc -= 10.0
     if len(re.findall(r"[A-Za-z]{3,}", _s)) >= 2:
-        sc -= 8.0  # Istiompax indica … catalog line (ماهی)
+        sc -= 16.0  # Istiompax indica … catalog line (ماهی)
     if _s.strip().startswith(("از دیگر", "از جمله شروط",
                               "از شروط")):
         sc -= 8.0  # «از دیگر شروط صحت نماز است» fragment
@@ -3606,7 +3607,7 @@ def _direct_head_score_raw(query: str, s: str) -> float:
             toks & {"فوت", "واجب است", "باید"}):
         sc -= 6.0  # ordering detail ≠ what قضا is/when wajib
     if "قضا" in q and has_rare and toks & {
-            "فوت", "واجب", "ترک"}:
+            "فوت", "ترک"}:
         sc += 5.0
     if any(w in q for w in ("چه کسانی", "نام چه", "چه کسی")):
         _names2 = {"علی", "احمد", "مهدی", "حسن", "حسین",
@@ -13195,7 +13196,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 207  # v149 indirect-head penalties, surah meaning facet, thin supplement, rescue timebox
+_ANSWER_LOGIC_VERSION = 208  # v149 indirect-head penalties, surah meaning facet, thin supplement, rescue timebox
 
 _CACHE_PURGED = [False]
 
