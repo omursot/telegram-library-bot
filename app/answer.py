@@ -3635,6 +3635,44 @@ def _secondary_sentence(query: str, s: str) -> bool:
             " : " in (s or "") or "می پوشاند" in (s or "")
             or "می‌پوشاند" in (s or "")):
         return True
+    # other-surah tafsir («در تفسیر سوره‌ی عصر فرموده‌ای»
+    # headed ماعون, fresh v162): a sentence about a different
+    # named surah, asked surah absent, is not this tafsir
+    _sm_s = re.search(r"سوره[\s\u200c]*([\u0600-\u06FF]+)",
+                      query or "")
+    if _sm_s and "تفسیر" in (query or ""):
+        _other_surahs = set(re.findall(
+            r"سوره[\s\u200c\u0640]*([\u0600-\u06FF]+)",
+            s or "")) - {_sm_s.group(1)}
+        if _other_surahs and _sm_s.group(1) not in (s or ""):
+            return True
+    # other named prayer («نماز شب، هشت رکعت» headed نماز
+    # جعفر طیار, fresh v162)
+    _prayers = {"شب", "جمعه", "جعفر", "میت", "آیات", "غفیله",
+                "شکر", "زیارت", "صبح", "ظهر", "عصر", "مغرب",
+                "عشا", "قضا", "مسافر", "نافله"}
+    _pm_s = re.findall(r"نماز\s+([\u0600-\u06FF]+)", s or "")
+    _pm_q = set(re.findall(r"نماز\s+([\u0600-\u06FF]+)",
+                           query or ""))
+    if _pm_q and _pm_s and not (set(_pm_s) & _pm_q) and not (
+            _stoks & _pm_q):
+        return True
+    # example / opinion-survey openings («بهعنوان مثال اگر
+    # سرمایه گذاری… سهام» headed توبه; «نظر دوم: تعدادی از
+    # مفسرین» headed یونس, fresh v162)
+    if re.match(r"\s*(به\s?عنوان\s?مثال|بهعنوان مثال|مثالاً|"
+                r"مثلا|نظر\s+(اول|دوم|سوم)|دیدگاه\s+(اول|دوم))\b",
+                s or ""):
+        return True
+    # contents list entries («سید طالب صافی، ۱ خاطره؛ شیخ
+    # جهاد اسدی، ۱ خاطره» headed تواضع از تبار مهر, fresh v162)
+    if len(re.findall(r"[0-9۰-۹]+\s+خاطره\s*[؛;]", s or "")) >= 2:
+        return True
+    # neighbouring ruling: looking vs shaking hands
+    if "دست دادن" in (query or "") and "نگاه" in _stoks \
+            and not (_stoks & {"مصافحه", "دست‌دادن"}) \
+            and "دست دادن" not in (s or ""):
+        return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
 
@@ -4631,6 +4669,11 @@ _FACET_TERMS = {
     "ماهی": [("حرام", "مکروه")],
     "قضا": [("فوت", "ترک")],
     "نصر": [("فتح", "پیروزی", "یاری")],
+    "جعفر": [("تسبیحات", "سبحان")],
+    "اخلاص": [("صمد",)],
+    "ماعون": [("یتیم", "مسکین")],
+    "توبه": [("پشیمانی", "ندامت")],
+    "یونس": [("ماهی", "حوت")],
 }
 
 
@@ -4652,6 +4695,10 @@ def _facet_carrying(query: str, s: str) -> bool:
 
 def _synonym_expansions(query: str) -> list[str]:
     out = []
+    if "عرش" in (query or ""):
+        out += ["الرحمن على العرش استوى",
+                "استواء بر عرش یعنی",
+                "عرش خدا مراد از استواء"]
     if "حج" in (query or "") and "استطاعت" in (query or ""):
         # conditions-template expansions («ارکان استطاعت»)
         # filled the pool with unrelated chapters and the
@@ -13990,7 +14037,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 218  # v162 promo/bibliography/salutation secondary, virtue bound to topic, Arabic/rare-absent/non-ruling heads, قضا/نصر facet terms
+_ANSWER_LOGIC_VERSION = 219  # v162 promo/bibliography/salutation secondary, virtue bound to topic, Arabic/rare-absent/non-ruling heads, قضا/نصر facet terms
 
 _CACHE_PURGED = [False]
 
@@ -16081,9 +16128,11 @@ def _prune_secondary(query: str, ans: str) -> str:
             # v153: یس/نصر collapsed to 337/461 chars here after
             # substance had passed a >=700 answer; restore the
             # most direct dropped body (never a secondary head)
+            # never restore a secondary piece: the guard
+            # re-added شارون/شبکه news to کوثر and the جمعه
+            # narrative to نماز شب (live v162)
             _dropped = [p for p in pieces if p not in kept
-                        and not (p is pieces[0]
-                                 and _secondary_sentence(query, p))]
+                        and not _secondary_sentence(query, p)]
             _dropped.sort(key=lambda p: -_direct_head_score(query, p))
             for _p in _dropped:
                 if sum(len(k) for k in kept) >= 700:
