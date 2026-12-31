@@ -647,7 +647,11 @@ def sentence_scores(query: str, sentences: list[str]) -> list[float]:
         vecs = [_SENT_VEC_CACHE[k] for k in keys]
         qv = _embed_query(query)  # cached: was re-embedded per call
         out = [float(v @ qv) for v in vecs]
-        _malloc_trim()  # ORT batch activations otherwise linger in arenas
+        # malloc_trim on every call was a measurable slice of
+        # extract time (per-hit + per-candidate calls, v158
+        # profile); trim only when new vectors were embedded
+        if miss:
+            _malloc_trim()
         return out
     except Exception:
         return [0.0] * len(sentences)

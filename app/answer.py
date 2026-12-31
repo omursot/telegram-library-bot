@@ -885,6 +885,14 @@ def _sent_lang(s: str) -> str:
     ar_score = len(toks & ar_words) + (2 if "ي" in s or "ك" in s else 0)
     return "fa" if fa_score >= ar_score else "ar"
 
+_REV_COMMON_SET = {w[::-1] for w in (
+    "است", "که", "در", "به", "از", "را", "با", "این", "آن", "شود", "بود", "شد",
+    "برای", "بر", "تا", "نیز", "هم", "اگر", "اما", "خواهد", "باشد", "دارد", "کند",
+    "گفت", "نیست", "هر", "خود", "پس", "پیش", "بین", "روی", "جنوب", "شمال", "مشرق",
+    "مغرب", "قبله", "نماز", "خدا", "الله", "فی", "من", "الی", "علی", "قال", "كان",
+    "هو", "هي", "ما", "لا", "لم", "لن", "أن", "إن", "عند", "بعد", "قبل", "بين")}
+
+
 def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentences: int = 5,
                        judged: bool = False) -> tuple[str, list[tuple[Chunk, float]]]:
     """No-LLM mode: answer = the most relevant sentences, each cited.
@@ -989,12 +997,7 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
             return False
         # char-reversed common words (دهاوخ=خواهد، بنوج=جنوب) mark
         # visual-order extraction even when word order looks plausible
-        _REV_COMMON = {w[::-1] for w in (
-            "است", "که", "در", "به", "از", "را", "با", "این", "آن", "شود", "بود", "شد",
-            "برای", "بر", "تا", "نیز", "هم", "اگر", "اما", "خواهد", "باشد", "دارد", "کند",
-            "گفت", "نیست", "هر", "خود", "پس", "پیش", "بین", "روی", "جنوب", "شمال", "مشرق",
-            "مغرب", "قبله", "نماز", "خدا", "الله", "فی", "من", "الی", "علی", "قال", "كان",
-            "هو", "هي", "ما", "لا", "لم", "لن", "أن", "إن", "عند", "بعد", "قبل", "بين")}
+        _REV_COMMON = _REV_COMMON_SET
         if sum(1 for t in _st if t in _REV_COMMON) >= 2:
             return False
         # visual-order extraction shatters words into single-letter
@@ -3516,6 +3519,38 @@ def _secondary_sentence(query: str, s: str) -> bool:
            if x in (s or "")) >= 2 and not (
             _stoks & {"یعنی", "مراد", "جایز", "حرام", "واجب"}):
         return True
+    # contents dash-list («-حکم گذاشتن حلقه… -حکم خوردن
+    # خرچنگ -شرکت در تظاهرات…» headed بادمجان, live v158):
+    # a listing of other questions is never answer body
+    if (s or "").count("-حکم") + (s or "").count("–حکم") >= 2 \
+            or len(re.findall(r"حکم\s+\S+[^.؟]{0,40}[-–]\s*حکم",
+                              s or "")) >= 1:
+        return True
+    # modern-news anecdote inside a surah-tafsir answer is
+    # secondary even when it names the surah (کوثر شارون body
+    # survived because the sentence carried کوثر, v158)
+    if "تفسیر" in (query or "") and _news & _stoks and not (
+            _news & set(content_tokens(query or ""))):
+        return True
+    # another fiqh chapter's ruling heading this answer
+    # («سال مالی خمس… باید خمسش را بدهد» headed اجاره برای کار
+    # حرام; اعتکاف قضا headed نماز قضا — live v158): chapter
+    # subject absent from the question + ruling word + no rare
+    # topic form bound in the sentence
+    _chapters = {"خمس", "زکات", "اعتکاف", "طلاق", "رضاع",
+                 "ربا", "وام", "بانک", "نیابت", "قربانی",
+                 "ظهار", "عدّه", "عده", "ارث", "وصیت‌نامه"}
+    _qtoks_s = set(content_tokens(query or ""))
+    _rare_s = _rarest_anchor(query)
+    # literal rare topic only: a synonym (مسکن for خانه) in a
+    # خمس sentence does not bind it to اجاره (v159 test)
+    _rare_forms_s = {_rare_s} if _rare_s else set()
+    if ((_chapters & _stoks) - _qtoks_s) and (
+            _stoks & (_RULING_WORDS | {"باید", "نباید"})) and not (
+            _stoks & _rare_forms_s) and not (
+            _stoks & {"یاری", "معاونت", "کمک"}
+            and _stoks & {"ظالم", "گناه"}):
+        return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
 
@@ -3737,6 +3772,27 @@ def _direct_head_score_raw(query: str, s: str) -> float:
             sc -= 8.0
         elif len(toks & _names2) >= 3:
             sc += 6.0
+    # negation facet: «ماهی بدون فلس» is not headed by the
+    # inverse conditional («اگر فلس دارد خوردنش جایز است»)
+    if any(w in q for w in ("بدون", "ندارد", "نباشد")) and (
+            toks & _RULING_WORDS) and not (
+            toks & {"بدون", "ندارد", "نباشد", "حرام", "نباید",
+                    "جایز نیست"} or "بدون" in _s):
+        sc -= 8.0
+    # martyrdom markers bind even when every anchor is common
+    # (شهادت امام رضا head was other people's biographies)
+    if any(w in q for w in ("شهادت", "وفات")) and (
+            toks & {"مسموم", "سم", "انگور", "مأمون", "مامون",
+                    "شهید شد", "به شهادت"} or "مسموم" in _s
+            or "به شهادت رسید" in _s):
+        sc += 7.0
+    # وصیت head must name the people / the protected-from-
+    # error claim, not a chapter listing
+    if "وصیت" in q and "وصیت" in toks and (
+            len(toks & {"علی", "احمد", "مهدی", "حسن", "حسین",
+                        "محمد", "فاطمه", "قائم", "یمانی"}) >= 2
+            or "گمراهی" in toks):
+        sc += 6.0
     if "ابراهیم" in q and {"ابراهیم", "اسماعیل"} <= toks \
             and toks & {"قربانی", "ذبح", "خواب", "رؤیا", "رویا"}:
         sc += 6.0
@@ -4550,7 +4606,8 @@ def _synonym_expansions(query: str) -> list[str]:
     # کرایه narrative, unreachable while کرایه sat 6th past
     # the fast cap (v123)
     if "حکم" in (query or "") and any(
-            w in (query or "") for w in ("حرام", "گناه", "معصیت")):
+            w in (query or "") for w in ("حرام", "گناه", "معصیت",
+                                         "ظالم", "ستم", "شرک")):
         _rare0 = _rarest_anchor(query)
         _prin = ["یاری ظالم جایز نیست", "معاونت گناه جایز نیست",
                  "کمک حرام جایز نیست"]
@@ -4559,6 +4616,11 @@ def _synonym_expansions(query: str) -> list[str]:
                 [x for x in _SYNONYMS.get(_rare0, [])
                  if " " not in x][:1]
         out = _prin + out
+    if any(w in (query or "") for w in ("شرک", "بدون فلس", "بدون")):
+        _rn = _rarest_anchor(query)
+        if _rn:
+            out = [f"{_rn} شرک نیست", f"{_rn} جایز نیست",
+                   f"{_rn} حرام است"] + out
     if any(w in (query or "") for w in ("حکم", "خوردن")):
         _rare = [t for t in sorted(
             set(content_tokens(query)),
@@ -12503,7 +12565,7 @@ _MERGED_PASSAGE_CACHE: dict[tuple, dict] = {}
 
 _QA_SECTION_RE = re.compile(
     r"^\s*(?:پرسش|سؤال|سوال|مسئله|مسأله|السؤال|المسألة|سؤال)\s*[/:]?\s*"
-    r"[0-9۰-۹٠-٩]*\s*[:：\-]")
+    r"(?:[0-9۰-۹٠-٩]+\s*[:：\-]?|[0-9۰-۹٠-٩]*\s*[:：\-])")
 _QA_ANSWER_MARK_RE = re.compile(
     r"(?:^|\s)(?:پاسخ|جواب|الجواب)"
     r"(?:\s+(?:سوال|سؤال|پرسش)\s*[0-9۰-۹٠-٩\-–]*)?\s*[:：]")
@@ -12645,8 +12707,15 @@ def qa_question_text(ch: Chunk) -> str:
             if _QA_SECTION_RE.search(sec) and \
                     _sent_key(sec)[:40] not in _sent_key(body):
                 body = sec + " " + body
-            # only a real question: carries ؟ or a پرسش heading
-            if "؟" in body or _QA_SECTION_RE.search(body):
+            # only a real question: carries ؟/? or a پرسش
+            # heading, or the unit identity itself is a پرسش
+            # chapter (declarative heading «پرسش ۶۹۲: حکم…»
+            # with no ؟ was rejected, 11/148 quotes shipped
+            # question-less, live v158)
+            if "؟" in body or "?" in body or \
+                    _QA_SECTION_RE.search(body) or \
+                    _question_book(ch) or _QNUM_FALLBACK_RE.search(
+                        (ch.section or "") + " " + (ch.title or "")):
                 out = body
     except Exception:
         out = ""
@@ -12654,6 +12723,28 @@ def qa_question_text(ch: Chunk) -> str:
         _QA_PREFIX_CACHE.clear()
     _QA_PREFIX_CACHE[ch.chunk_id] = out
     return out
+
+
+def qa_prefix(ch: Chunk) -> str:
+    """Question text to display before a Q&A answer, with a
+    metadata fallback chain so a «پرسش N» label never ships
+    question-less (11/148 recorded quotes, live v158)."""
+    try:
+        q = qa_question_text(ch)
+        if q:
+            return q
+        sec = (ch.section or "").strip()
+        if sec and _QNUM_FALLBACK_RE.search(sec):
+            return sec
+        qb = _question_book(ch)
+        if qb and qb[2]:
+            return f"پرسش {_fa_num(qb[1])}: {qb[2]}"
+        title = (ch.title or "").strip()
+        if title and _QNUM_FALLBACK_RE.search(title):
+            return title
+    except Exception:
+        pass
+    return ""
 
 
 class _QAStop(Exception):
@@ -12907,7 +12998,7 @@ def _merged_passage_inner(ch: Chunk, quote: str, m: dict) -> dict:
     # the full question first, never the answer alone. Prepend
     # the unit's question sentences the passage lacks.
     try:
-        _qa_q = qa_question_text(ch)
+        _qa_q = qa_prefix(ch)
         if _qa_q:
             _have = {_sent_key(s) for s in sents}
             _prefix = [p.strip() for p in
@@ -13257,6 +13348,9 @@ def _related_excerpt(ch: Chunk, cap: int = 300) -> str:
                 _cut = _terms[-1] if _terms else -1
                 text_out = _core[:_cut + 1] if _cut >= 20 \
                     else _core + "."
+            _qp = qa_prefix(ch)
+            if _qp and _qp[:60] not in text_out:
+                text_out = _qp + " " + text_out
             return text_out
     return _sentence_excerpt(display_clean(ch.text), cap)
 
@@ -13606,7 +13700,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 214  # v153 speed: 429 breaker/no sleep-retry, memoised ground/supplement; prayer/catalog/TOC/anecdote heads, surah facet+thin, clause terms
+_ANSWER_LOGIC_VERSION = 215  # v153 speed: 429 breaker/no sleep-retry, memoised ground/supplement; prayer/catalog/TOC/anecdote heads, surah facet+thin, clause terms
 
 _CACHE_PURGED = [False]
 
@@ -15667,11 +15761,14 @@ def _prune_secondary(query: str, ans: str) -> str:
             kept.sort(key=lambda p: pieces.index(p))
         # short bodies: prune when a direct head survives
         # (3-piece کوثر body kept شارون under <4/<3 guards)
+        # two direct sentences beat three with a secondary
+        # body sentence (کوثر شارون survived this guard: kept
+        # 2 direct, pieces[0] clean, whole prune discarded —
+        # test_v123 red on v158, live شارون body)
         if len(kept) < 3 and not (
-                len(kept) >= 1
+                len(kept) >= 2
                 and sum(len(k) for k in kept) >= 80
-                and _direct_head_score(query, kept[0]) > 0
-                and _secondary_sentence(query, pieces[0])):
+                and _direct_head_score(query, kept[0]) > 0):
             return ans
         print(f"prune secondary: {len(pieces)}->{len(kept)}",
               flush=True)
@@ -15797,13 +15894,26 @@ def _head_direct_first(query: str, ans: str) -> str:
                 if not _broken(pieces[i])]
         if not cand:
             return ans
-        best = max(cand, key=lambda i: _score(pieces[i]))
+        # semantic directness generally: cosine of each piece
+        # to the question (cached sentence vectors; the rule
+        # score alone kept indirect heads whose words matched
+        # — 37 head_missing + 21 head_offtopic, live v158)
+        _sims = {}
+        try:
+            from .embeddings import sentence_scores as _ss_h
+            _sv = _ss_h(query, pieces)
+            _sims = {i: float(v) for i, v in enumerate(_sv)}
+        except Exception:
+            _sims = {}
+        def _score2(i):
+            return _score(pieces[i]) + 6.0 * _sims.get(i, 0.0)
+        best = max(cand, key=_score2)
         # keep the head only when it is itself direct: anchor
         # overlap alone let neighbouring rulings open answers
         if not _broken(pieces[0]) and _score(pieces[0]) >= 2 \
-                and _score(pieces[best]) <= _score(pieces[0]) + 1:
+                and _score2(best) <= _score2(0) + 1:
             return ans
-        if _score(pieces[best]) < 3 and not _broken(pieces[0]):
+        if _score2(best) < 3 and not _broken(pieces[0]):
             return ans
         head = pieces.pop(best)
         if _broken(pieces[0]):

@@ -23,7 +23,7 @@ from pydantic import BaseModel
 
 from .answer import (NOT_FOUND, _chunk_lang, _cite_label, _evidence_quote,
                      _release_memory, answer_question, display_clean,
-                     full_text_page, merged_passage, qa_question_text,
+                     full_text_page, merged_passage, qa_prefix,
                      translate_full_text_page, translate_passages)
 from .store import (create_job, get_chunk, get_job, get_web_result,
                     job_finish, job_start, log_qa, put_web_result,
@@ -163,7 +163,7 @@ def _run_job(job_id: str, question: str, mode: str):
             # Q&A unit, the displayed quote carries the full
             # question first, never the answer alone
             try:
-                _qa_q = qa_question_text(ch)
+                _qa_q = qa_prefix(ch)
                 if _qa_q and _qa_q[:60] not in _quote:
                     _quote = _qa_q + " " + _quote
                 # Q&A both ways (Reza 2026-12-29 + daily
