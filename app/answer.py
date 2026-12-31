@@ -16,7 +16,7 @@ NOT_FOUND = "در منابع موجود پاسخی برای این سؤال پی
 # deploy re-paid full cleaning (v110 live median worsened). Bump
 # this only when sentence-level cleaning itself changes; new
 # return-time gates still re-judge cached passages on first use.
-_DISPLAY_LOGIC_VERSION = 150
+_DISPLAY_LOGIC_VERSION = 151
 
 def _rss_mb() -> float:
     """Anonymous MB (the 512MB cap bites anon; mmap file pages
@@ -3374,6 +3374,11 @@ def _secondary_sentence(query: str, s: str) -> bool:
     the composed answer body is pruned."""
     if _is_interrogative_sentence(s):
         return True
+    # table-of-contents listing («مبحث اول: متن وصیت… مبحث
+    # دوم: پاسخ به اشکالات…») is never answer body (وصیت head,
+    # speed-watch 2026-12-31)
+    if len(re.findall(r"(?:مبحث|فصل|باب|بخش)\s+(?:اول|دوم|سوم|چهارم|پنجم|ششم)\s*[:：]", s or "")) >= 2:
+        return True
     if _other_kafara_sentence(query, s):
         return True
     # the invalid-case ruling («اما کفاره ای ندارد و اگر به
@@ -3495,6 +3500,30 @@ def _direct_head_score_raw(query: str, s: str) -> float:
             sc += 4.0
     if _conditions_enumeration(query, s):
         sc += 10.0
+    # conditions head must bind the asked topic, not another
+    # topic's conditions («شرایط سفر» headed شرایط صحت نماز,
+    # «نیت و ماه‌های حج» شرایط وجوب حج — live v146)
+    if _COND_Q_WORDS & set(content_tokens(q)):
+        _forms_c = _topic_forms_of(query, drop=_COND_Q_WORDS)
+        if toks & {"شرط", "شرایط", "شروط", "ارکان", "مبطلات"} \
+                and not (toks & _forms_c) \
+                and not any(f in (s or "") for f in _forms_c
+                            if len(f) >= 3):
+            sc -= 8.0
+        elif toks & _forms_c and toks & {
+                "شرط", "شرایط", "شروط", "ارکان", "مبطلات",
+                "واجب", "صحیح", "باطل", "نیت", "استطاعت",
+                "وضو", "قبله", "ستر", "وقت"}:
+            sc += 5.0
+    # names-list question («به چه کسانی اشاره دارد و نام چه
+    # کسانی آمده»): a sentence naming several of the people
+    # is the direct head, a chapter listing is not (وصیت
+    # speed-watch 2026-12-31)
+    if any(w in q for w in ("چه کسانی", "نام چه", "چه کسی")):
+        _names = {"علی", "احمد", "مهدی", "حسن", "حسین",
+                  "فاطمه", "محمد", "جعفر", "موسی", "رضا",
+                  "جواد", "هادی", "عسکری", "قائم", "یمانی"}
+        sc += 3.0 * min(4, len(toks & _names))
     if any(w in q for w in ("یعنی", "معنای", "معنی", "تفسیر",
                             "درباره چه", "چه حادثه")):
         if has_rare and toks & {"یعنی", "مراد", "مقصود",
@@ -12578,6 +12607,16 @@ def full_text_page(ch: Chunk, cursor: int | None = None) -> dict:
     and whether the cited chunk is on this page."""
     from .store import get_chunks_range
     lo, hi = _fulltext_bounds(ch)
+    # «متن کامل» must never be shorter than the displayed
+    # passage (ماهی بدون فلس: full text 197 chars vs display
+    # 6,263, daily 2026-12-31): widen bounds to the merged
+    # passage span the reader already saw
+    try:
+        _mp = merged_passage(ch)
+        lo = min(lo, int(_mp.get("lo_idx", lo)))
+        hi = max(hi, int(_mp.get("hi_idx", hi)))
+    except Exception:
+        pass
     start = lo if cursor is None else max(lo, min(int(cursor), hi + 1))
     end = min(hi, start + _FULLTEXT_PAGE_CHUNKS - 1)
     chunks = get_chunks_range(ch.source_id, start - 1, end) \
@@ -13107,7 +13146,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 203  # v146 ejare principle supplement, thin surah tafsir
+_ANSWER_LOGIC_VERSION = 204  # v147 thin-collapse guard, direct heads, related dedupe, QA both ways
 
 _CACHE_PURGED = [False]
 
@@ -14114,9 +14153,11 @@ def _substance_score(query: str, result: dict,
     # غدیر 280, فتح مکه 264 — that passed every facet floor
     # because the missing facet left no trace to judge). A short
     # answer against rich evidence must be rescued/widened.
-    if len(_ans_plain.strip()) < 700 and (
-            len(q_hits) >= 2 or claims <= 2
-            or len(_qual_ev) >= 3 or len(hits) >= 3):
+    if len(_ans_plain.strip()) < 700:
+        # v147: 83-109 char answers (توسل/نماز آیات/امام کاظم,
+        # live v146) slipped the old evidence-gated floor;
+        # a found answer this thin against a whole library
+        # is incomplete by construction
         failures.append("thin_answer")
     # arabic off-topic head: a Persian question whose answer
     # opens with an Arabic fragment carrying none of the
@@ -14186,6 +14227,12 @@ def _substance_score(query: str, result: dict,
                     and _best_ev >= 6.0:
                 failures.append("head_missing")
             elif _head_sc < 10.0 and _best_ev >= _head_sc + 7.0:
+                failures.append("head_missing")
+            elif (_COND_Q_WORDS & set(content_tokens(_q))) \
+                    and _ht & {"شرط", "شرایط", "شروط"} \
+                    and not (_ht & _topic_forms_of(
+                        query, drop=_COND_Q_WORDS)) \
+                    and _best_ev >= _head_sc + 4.0:
                 failures.append("head_missing")
             elif "حرام" in _q and "حرام" not in _ht \
                     and _best_ev >= _head_sc + 4.0:
@@ -14950,6 +14997,18 @@ def _ensure_related(query: str, result: dict) -> dict:
                    and not _is_nav_chunk(ch.text)
                    and not _is_title_toc_chunk(ch)]
         related = _dedupe_by_label(_dedupe_hits(related))
+        # identical related excerpts from different chunks of
+        # the same unit (ابراهیم و اسماعیل: 5 identical related,
+        # daily 2026-12-31): dedupe by normalized text key
+        _seen_txt: set = set()
+        _dedup_rel = []
+        for _ch, _sc in related:
+            _tk = _sent_key(display_clean(_ch.text or ""))[:240]
+            if len(_tk) >= 60 and _tk in _seen_txt:
+                continue
+            _seen_txt.add(_tk)
+            _dedup_rel.append((_ch, _sc))
+        related = _dedup_rel
         if related:
             if related != (result.get("related") or []):
                 result = dict(result)
@@ -15027,6 +15086,20 @@ def _prune_secondary(query: str, ans: str) -> str:
                 if not _secondary_sentence(query, p)]
         if len(kept) == len(pieces):
             return ans
+        # v147 collapse guard: pruning after substance checks
+        # shrank complete answers to 83-109 chars live (v146
+        # توسل/نماز آیات/امام کاظم). Keep the most direct
+        # secondary sentences until the body is substantial;
+        # a slightly secondary body beats a thin non-answer.
+        _orig_len = sum(len(p) for p in pieces)
+        if _orig_len >= 700 and sum(len(k) for k in kept) < 700:
+            _dropped = [p for p in pieces if p not in kept]
+            _dropped.sort(key=lambda p: -_direct_head_score(query, p))
+            for _p in _dropped:
+                if sum(len(k) for k in kept) >= 700:
+                    break
+                kept.append(_p)
+            kept.sort(key=lambda p: pieces.index(p))
         # short bodies: prune when a direct head survives
         # (3-piece کوثر body kept شارون under <4/<3 guards)
         if len(kept) < 3 and not (
@@ -15162,7 +15235,7 @@ def _head_direct_first(query: str, ans: str) -> str:
         # keep the head only when it is itself direct: anchor
         # overlap alone let neighbouring rulings open answers
         if not _broken(pieces[0]) and _score(pieces[0]) >= 2 \
-                and _score(pieces[best]) < _score(pieces[0]) + 3:
+                and _score(pieces[best]) <= _score(pieces[0]) + 1:
             return ans
         if _score(pieces[best]) < 3 and not _broken(pieces[0]):
             return ans
@@ -15297,10 +15370,12 @@ def answer_question(query: str, mode: str = "fast",
                       flush=True)
                 if cached.get("found") and cached.get("answer"):
                     cached = dict(cached)
-                    cached["answer"] = _head_direct_first(
-                        query, _prune_secondary(
-                            query, _clean_answer_text(
-                                cached["answer"])))
+                    _pre_c = _clean_answer_text(cached["answer"])
+                    _fin_c = _head_direct_first(
+                        query, _prune_secondary(query, _pre_c))
+                    if len(_pre_c) >= 700 and len(_fin_c) < 700:
+                        _fin_c = _head_direct_first(query, _pre_c)
+                    cached["answer"] = _fin_c
                 _rel_before = [ch.id for ch, _ in
                                cached.get("related") or []]
                 _tcr = _time.perf_counter()
@@ -15401,7 +15476,7 @@ def answer_question(query: str, mode: str = "fast",
                         _rstats = _rescue.pop("_ground_stats", {})
                         _rscore, _rfail = _substance_score(
                             query, _rescue, _rstats)
-                        if (len(_rfail) < len(_fail) or not _rfail or (len(_clean_answer_text(result.get('answer') or '')) < 700 and _rscore > _score)) and not ("head_missing" in _rfail and "head_missing" not in _fail):  # v120/v135
+                        if (len(_rfail) < len(_fail) or not _rfail or (len(_clean_answer_text(result.get('answer') or '')) < 700 and (_rscore > _score or (len(_rescue.get('answer') or '') > len(result.get('answer') or '') and len(_rfail) <= len(_fail) + 1)))) and not ("head_missing" in _rfail and "head_missing" not in _fail):  # v120/v135/v147
                             print(f"substance: rescue adopted "
                                   f"score={_rscore} "
                                   f"fail={_rfail}", flush=True)
@@ -15631,9 +15706,15 @@ def answer_question(query: str, mode: str = "fast",
         # can replace the answer _done already cleaned
         if result.get("found") and result.get("answer"):
             result = dict(result)
-            result["answer"] = _clean_answer_text(result["answer"])
-            result["answer"] = _head_direct_first(
-                query, _prune_secondary(query, result["answer"]))
+            _pre_final = _clean_answer_text(result["answer"])
+            _final = _head_direct_first(
+                query, _prune_secondary(query, _pre_final))
+            # v147: final reader gate runs after substance
+            # rescue; it must never collapse a substantial
+            # answer into a thin one (live v146 83-109 chars)
+            if len(_pre_final) >= 700 and len(_final) < 700:
+                _final = _head_direct_first(query, _pre_final)
+            result["answer"] = _final
         _trel0 = _time.perf_counter()
         result = _ensure_related(query, result)
         print(f"timing post related={_time.perf_counter() - _trel0:.2f}s "

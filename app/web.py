@@ -166,6 +166,26 @@ def _run_job(job_id: str, question: str, mode: str):
                 _qa_q = qa_question_text(ch)
                 if _qa_q and _qa_q[:60] not in _quote:
                     _quote = _qa_q + " " + _quote
+                # Q&A both ways (Reza 2026-12-29 + daily
+                # 2026-12-31 نماز قضا source was question-only):
+                # a quote carrying only the book question must
+                # also carry its answer from the passage
+                _pass_text = (p.get("text") or "")
+                if _pass_text and (
+                        len(_quote) < 220
+                        or _quote.rstrip().endswith(("؟", "?"))):
+                    from app.answer import split_sentences as _ss
+                    _have = _quote
+                    _extra = [x.strip() for x in _ss(_pass_text)
+                              if x.strip() and x.strip()[:60]
+                              not in _have]
+                    # prefer sentences after the answer marker
+                    _ans_part = [x for x in _extra
+                                 if not x.rstrip().endswith(("؟", "?"))]
+                    for _x in (_ans_part or _extra)[:3]:
+                        if len(_quote) >= 700:
+                            break
+                        _quote = (_quote + " " + _x).strip()
             except Exception:
                 pass
             d = {
@@ -191,6 +211,17 @@ def _run_job(job_id: str, question: str, mode: str):
         # (live 2026-12-25: 56-char related text) is not a topic
         related = [d for d in (_src(0, ch) for ch, _sc in related_hits)
                    if len(d["quote"] or "") >= 40]
+        # identical related quotes dedupe (ابراهیم daily
+        # 2026-12-31: 5 identical related topics)
+        _seen_q: set = set()
+        _rel_dedup = []
+        for _d in related:
+            _qk = " ".join((_d["quote"] or "").split())[:240]
+            if len(_qk) >= 60 and _qk in _seen_q:
+                continue
+            _seen_q.add(_qk)
+            _rel_dedup.append(_d)
+        related = _rel_dedup
         try:
             log_qa(0, question, body, [ch.chunk_id for ch, _ in hits])
         except Exception:
