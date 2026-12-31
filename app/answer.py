@@ -3750,6 +3750,13 @@ _SYNONYMS = {
 
 def _synonym_expansions(query: str) -> list[str]:
     out = []
+    if "حج" in (query or "") and "استطاعت" in (query or ""):
+        # conditions-template expansions («ارکان استطاعت»)
+        # filled the pool with unrelated chapters and the
+        # answer false-refused live (unseen v142)
+        out += ["شرایط وجوب حج استطاعت",
+                "حج استطاعت مالی بدنی راه",
+                "من استطاع إليه سبيلا حج"]
     # martyrdom/death narrative phrasings first: «نحوه شهادت
     # امام رضا» base search returned وصیت chunks (نحوه قتل in
     # the hadith) and zero روز حسین ج۵ chunks, while «امام
@@ -12614,7 +12621,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 190  # v118 conditions/Q&A completeness
+_ANSWER_LOGIC_VERSION = 191  # v118 conditions/Q&A completeness
 
 _CACHE_PURGED = [False]
 
