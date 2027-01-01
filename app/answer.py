@@ -3374,8 +3374,26 @@ def _homonym_only(query: str, s: str, anchors) -> bool:
     # الكوثر) that a Persian substring check misses (v122)
     _sn = (s or "").replace("ك", "ک").replace("ي", "ی") \
         .replace("ة", "ه").replace("ۀ", "ه")
-    if "سوره" in (query or "") and "شبکه" not in (query or "") \
-            and ("شبک" in _sn and "کوثر" in _sn):
+    if "کوثر" in (query or "") and "شبکه" not in (query or "") \
+            and "شبک" not in (query or "") \
+            and ("شبک" in _sn and "کوثر" in _sn) and not (
+                set(content_tokens(s or ""))
+                & {"یعنی", "مراد", "فاطمه", "نهر", "خیر",
+                   "عطا", "آیه", "نازل"}):
+        # «کوثر یعنی چه؟» without the word سوره headed with
+        # the شبکه الکوثر story too (local v186): the channel
+        # is a homonym for every کوثر-meaning question, not
+        # only سوره-phrased ones
+        return True
+    # «حوض کوثر» (the pool) is not سوره کوثر either: a pool
+    # sentence with no meaning vocabulary headed the tafsir
+    # answer («کوثر وارد می شوم و مردانی از شما می رسند»,
+    # local v186) while the نهر sentence sat in supplement
+    if "کوثر" in (query or "") and "حوض" not in (query or "") \
+            and "حوض" in _sn and "کوثر" in _sn and not (
+                set(content_tokens(s or ""))
+                & {"یعنی", "مراد", "فاطمه", "نهر", "خیر",
+                   "عطا", "آیه", "نازل"}):
         return True
     for a in anchors:
         occ = [m.end() for m in re.finditer(
@@ -3383,6 +3401,48 @@ def _homonym_only(query: str, s: str, anchors) -> bool:
         if occ and all(re.match(r"[\s‌]*ماهی", (s or "")[e:])
                        for e in occ):
             return True
+    return False
+
+
+_MEANING_VOCAB = {"یعنی", "مراد", "مقصود", "تفسیر", "آیه",
+                  "نازل", "دلالت", "فاطمه", "نهر", "خیر",
+                  "عطا", "هلاکت", "ابابیل", "پناه", "شر",
+                  "یتیم", "مسکین", "فتح", "پیروزی", "زلزله",
+                  "حطمه", "عیب", "طعن", "مال", "ثروت",
+                  "تکاثر", "قبر", "همان"}
+
+
+def _interpretation_intent(query: str) -> bool:
+    """The question asks what a surah/verse/topic means or is
+    about, in any everyday phrasing. Gates each carried their
+    own word list and «سوره کوثر در مورد چیست؟» / «تفسیر سوره
+    کوثر چیست؟» matched none of the meaning lists that
+    «یعنی چه» matched, so the tafsir sentences in روز حسین
+    جلد سوم (نهری در بهشت) and the فاطمه/خیر کثیر sentence
+    never qualified and the extractive path refused a
+    question the library answers (local v185). One intent,
+    shared by expansions, qualifies, direct-head scoring and
+    the final guard. Recitation fiqh («در نماز سوره کوثر
+    بخوانم») is not interpretation."""
+    q = query or ""
+    if any(w in q for w in ("تفسیر", "معنای", "معنی آیه",
+                            "مراد از", "یعنی چه", "یعنی چی",
+                            "درباره چه", "درباره چیست",
+                            "در مورد چیست", "در مورد چه",
+                            "موضوع سوره", "موضوع آیه",
+                            "چه می‌گوید", "چه میگوید")):
+        return True
+    # any question about a named surah is interpretation
+    # unless it asks recitation fiqh or virtue («سوره کوثر
+    # چه پیامی دارد؟» matched no word list, local v186);
+    # chasing phrasings one by one is the defect, not a fix
+    if "سوره" in q and any(w in q for w in (
+            "چیست", "چه", "چرا", "کدام", "موضوع", "درباره",
+            "در مورد", "معنی", "یعنی", "؟")) and not any(
+            w in q for w in (
+                "رکعت", "نماز", "قرائت", "بخوان", "خواندن",
+                "فضیلت", "ثواب", "خواص", "حکم")):
+        return True
     return False
 
 
@@ -4442,6 +4502,38 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                                - {"حکم", "کفاره", "كفارة",
                                   "الكفارة", "چیست"})):
         return True
+    # interpretation body binding (v186): a tafsir/meaning
+    # answer's body sentences must bind the named surah (or
+    # the asked topic) itself; neighbouring narrative that
+    # shares only framing words («قریش… سنگ را بردارد»,
+    # «مستندات به‌صورت ضبط‌شده موجود است», فاطمه/قدر material
+    # in the کوثر body, local v185) is secondary however
+    # clean it reads. A facet-carrying sentence (فیل هلاکت/
+    # ابابیل without repeating فیل) still stands.
+    if _interpretation_intent(query):
+        _sm_b = re.search(r"سوره\s+([\u0600-\u06FF]+)",
+                          query or "")
+        _norm_s = (s or "").replace("ك", "ک").replace(
+            "ي", "ی").replace("ة", "ه")
+        if _sm_b:
+            _sn_b = _sm_b.group(1)
+            if _sn_b not in _norm_s and (
+                    "ال" + _sn_b) not in _norm_s \
+                    and not _facet_carrying(query, s):
+                return True
+        else:
+            _prim_b = _primary_topic_anchor(query)
+            _prim_forms_b = ({_prim_b} | {
+                x for x in _SYNONYMS.get(_prim_b, [])
+                if " " not in x}) if _prim_b else set()
+            # framing anchors (قرآن in «کوثر در قرآن یعنی
+            # چه؟») must not bind the body: عترت/قرآن
+            # sentences filled it while کوثر itself was
+            # absent (local v186)
+            if _prim_b and _prim_b not in _norm_s \
+                    and not (_stoks & _prim_forms_b) \
+                    and not _facet_carrying(query, s):
+                return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
 
@@ -4504,6 +4596,14 @@ def _primary_topic_anchor(query: str) -> str | None:
     q = query or ""
     if "دست دادن" in q or "مصافحه" in q:
         return "مصافحه"
+    # a named surah is the topic itself: «پیام سوره کوثر
+    # چیست؟» named پیام (first content noun) and every
+    # prim-bound gate then searched پیام sentences while
+    # the کوثر tafsir sat in the library (local v186)
+    _sm_p = re.search(r"سوره\s+([\u0600-\u06FF]+)", q)
+    if _sm_p and _sm_p.group(1) not in _TOPIC_FACET_WORDS \
+            and _sm_p.group(1) not in _QUESTION_WORDS:
+        return _sm_p.group(1)
     _nb = _named_book(query)
     _title = set(_nb[0].split()) if _nb else set()
     cands = []
@@ -4711,13 +4811,9 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     if re.match(r"\s*(اول|دوم|سوم|چهارم|پنجم) اینکه\b",
                 s or ""):
         sc -= 6.0
-    if any(w in q for w in ("یعنی", "معنای", "معنی", "تفسیر",
-                            "درباره چه", "چه حادثه")):
-        if has_rare and toks & {"یعنی", "مراد", "مقصود",
-                                "تفسیر", "آیه", "دلالت",
-                                "نازل", "هلاکت", "ابابیل",
-                                "اصحاب", "لشکر", "نهر",
-                                "فاطمه", "خیر", "عطا"}:
+    if _interpretation_intent(q) or "چه حادثه" in q:
+        if has_rare and toks & (_MEANING_VOCAB
+                                | {"اصحاب", "لشکر"}):
             sc += 6.0
     if any(w in q for w in ("شهادت", "وفات", "قتل", "کشته")):
         if has_rare and toks & {"مسموم", "سم", "شهید", "قتل",
@@ -4915,7 +5011,7 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # word («امامت مقامی است… فضیلتی عظیم به ابراهیم» headed
     # تفسیر سوره قدر, v168: فضیلتی was the rarest anchor)
     _sm_d = re.search(r"سوره\s+([\u0600-\u06FF]+)", q)
-    if _sm_d and "تفسیر" in q:
+    if _sm_d and _interpretation_intent(q):
         if _sm_d.group(1) in toks and toks & {
                 "یعنی", "مراد", "مقصود", "تفسیر", "آیه",
                 "فاطمه", "نهر", "خیر", "عطا", "هلاکت",
@@ -5123,6 +5219,19 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
     # below): token_ok may pass yet the sim floor refuse it
     if _facet_principle(query, toks) and not \
             _secondary_sentence(query, s):
+        return True
+    # interpretation shape qualifies outright (v186): a
+    # sentence binding the asked surah/topic to meaning
+    # vocabulary («…کوثر را عطا کردیم، یعنی نهری در بهشت»,
+    # «به مضمون سوره کوثر فاطمه زهرا… خیر کثیر») IS the
+    # tafsir answer; MiniLM sim between the question form
+    # and the tafsir form sat under every floor and the
+    # extractive path refused کوثر although روز حسین جلد
+    # سوم answers it (local v185, all phrasings).
+    if _interpretation_intent(query) and shared and (
+            shared & rare or (_prim_q and _prim_q in s)) \
+            and (toks & _MEANING_VOCAB) \
+            and not _secondary_sentence(query, s):
         return True
     if not token_ok:
         # conditions enumeration bound to the topic («حجةالاسلام
@@ -5975,9 +6084,8 @@ def _synonym_expansions(query: str) -> list[str]:
     # tafsir (2026-12-28); the named surah's own tafsir chapter
     # tops «تفسیر سوره فیل»/«سوره الفيل» phrasings
     _surah_m = re.search(r"سوره\s+([\u0600-\u06FF]+)", query or "")
-    if _surah_m and any(w in (query or "") for w in (
-            "تفسیر", "معنای", "معنی", "درباره چه", "چه حادثه",
-            "یعنی", "درباره چیست")):
+    if _surah_m and (_interpretation_intent(query)
+                     or "چه حادثه" in (query or "")):
         _sn = _surah_m.group(1)
         out = [f"تفسیر سوره {_sn}", f"سوره {_sn} تفسیر",
                f"تفسير سورة {_sn}"] + out
@@ -9132,16 +9240,23 @@ def _sentence_readable_raw(s: str) -> bool:
             return False
         if _unknown_share(alpha) > 0.35:
             return False
-    # v110: diacritic soup («نصََََّّّّح») — a token carrying
-    # 4+ combining marks, or the same mark stacked 3+ times,
-    # is extraction debris at any sentence length (vocalised
-    # Qur'an tokens stay at <=3 marks)
+    # v110: diacritic soup («نصََََّّّّح») is extraction debris,
+    # but a fully vocalised Qur'an token legitimately carries
+    # one mark per letter («أَعْطَيْنَاكَ» 6 marks, «الْكَوْثَرَ»
+    # 5, fatha repeated per letter) and the old total/repeat
+    # counts marked the روز حسین کوثر tafsir sentence
+    # unreadable (local v185). Soup is marks STACKED on one
+    # letter (3+ combining marks in a row) or more marks than
+    # letters, never marks distributed over the word.
     for _raw_tok in s.split():
         _marks = [c for c in _raw_tok
                   if "\u064b" <= c <= "\u0652" or c == "\u0670"]
-        if len(_marks) >= 4:
+        if not _marks:
+            continue
+        _letters = sum(1 for c in _raw_tok if c.isalpha())
+        if len(_marks) > max(1, _letters):
             return False
-        if _marks and max(_marks.count(m) for m in set(_marks)) >= 3:
+        if re.search(r"[\u064b-\u0652\u0670]{3,}", _raw_tok):
             return False
     # glyph-split runs («تعر یف», «ص میمی») the pair gates
     # miss: two damaged runs, or one run in a short sentence,
@@ -9812,6 +9927,16 @@ def _arabic_marked(s: str) -> bool:
 
 @lru_cache(maxsize=8192)
 def _arabic_dominant(s: str) -> bool:
+    # a Persian sentence quoting a vocalised verse in
+    # parentheses («پس این آیه نازل شد: (إِنَّا أَعْطَيْنَاكَ
+    # الْكَوْثَرَ) (به‌راستی…)، یعنی نهری در بهشت») is Persian
+    # prose, not Arabic-dominant: the 3 quoted tokens hit the
+    # 15% marker threshold exactly and the tafsir sentence
+    # scored as an Arabic head (local v185). Judge the prose
+    # outside quoted/parenthesised spans when enough remains.
+    _prose = re.sub(r"\([^()]*\)|«[^»]*»", " ", s or "")
+    if len(_prose.split()) >= 4:
+        s = _prose
     toks = [t for t in (_clean_tok(x) for x in s.split())
             if t.replace("\u200c", "").isalpha()]
     if len(toks) < 4:
@@ -15494,7 +15619,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 242  # v185: suffix-index presort + atomic publish (speed)
+_ANSWER_LOGIC_VERSION = 243  # v186: interpretation intent + quoted-verse readability
 
 _CACHE_PURGED = [False]
 
@@ -17940,9 +18065,19 @@ def _thin_supplement(query: str, result: dict, final: str):
         q = query or ""
         cond_q = "شرایط" in q or "شروط" in q
         ruling_q = any(w in q for w in ("حکم", "کفاره"))
-        if not (cond_q or ruling_q):
+        interp_q = _interpretation_intent(q)
+        if not (cond_q or ruling_q or interp_q):
             return None
-        if cond_q:
+        if interp_q and not cond_q and not ruling_q:
+            # tafsir thin body (کوثر pruned to the نهر sentence
+            # alone): search the meaning phrasings themselves;
+            # candidates must bind prim to meaning vocabulary
+            specs = [(e, 12) for e in
+                     _synonym_expansions(query)[:4]]
+            specs += [(f"تفسیر سوره {prim} یعنی", 12),
+                      (f"{prim} یعنی مراد مقصود", 12),
+                      (f"{prim} آیه نازل شد یعنی", 12)]
+        elif cond_q:
             specs = [(f"شرایط صحت {prim}", 12),
                      (f"شرایط {prim}", 12),
                      (f"مقدمات {prim}", 12),
@@ -18045,6 +18180,9 @@ def _thin_supplement(query: str, result: dict, final: str):
                     if not (toks & _shape) or not (
                             toks & _cond_vocab):
                         continue
+                elif interp_q and not ruling_q:
+                    if not (toks & _MEANING_VOCAB):
+                        continue
                 elif not (toks & _ruling_vocab) \
                         and not _exc:
                     continue
@@ -18100,7 +18238,9 @@ def _thin_supplement(query: str, result: dict, final: str):
                        >= 0.55 for ht in _have_toks):
                     continue
                 rank = score + 3 * len(
-                    toks & (_cond_vocab if cond_q
+                    toks & (_cond_vocab if cond_q else
+                            _MEANING_VOCAB if interp_q
+                            and not ruling_q
                             else _ruling_vocab))
                 if re.search(r"(باطل|صحیح نیست|شرط است|"
                              r"شرط هست|حرام است|جایز نیست|"
@@ -18117,6 +18257,7 @@ def _thin_supplement(query: str, result: dict, final: str):
         hits = list(result.get("hits") or [])
         hit_ids = {ch.id for ch, _ in hits}
         out, added = final.rstrip(), 0
+        _added_sents = []
         for rank, s, ch, toks in cands:
             if len(out) >= 650 or added >= 4:
                 break
@@ -18139,10 +18280,28 @@ def _thin_supplement(query: str, result: dict, final: str):
             else:
                 sent_c += f" [{_fa_num(cite_i)}]."
             out = out + " " + sent_c
+            _added_sents.append(sent_c)
             _have_toks.append(toks)
             added += 1
         if not added:
             return None
+        # a thin body whose head is itself secondary/weak
+        # («کوثر وارد می شوم…» حوض fragment) must not keep
+        # that head merely because the direct sentence
+        # arrived by supplement: the supplemented direct
+        # sentences open the answer, a secondary head drops
+        _pm_t = re.match(r"\s*بر اساس منابع\s*[:：]\s*",
+                         final or "")
+        _body_t = final[_pm_t.end():] if _pm_t else final
+        _pieces_t = [x.strip() for x in
+                     split_sentences(_body_t) if x.strip()]
+        if _pieces_t and (_secondary_sentence(
+                query, _pieces_t[0])
+                or _direct_head_score(query, _pieces_t[0]) < 8):
+            _keep_t = [x for x in _pieces_t
+                       if not _secondary_sentence(query, x)]
+            out = ("بر اساس منابع: "
+                   + " ".join(_added_sents + _keep_t))
         print(f"thin supplement: +{added} sentences "
               f"{len(final)}->{len(out)} chars", flush=True)
         return out, hits
@@ -18549,8 +18708,7 @@ def _final_topic_guard(query: str, pre_final: str,
         # 1712 chars with zero همزه/لمزه meaning)
         _sm_g = re.search(r"سوره\s+([\u0600-\u06FF]+)",
                           query or "")
-        if _sm_g and any(w in (query or "") for w in (
-                "تفسیر", "معنای", "معنی", "یعنی", "درباره چه")):
+        if _sm_g and _interpretation_intent(query):
             _sn_g = _sm_g.group(1)
             _meaning = {"یعنی", "مراد", "مقصود", "عیب", "طعن",
                         "مال", "حطمه", "نهر", "فاطمه", "خیر",
@@ -19156,6 +19314,26 @@ def answer_question(query: str, mode: str = "fast",
                     _final, result["hits"] = _thin
             _final = _final_topic_guard(
                 query, _pre_final, _final)
+            if _final == NOT_FOUND and \
+                    _interpretation_intent(query):
+                # junk-guard refusal rescue (v186): prune can
+                # leave a >=650 junk body the thin supplement
+                # never saw, and the guard then refuses a
+                # surah the library does interpret (کوثر
+                # phrasing variance, local). One supplement
+                # scan from an empty stub; it only ships if
+                # the guard accepts the supplemented body, so
+                # a surah with no tafsir in the library
+                # (همزه) still refuses honestly.
+                _thin_r = _thin_supplement(
+                    query, result, "بر اساس منابع:")
+                if _thin_r is not None:
+                    _cand_r, _hits_r = _thin_r
+                    if _final_topic_guard(
+                            query, _pre_final,
+                            _cand_r) != NOT_FOUND:
+                        _final = _cand_r
+                        result["hits"] = _hits_r
             if _final == NOT_FOUND:
                 result["found"] = False
                 result["hits"] = []
