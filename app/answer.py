@@ -3544,7 +3544,7 @@ def _homonym_only(query: str, s: str, anchors) -> bool:
     return False
 
 
-_MEANING_VOCAB = {"یعنی", "مراد", "مقصود", "تفسیر", "آیه",
+_MEANING_VOCAB = {"یعنی", "مراد", "مقصود", "منظور", "تفسیر", "آیه",
                   "نازل", "دلالت", "فاطمه", "نهر", "خیر",
                   "عطا", "هلاکت", "ابابیل", "پناه", "شر",
                   "یتیم", "مسکین", "فتح", "پیروزی", "زلزله",
@@ -3729,7 +3729,10 @@ def _conditions_enumeration(query: str, s: str) -> bool:
             or re.search(r"(?:شرط|رکن)\s+(?:اول|دوم|سوم|چهارم|"
                          r"پنجم|ششم)", s or "")
             or (_ORDINAL_RE.search(s or "")
-                and toks & {"شرط", "شرایط", "شروط"})):
+                and toks & {"شرط", "شرایط", "شروط"}
+                and (len(re.findall(r"[0-9۰-۹٠-٩]+\s*[-ـ.)]", s or "")) >= 2
+                     or re.search(r"(?:شروط|شرایط)[^:：]{0,40}[:：]", s or "")
+                     or len(re.findall(r"(?:اول|دوم|سوم|چهارم|پنجم|ششم|هفتم|هشتم|نهم|دهم)\s*[:：]", s or "")) >= 2))):
         return False
     # a neighbouring topic's enumeration («نیابت سه شرط دارد:
     # مسلمان‌بودن، کامل‌بودن عقل، حج واجب بر ذمه نداشتن») is
@@ -4197,7 +4200,7 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
     # neighbouring detail, not the conditions list; asking
     # that case itself keeps it
     if any(w in (query or "") for w in ("شرایط", "شروط")) \
-            and re.search(r"اگر[^.؛]{0,80}(?:مرتد|مست|مجنون"
+            and re.search(r"اگر[^.؛]{0,80}(?:مرتد|مست(?![\w‌])|مستی|مجنون"
                           r"|بیهوش|فسخ)", s or "") \
             and not any(w in (query or "") for w in (
                 "مرتد", "مست", "مجنون", "بیهوش", "فسخ")):
@@ -4205,7 +4208,7 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
     # v209 subtype conditions in a general question: عقد
     # موقت مدت/ارث sentences filled شرایط صحت عقد ازدواج
     # (general) body; the subtype's own question keeps them
-    if "موقت" not in (query or "") and ("عقد موقت" in (s or "") or "ازدواج موقت" in (s or "")) \
+    if "موقت" not in (query or "") and "موقت و دائم" not in (s or "") and "دائم و موقت" not in (s or "") and ("عقد موقت" in (s or "") or "ازدواج موقت" in (s or "")) \
             and "عقد" in (query or ""):
         return True
     if "دائم" not in (query or "") and "عقد دائم" in (s or "") \
@@ -13189,6 +13192,16 @@ def _fragment_head_round2(s: str) -> bool:
                    "گیرند", "رسند", "گردند"}
     _fin3 = [x for x in _alpha3
              if _is_verbish(x) or x in _COPULA_EXTRA]
+    # v212 numbered conditions enumeration («پنجم: شروط
+    # امام‌جمعه: ۱- عقل ۲- ایمان … ۵- مرد باشد، اگر…»):
+    # every finite verb is باشد and اگر appears, but the
+    # numbered list IS a complete display unit, not a
+    # conditional fragment; display cleaning dropped it
+    # from all three chunks so supplement never saw it
+    if re.search(r"(?:شروط|شرایط)[^:：]{0,40}[:：]", s or "") \
+            and len(re.findall(r"[0-9۰-۹٠-٩]+\s*[-ـ.)]",
+                               s or "")) >= 3:
+        return False
     if _fin3 and all(x in _cond_verbs for x in _fin3) \
             and any(x in ("اگر", "چون", "وقتی", "هرگاه",
                           "چنانچه") for x in _alpha3):
@@ -17631,7 +17644,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 275  # v211: منظور tafsir exempt, bibliographic/citation head, enumeration ordinal+supplement, definition praise head
+_ANSWER_LOGIC_VERSION = 276  # v211: منظور tafsir exempt, bibliographic/citation head, enumeration ordinal+supplement, definition praise head
 
 _CACHE_PURGED = [False]
 
@@ -18943,8 +18956,17 @@ def _facet_supplement(query: str, result: dict,
         except Exception:
             pass
         for _pool_i, (pool, is_related) in enumerate(_pools):
-            if _pool_i == 2 and best is not None and best[4] >= 40:
-                break  # strong direct candidate already; wide scan is pure cost
+            if _pool_i == 2 and best is not None and best[4] >= 40 \
+                    and not (set(content_tokens(query or ""))
+                             & _COND_Q_WORDS
+                             and not _conditions_enumeration(
+                                 query, best[0])):
+                break  # strong direct candidate already; wide
+                # scan is pure cost — but v212 شرایط امام جمعه:
+                # خطیب duty sentence ranked 51 in hits/related
+                # and the شروط enumeration chunk sat only in
+                # wide pool; a conditions question whose best
+                # is not itself an enumeration still scans wide
             for hi, (ch, _sc) in enumerate(pool):
                 if _pool_i == 2 and not any(
                         _syn_match(ch.text or "", {t, "ال" + t})
@@ -20549,6 +20571,8 @@ def _thin_supplement(query: str, result: dict, final: str,
             if not any(f in _raw_ch for f in _prim_forms) \
                     and prim not in _raw_ch \
                     and prim not in (ch.title or "") \
+                    and prim not in (getattr(ch, "section", "")
+                                     or "") \
                     and "کفاره" not in q:
                 continue
             for raw in split_sentences(
@@ -20624,6 +20648,19 @@ def _thin_supplement(query: str, result: dict, final: str,
                 # untitled chunk poisoned the titled-chunk
                 # copy that binds it (شطرنج exception)
                 toks = set(content_tokens(s))
+                # v212 chunk-bound tafsir clause: split at ؛
+                # leaves «منظور از انسان، جنس انسان می‌باشد»
+                # naming no عصر/سوره; its chunk title/section
+                # (پرسش ۱۵۹ سوره عصر) binds it, like the
+                # v190 chunk-bound exception. Shape-guarded
+                # so منظور clauses of other surahs don't leak
+                _tafsir_bound = (
+                    interp_q and not cond_q and not ruling_q
+                    and re.search(r"(?:منظور|مراد|مقصود)\s+از\b",
+                                  s)
+                    and (prim in (ch.title or "")
+                         or prim in (getattr(ch, "section", "")
+                                     or "")))
                 _remedy = _remedy_principle_sentence(query, s)
                 # v184 exception shape: اگر + permission/
                 # hardship bound to the topic is substance a
@@ -20649,6 +20686,7 @@ def _thin_supplement(query: str, result: dict, final: str,
                         _stem_forms(toks) & _anchor_forms(t)
                         or t in s for t in _bind_c) \
                         and not _remedy \
+                        and not _tafsir_bound \
                         and not _facet_carrying(query, s) \
                         and not (_exc and prim in (
                             ch.title or "")
@@ -20661,6 +20699,7 @@ def _thin_supplement(query: str, result: dict, final: str,
                         and not (prim == "مصافحه"
                                  and "دست دادن" in s) \
                         and not _remedy \
+                        and not _tafsir_bound \
                         and not (_exc and prim in (
                             ch.title or "")
                             and (toks & _ruling_vocab)):
@@ -20776,6 +20815,8 @@ def _thin_supplement(query: str, result: dict, final: str,
                     continue
                 score = _direct_head_score(query, s)
                 if _exc:
+                    score = max(score, 8)
+                if _tafsir_bound:
                     score = max(score, 8)
                 if _remedy:
                     # remedy principle is body substance for
