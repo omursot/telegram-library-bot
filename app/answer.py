@@ -4108,6 +4108,32 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
             "عزیز من، خداوند", "از شما خواهش می‌کنم این سؤال را",
             "خداوند تو را زنده بدارد")):
         return True
+    # v195 oath exclamation («به خدا قسم ارکان هدایت ویران
+    # شد!» was the whole 51-char شرایط صحت قسم answer
+    # locally): swearing by God in a narrative states no
+    # condition/ruling; only oath sentences carrying ruling
+    # or condition vocabulary are body material
+    if any(x in (s or "") for x in (
+            "به خدا قسم", "قسم به خدا", "والله", "بالله")) \
+            and not (_stoks & {
+                "شرط", "شرایط", "حرام", "جایز", "کفاره",
+                "واجب", "منعقد", "صحیح", "باطل", "مکروه",
+                "مستحب", "قسم برائت"}):
+        return True
+    # v195 conditions specific-case body (نذر body carried
+    # ordinal نذر حج/اعتکاف cases under شرایط نذر): an
+    # ordinal case binding the topic to one neighbouring
+    # act the question did not name is that case's ruling,
+    # not the general conditions; enumeration stays
+    if _COND_Q_WORDS & set(content_tokens(query or "")):
+        _case_acts_b = {"حج", "اعتکاف", "معتکف", "عمره", "قربانی",
+                        "زیارت", "صدقه", "روزه"} - set(
+                            content_tokens(query or ""))
+        if re.match(r"\s*(و\s+)?(اول|دوم|سوم|چهارم|پنجم|"
+                    r"ششم|هفتم|هشتم)\s*[:：]", s or "") and (
+                _stoks & _case_acts_b) and not (
+                _conditions_enumeration(query, s)):
+            return True
     # prayer/supplication addressed to God is not a ruling
     # («خدایا … مرا در برابر نفس ظالم یاری کن» headed حکم کمک
     # به ظالم, unseen v151)
@@ -5705,7 +5731,7 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # conditions asked; a general شرط/منعقد statement without
     # a neighbouring act is the closer head
     if _COND_Q_WORDS & set(content_tokens(q)):
-        _case_acts = {"حج", "اعتکاف", "عمره", "قربانی",
+        _case_acts = {"حج", "اعتکاف", "معتکف", "عمره", "قربانی",
                       "زیارت", "صدقه", "روزه"} - set(
                           content_tokens(q))
         if re.match(r"\s*(و\s+)?(اول|دوم|سوم|چهارم|پنجم|"
@@ -5747,7 +5773,12 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                 "معوذتین" in _s or re.search(
                     r"سوره[\s\u200cی]*" + re.escape(_sn_v),
                     _s)):
-            sc += 8.0
+            # v195: «سوره فلق را برای دفع حسد قرائت کن» is
+            # the closest tafsir-purpose sentence in the
+            # library; +8 lost to writing/medical heads
+            sc += 16.0
+            if "دفع حسد" in _s or "دفع شر" in _s:
+                sc += 8.0
         if any(x in _s for x in ("کاغذ", "گلاب", "زعفران")) \
                 and ("بنویس" in _s or "نوشتن" in _s):
             sc -= 30.0  # decisive: سوره/معوذتین bonuses stack
@@ -16416,7 +16447,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 251  # v194: dependent-fragment/specific-case/surah-concept+verse+writing/food-property heads, rescue pool 22x12 + spec dedupe
+_ANSWER_LOGIC_VERSION = 253  # v195: oath-exclamation/conditions-case secondary, Arabic body drop-if-fa-enough, surah protection head
 
 _CACHE_PURGED = [False]
 
@@ -18671,6 +18702,19 @@ def _prune_secondary(query: str, ans: str) -> str:
                 if not _secondary_sentence(query, p)
                 or (_facet_carrying(query, p)
                     and _direct_head_score(query, p) > 6)]
+        # v195 untranslated Arabic body pieces («إذ نزلت عليه
+        # سورة النصر: فسبح بحمد ربك…» sat untranslated in the
+        # نصر body; Reza: Arabic in fluent Persian): drop
+        # Arabic-dominant pieces only when enough Persian
+        # body remains — dropping the only evidence collapsed
+        # نصر/فلق into false refusals locally, so thin bodies
+        # keep their Arabic evidence.
+        if not _arabic_dominant(query or ""):
+            _fa_kept = [p for p in kept
+                        if not _arabic_dominant(p)]
+            if sum(len(p) for p in _fa_kept) >= 400 \
+                    and len(_fa_kept) >= 2:
+                kept = _fa_kept
         # semantic body veto (v166, general): rule lists kept
         # neighbouring-topic sentences whose words overlap the
         # question (شرایط صحت روزه in شرایط نماز sim .25 vs .77,
