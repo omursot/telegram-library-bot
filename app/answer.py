@@ -3644,7 +3644,12 @@ def _secondary_sentence(query: str, s: str) -> bool:
     _topic_forms_l = _topic_forms_of(query) - {
         "حکم", "چیست", "شرایط", "شرط", "واجب", "جایز", "حرام"}
     if ((_chapters & _subj) - _qtoks_s) and not (
-            _stoks & _topic_forms_l):
+            (_stoks & _topic_forms_l)
+            - {"قضا", "قضای", "فوت", "ترک", "بر", "واجب",
+               "وجوب", "است", "آن", "او"}):
+        # قضا alone is the shared tail, not the asked subject:
+        # «اعتکاف واجب… قضای آن واجب» is not نماز قضای پدر
+        # (primary-topic anchor قضای made it look bound, v169)
         return True
     # book-promotion / reading advice is not tafsir evidence
     # («حتما کتاب گزیده‌ای از تفسیر سوره فاتحه را مطالعه کنید»
@@ -3838,8 +3843,93 @@ def _secondary_sentence(query: str, s: str) -> bool:
             _stoks & {"هلهله", "هلهله‌های", "شعایر"}) and not (
             _stoks & {"مصافحه", "نامحرم"} and "دست دادن" in (s or "")):
         return True
+    # reversed-bracket OCR garble («شرایط کامل ]نیمروز[ هنگام
+    # زوالشود» headed شرایط صحت نماز, live v168): a ]…[ span
+    # is extraction damage, never a readable head/body sentence
+    if re.search(r"\][^\[\]]{2,40}\[", s or ""):
+        return True
+    # همزه the letter (grammar/recitation) is not سوره همزه:
+    # «جبریل با کسرۀ جیم و بدون همزه» / «تسهيل الهمزة» filled
+    # the همزه answer live v168 while لمزه/عیب‌جو/مال/حطمه
+    # never appeared
+    if "همزه" in (query or "") and "سوره" in (query or "") \
+            and any(x in (s or "") for x in (
+                "بدون همزه", "تسهيل الهمزة", "تسهیل همزه",
+                "کسرۀ جیم", "کسرة", "فتحه‌دار", "فتحهدار")) \
+            and not (_stoks & {"لمزه", "عیب", "طعن", "حطمه",
+                               "مال", "جمع"}):
+        return True
+    # quantum/physics material with no topic anchor («معادلات
+    # کوانتومی… تابع موج شرودینگر» filled شرایط توبه, v168)
+    if (_stoks & {"کوانتومی", "شرودینگر", "آشکارساز",
+                  "آشکار"}) and "کوانتوم" not in (query or "") \
+            and not (_stoks & _topic_forms_of(query)):
+        return True
+    # surah pairing/recitation list («مگر در دو سوره‌ی الضحی
+    # و الم نشرح، و سوره‌ی فیل و لایلاف» / «خواندن بسم الله
+    # بین این دو واجب است» filled فیل body, v168): pairing
+    # partners named, no tafsir meaning stated
+    if "تفسیر" in (query or "") and "سوره" in (query or "") \
+            and any(x in (s or "") for x in (
+                "دو سوره", "بسم الله بین", "یک سوره است",
+                "یک سوره هستند", "متصل است")) and not (
+            _stoks & {"یعنی", "مراد", "هلاکت", "ابابیل",
+                      "نهر", "فاطمه", "خیر", "عطا", "پناه"}):
+        return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
+
+
+
+_TOPIC_FACET_WORDS = {
+    "حکم", "حکمی", "کفاره", "كفارة", "شرایط", "شرط", "شروط",
+    "صحت", "وجوب", "ارکان", "رکن", "مبطلات", "واجبات", "تفسیر",
+    "سوره", "فضیلت", "فضیلتی", "ثواب", "پاداش", "خوردن", "گوشت",
+    "کردن", "دادن", "گرفتن", "چیزهایی", "چیز", "هایی", "واقعی",
+    "حقیقی", "درست", "کامل", "مرد", "زن", "انسان", "شخص", "کسی",
+    "کسانی", "حضرت", "امام", "خدا", "قرآن", "کتاب", "چیست",
+    "چگونه", "چطور", "چند", "چه", "بودند", "دارد", "است",
+    "می‌شود", "باید", "کرد", "شود", "شهادت", "وفات", "قتل",
+    "رحلت", "داستان", "معنای", "معنی", "یعنی", "مراد", "تعریف",
+    "نامحرم", "بانکی", "سود", "اصحاب", "حادثه", "ماجرا",
+}
+
+
+def _primary_topic_anchor(query: str) -> str | None:
+    """The asked topic itself, in question order (v169).
+
+    Rarest-anchor selection kept naming a facet/modifier instead
+    of the topic: بانکی (df 13) for ربا, فضیلتی for قدر, کفاره
+    for غیبت, نامحرم for دست دادن, لمزه for همزه. Every direct-
+    head / ruling / supplement gate then bound the wrong word,
+    so a bank-account sentence outscored «این زیادی رباست» and
+    an امامت/ابراهیم sentence outscored «فاطمه همان قدر است»
+    (targeted live v168). The topic is the first content noun
+    that is not a facet, question word, generic person/context
+    or modifier; a chapter word (خمس/زکات/نماز/روزه) yields to
+    a later specific noun (خمس گنج -> گنج, نماز غفیله -> غفیله)
+    but stands when it is the only candidate (شرایط صحت نماز).
+    """
+    q = query or ""
+    if "دست دادن" in q or "مصافحه" in q:
+        return "مصافحه"
+    _nb = _named_book(query)
+    _title = set(_nb[0].split()) if _nb else set()
+    cands = []
+    for t in content_tokens(q):
+        if t in _TOPIC_FACET_WORDS or t in _title \
+                or t in _QUESTION_WORDS or t in cands:
+            continue
+        if 0 < _token_df(t) <= 20000:
+            cands.append(t)
+    if not cands:
+        return None
+    _chapters = {"خمس", "زکات", "نماز", "روزه"}
+    if cands[0] in _chapters and len(cands) > 1:
+        for t in cands[1:]:
+            if t not in _chapters:
+                return t
+    return cands[0]
 
 
 _RAREST_CACHE: dict[str, str | None] = {}
@@ -3857,7 +3947,11 @@ def _rarest_anchor(query: str) -> str | None:
                            "قرآن", "سوره", "تفسیر", "شرائع",
                            "الإسلام", "اسلام", "حضرت", "امام")
              and 0 < _token_df(t) <= _specific_df_cap()]
-    out = min(cands, key=_token_df) if cands else None
+    _prim = _primary_topic_anchor(query)
+    if _prim and _token_df(_prim) <= 10000:
+        out = _prim
+    else:
+        out = min(cands, key=_token_df) if cands else _prim
     if len(_RAREST_CACHE) > 256:
         _RAREST_CACHE.clear()
     _RAREST_CACHE[query] = out
@@ -4167,6 +4261,18 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     if re.match(r"\s*(ولی|اما)\s+(مبحث|فصل|باب)\b", _s) \
             or _s.strip().startswith(("از دوت", "از دو تا دیگر")):
         sc -= 10.0  # garbled/contents head (طلاق/ستاره v161)
+    # surah-tafsir head naming neither the surah nor a meaning
+    # word («امامت مقامی است… فضیلتی عظیم به ابراهیم» headed
+    # تفسیر سوره قدر, v168: فضیلتی was the rarest anchor)
+    _sm_d = re.search(r"سوره\s+([\u0600-\u06FF]+)", q)
+    if _sm_d and "تفسیر" in q:
+        if _sm_d.group(1) in toks and toks & {
+                "یعنی", "مراد", "مقصود", "تفسیر", "آیه",
+                "فاطمه", "نهر", "خیر", "عطا", "هلاکت",
+                "ابابیل", "پناه", "همان"}:
+            sc += 8.0
+        elif _sm_d.group(1) not in toks and "قدر" not in toks:
+            sc -= 10.0
     if (_st_v := toks & {"فضیلت", "ثواب"}) and (
             {"جمعه", "ظهر", "عصر", "مغرب", "عشا"} & toks) \
             and not ({"جمعه", "ظهر", "عصر", "مغرب", "عشا"}
@@ -4901,8 +5007,14 @@ def _synonym_expansions(query: str) -> list[str]:
                 "عرش خدا عالم خلق دین خدا",
                 "استواء بر عرش یعنی"]
     if "دست دادن" in (query or "") or "مصافحه" in (query or ""):
-        out += ["مصافحه با زن نامحرم لمس بدن نامحرم حرام",
-                "دست دادن نامحرم جایز نیست"]
+        out = ["مصافحه نامحرم حرام",
+               "دست دادن با زن نامحرم جایز نیست",
+               "لمس بدن نامحرم حرام"] + out
+    if "وقف" in (query or "") and any(
+            w in (query or "") for w in ("حکم", "شرایط")):
+        out = ["وقف مالک قبض صیغه وقف",
+               "شرایط صحت وقف مالکیت قبض",
+               "احکام وقف واقف موقوف"] + out
     if "توبه" in (query or ""):
         out += ["توبه پشیمانی ترک گناه بازگشت به خدا",
                 "شرایط پذیرش توبه ندامت"]
@@ -4967,7 +5079,8 @@ def _synonym_expansions(query: str) -> list[str]:
                   and t not in ("باطل", "کردن", "عمدی", "کفاره",
                                 "چیزهایی", "چیز", "هایی", "شود",
                                 "می‌شود", "است", "دارد", "باید",
-                                "می‌کند", "کند", "شود")
+                                "می‌کند", "کند", "واقعی", "حقیقی",
+                                "درست", "کامل", "حکم", "چیست")
                   and _token_df(t) > 0]
         # the act/topic noun outranks its facet noun: استطاعت
         # is حج's synonym-vocabulary facet, and «شرایط استطاعت»/
@@ -4979,6 +5092,10 @@ def _synonym_expansions(query: str) -> list[str]:
                          for o in _topic if o != t)}
         _topic = ([t for t in _topic if t not in _facet]
                   + [t for t in _topic if t in _facet])[:2]
+        _prim_c = _primary_topic_anchor(query)
+        if _prim_c and _prim_c in _topic:
+            _topic = [_prim_c] + [t for t in _topic
+                                  if t != _prim_c]
         for _t in _topic:
             if "وجوب" in _qtoks:
                 # conditions-of-obligation chapter phrasing:
@@ -5057,7 +5174,12 @@ def _synonym_expansions(query: str) -> list[str]:
     if any(w in (query or "") for w in ("حکم", "کفاره")):
         _pair = [t for t in sorted(
             set(content_tokens(query)), key=lambda t: _token_df(t))
-            if t not in ("حکم", "چیست") and _token_df(t) > 0][:2]
+            if t not in ("حکم", "چیست", "چیزهایی", "چیز", "هایی",
+                         "کردن", "واقعی", "حقیقی")
+            and _token_df(t) > 0][:2]
+        _prim_p = _primary_topic_anchor(query)
+        if _prim_p and _pair and _prim_p not in _pair:
+            _pair = [_prim_p, _pair[0]]
         if len(_pair) == 2:
             # front, not cap-end: «غیبت کفاره» never ran and
             # the answer carried only other kafaras (v166)
@@ -5068,12 +5190,15 @@ def _synonym_expansions(query: str) -> list[str]:
     # other kafaras — غیبت df is inflated by غیبت امام مهدی
     # homonym, so the rarest-anchor pair never named it.
     if "حکم" in (query or ""):
-        _topics_h = [t for t in sorted(
-            set(content_tokens(query)), key=lambda t: _token_df(t))
-            if t not in ("حکم", "چیست", "کردن", "خوردن", "گوشت",
-                         "کفاره", "مرد", "زن", "انسان", "شخص",
-                         "کسی", "دادن", "گرفتن")
-            and 0 < _token_df(t) <= 10000][:2]
+        _topics_h = []
+        _prim_h = _primary_topic_anchor(query)
+        if _prim_h and _token_df(_prim_h) <= 10000:
+            _topics_h.append(_prim_h)
+        for t in content_tokens(query):
+            if t not in _topics_h and t not in _TOPIC_FACET_WORDS \
+                    and 0 < _token_df(t) <= 10000:
+                _topics_h.append(t)
+        _topics_h = _topics_h[:2]
         _front_h = []
         for _t in _topics_h:
             _front_h += [f"{_t} حرام", f"{_t} جایز نیست"]
@@ -14275,7 +14400,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 225  # v168 definitional qualifies rescue, topic+حرام expansions, topic-absent floor, homonym secondary
+_ANSWER_LOGIC_VERSION = 226  # v169 primary-topic anchor, topic-first supplement, homonym/garble secondary, poll stability
 
 _CACHE_PURGED = [False]
 
@@ -15189,7 +15314,7 @@ def _substance_score(query: str, result: dict,
         # topic anchor itself: «سکونت در خانه دولتی جایز است»
         # satisfied the old floor for «حکم اجاره خانه برای کار
         # حرام» while never ruling on اجاره (2026-12-28)
-        _rare_anchor = min(
+        _rare_anchor = _primary_topic_anchor(query) or min(
             (t for t in _anchors
              if t not in ("حکم", "حکمی", "چیست", "شرائع",
                           "الإسلام", "اسلام", "کتاب", "قرآن")
@@ -15239,7 +15364,11 @@ def _substance_score(query: str, result: dict,
                       if t not in ("کفاره", "شکستن", "چیست")
                       and _token_df(t) > 0]
         if _k_anchors:
-            _k_rare = min(_k_anchors, key=lambda t: _token_df(t))
+            _k_prim = _primary_topic_anchor(query)
+            _k_rare = _k_prim if _k_prim in _k_anchors else min(
+                [t for t in _k_anchors
+                 if t not in ("حکم", "حکمی", "کردن")],
+                key=lambda t: _token_df(t), default=_k_anchors[0])
             _k_forms = {_k_rare} | {x for x in _SYNONYMS.get(
                 _k_rare, []) if " " not in x}
             if not any("کفاره" in set(content_tokens(_s))
@@ -15249,9 +15378,19 @@ def _substance_score(query: str, result: dict,
             # the expiation itself must be stated (اطعام ده
             # مسکین / پوشاندن / آزاد کردن / سه روز روزه), not
             # only the invalid-oath ruling (live v120)
-            if not (ans_toks_all & {"اطعام", "مسکین",
-                                     "مساکین", "پوشاندن",
-                                     "آزاد", "برده"}):
+            if any(w in _q for w in ("قسم", "سوگند", "یمین",
+                                     "حلف", "نذر", "عهد")):
+                if not (ans_toks_all & {"اطعام", "مسکین",
+                                         "مساکین", "پوشاندن",
+                                         "آزاد", "برده"}):
+                    failures.append("kafara_missing")
+            elif not (ans_toks_all & {"استغفار", "حلالیت",
+                                       "توبه", "مغفرت",
+                                       "اطعام", "مسکین",
+                                       "پوشاندن", "آزاد",
+                                       "روزه"}):
+                # غیبت kafara is استغفار/حلالیت, never اطعام
+                # ده مسکین (قسم expiation, live v168)
                 failures.append("kafara_missing")
     # virtue facet
     if any(w in _q for w in ("فضیلت", "ثواب", "پاداش")):
@@ -15444,17 +15583,18 @@ def _substance_score(query: str, result: dict,
     # topic-absent floor (v168): an answer never naming the
     # asked topic (غیبت answer carried only other kafaras,
     # zero غیبت) is not an answer however long it is
-    _topic_anchors = {t for t in _anchors
-                      if t not in ("حکم", "کفاره", "شرایط",
-                                   "شرط", "صحت", "وجوب",
-                                   "سوره", "تفسیر", "خدا",
-                                   "امام", "حضرت", "قرآن",
-                                   "چیست", "کردن")
-                      and 0 < _token_df(t) <= 10000}
-    if _topic_anchors and not (
-            _stem_forms(ans_toks_all) & _topic_anchors) \
-            and not any(t in ans for t in _topic_anchors):
-        failures.append("topic_missing")
+    _prim_tm = _primary_topic_anchor(query)
+    if _prim_tm and _token_df(_prim_tm) <= 10000:
+        _prim_forms = {_prim_tm} | {
+            x for x in _SYNONYMS.get(_prim_tm, [])
+            if " " not in x}
+        if _prim_tm == "مصافحه":
+            _prim_forms |= {"دست"}
+            if "دست دادن" not in ans and "مصافحه" not in ans:
+                failures.append("topic_missing")
+        elif not (_stem_forms(ans_toks_all) & _prim_forms) \
+                and not any(t in ans for t in _prim_forms):
+            failures.append("topic_missing")
     score = claims + 2 * len(covered_q)
     if ev_has_qty and "quantity_missing" not in failures:
         score += 2
@@ -15582,6 +15722,16 @@ def _facet_supplement(query: str, result: dict,
                     if not any(_syn_match(sent, {t, "ال" + t})
                                for t in missing):
                         continue
+                    _prim_sup = _primary_topic_anchor(query)
+                    if _prim_sup and _prim_sup in missing \
+                            and not _syn_match(
+                                sent, {_prim_sup,
+                                       "ال" + _prim_sup}) \
+                            and _prim_sup not in sent:
+                        continue  # other-kafara/neighbour
+                        # sentence carrying only حرام/کفاره
+                        # must not supplement a topic-absent
+                        # answer (غیبت, live v168)
                     if "کفاره" in query and set(
                             content_tokens(query)) & {
                             "قسم", "یمین", "سوگند", "حلف"}:
@@ -16354,7 +16504,7 @@ def _prune_secondary(query: str, ans: str) -> str:
         _refined = []
         for _p in pieces:
             _clauses = [c.strip() for c in re.split(
-                r"[؛;]", _p) if c.strip()]
+                r"[؛;]|،\s*(?=زیرا\s)", _p) if c.strip()]
             if len(_clauses) < 2:
                 _refined.append(_p)
                 continue
@@ -16605,6 +16755,8 @@ def _head_direct_first(query: str, ans: str) -> str:
             if _secondary_sentence(query, p):
                 return True  # quoted question / homonym / other
                 # subtype never heads the answer (v122)
+            if re.search(r"\][^\[\]]{2,40}\[", p or ""):
+                return True  # reversed-bracket OCR garble head
             if re.match(r"\s*(با|در|به|از)\s+(فقط\s+)?"
                         r"(می‌شود|میشود|است)\s+را\b", p or ""):
                 return True  # scrambled splice («با فقط می‌شود
@@ -16684,12 +16836,12 @@ def _missing_facet_terms(query: str, fail: list,
         # the ruling word itself must be supplemented bound to
         # the topic (ربا/ماهی/اجاره answers carried no حرام,
         # live v160); rare anchor keeps the sentence on-topic
-        terms += [t for t in ("حرام", "جایز نیست", "مکروه",
+        _prim_r = _primary_topic_anchor(query)
+        terms = [t for t in (_prim_r, "حرام") if t] + [
+            t for t in terms if t not in (_prim_r, "حرام")]
+        terms += [t for t in ("جایز نیست", "مکروه",
                               "حلال", "جایز")
                   if t not in _ans_toks0 and t not in terms]
-        _rare_r = _rarest_anchor(query)
-        if _rare_r and _rare_r not in terms:
-            terms.append(_rare_r)
     if "quantity_missing" in fail or \
             "quantity_value_missing" in fail:
         terms += [t for t in ("مثقال", "دینار", "نصاب", "صاع")
@@ -16723,16 +16875,23 @@ def _missing_facet_terms(query: str, fail: list,
         else:
             # غیبت kafara is استغفار/حلالیت, not اطعام ده
             # مسکین (قسم terms supplemented other kafaras)
-            terms += [t for t in ("استغفار", "حلالیت", "حرام")
+            _prim_k = _primary_topic_anchor(query)
+            terms = [t for t in (_prim_k, "استغفار")
+                     if t] + [t for t in terms
+                              if t not in (_prim_k, "استغفار")]
+            terms += [t for t in ("حلالیت", "حرام")
                       if t not in terms]
-            _rare_k = _rarest_anchor(query)
-            if _rare_k and _rare_k not in terms:
-                terms.append(_rare_k)
     if "head_missing" in fail:
         # terms even when present in the body: the direct
         # sentence must move to the head, not merely exist
-        if "کفاره" in (query or ""):
+        if "کفاره" in (query or "") and any(
+                w in (query or "") for w in (
+                    "قسم", "سوگند", "یمین", "حلف")):
             terms += ["اطعام", "مسکین"]
+        elif "کفاره" in (query or ""):
+            _prim_hm = _primary_topic_anchor(query)
+            terms += [t for t in (_prim_hm, "استغفار",
+                                  "حلالیت", "حرام") if t]
         if "نماز" in (query or "") and "شب" in (query or ""):
             terms += ["یازده", "شفع"]
         _sm = re.search(r"سوره\s+([\u0600-\u06FF]+)",
@@ -16789,15 +16948,13 @@ def _missing_facet_terms(query: str, fail: list,
         if _rare_c and _rare_c not in terms:
             terms.append(_rare_c)
     if "topic_missing" in fail:
-        _rare_tm = _rarest_anchor(query)
-        if _rare_tm and _rare_tm not in terms:
-            terms = [_rare_tm, "حرام"] + terms
-        for _t in sorted(_anchor_tokens(query),
-                         key=lambda t: _token_df(t)):
-            if _t not in terms and _t not in (
-                    "حکم", "چیست", "کردن", "کفاره"):
-                terms.append(_t)
-                break
+        # primary topic first: supplement takes terms[:2], and
+        # [کفاره, حرام] supplemented other kafaras while غیبت
+        # itself never entered the candidate scan (v168)
+        _prim_tm2 = _primary_topic_anchor(query)
+        if _prim_tm2:
+            terms = [_prim_tm2, "حرام"] + [
+                t for t in terms if t not in (_prim_tm2, "حرام")]
     if "head_missing" in fail and "ظالم" in (query or ""):
         terms = [t for t in ("یاری", "ظالم") if t not in terms] + terms
     if "time_missing" in fail:
@@ -16952,6 +17109,7 @@ def answer_question(query: str, mode: str = "fast",
                                 "enumeration_missing",
                                 "method_missing", "kafara_missing",
                                 "head_missing", "ruling_missing",
+                                "topic_missing",
                                 "no_qualifying_evidence"}) and len(
                             result.get("answer") or "") >= 1200:
                         print("substance: supplement skipped "
@@ -17077,6 +17235,7 @@ def answer_question(query: str, mode: str = "fast",
                     _hard = {"conditions_missing","enumeration_missing",
                              "method_missing","kafara_missing",
                              "surah_tafsir_missing","time_missing",
+                             "topic_missing",
                              "no_qualifying_evidence","ruling_missing"}
                     # v153: a substantial answer failing only soft
                     # head/clause facets is fixed cheaper by the
@@ -17156,6 +17315,7 @@ def answer_question(query: str, mode: str = "fast",
                                 "enumeration_missing",
                                 "method_missing", "kafara_missing",
                                 "head_missing", "ruling_missing",
+                                "topic_missing",
                                 "no_qualifying_evidence"}) and len(
                             result.get("answer") or "") >= 1200:
                         print("substance: supplement skipped "

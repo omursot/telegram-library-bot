@@ -45,6 +45,14 @@ _WEB_DIR = os.path.join(os.path.dirname(__file__), "..", "web")
 # Jobs persist in SQLite (store.web_jobs): a restart requeues the
 # unfinished ones instead of dropping the visitor's question.
 _executor = ThreadPoolExecutor(max_workers=1)
+import sys as _sys
+try:
+    _sys.setswitchinterval(0.001)  # v169: heavy pure-Python
+    # extract stages starved the event loop at anon ~440MB;
+    # poll responses stalled in edge waves (11 disconnects /
+    # 10 targeted questions, live v168, same boot_id)
+except Exception:
+    pass
 # v120 in-memory job registry: poll used to open a fresh SQLite
 # connection + SELECT + JSON encode + gzip per poll, competing
 # for the GIL with the heavy job (195 poll disconnects in one
@@ -68,7 +76,16 @@ def _registry_put(job_id: str, payload: dict):
         if len(raw) >= 1024:
             import gzip as _gz
             gz = _gz.compress(raw, compresslevel=6)
-        if len(_JOB_REGISTRY) > 200:
+        _now_r = time.time()
+        for _k_r in list(_JOB_REGISTRY):
+            _ent_r = _JOB_REGISTRY[_k_r]
+            if _now_r - _ent_r[0] > 900 and \
+                    b'"running"' not in _ent_r[1][:80] and \
+                    b'"queued"' not in _ent_r[1][:80]:
+                _JOB_REGISTRY.pop(_k_r, None)
+        _reg_bytes = sum(len(v[1]) + len(v[2] or b"")
+                         for v in _JOB_REGISTRY.values())
+        if _reg_bytes > 4_000_000 or len(_JOB_REGISTRY) > 200:
             # evict oldest finished only: dropping a queued/
             # running entry sends its poller to the DB fallback
             # and a 0.3s re-poll hammer (v167)
@@ -361,7 +378,11 @@ def health():
     # versions, phrase asset state, anon memory vs 512MB cap
     out = {"ok": True, "boot_id": _BOOT_ID,
            "uptime_s": round(time.time() - _BOOT_AT),
-           "registry": len(_JOB_REGISTRY)}
+           "registry": len(_JOB_REGISTRY),
+           "queued": sum(1 for v in _JOB_REGISTRY.values()
+                         if b'"queued"' in v[1][:80]),
+           "running": sum(1 for v in _JOB_REGISTRY.values()
+                          if b'"running"' in v[1][:80])}
     try:
         from . import answer as _A
         from . import retrieval as _R
@@ -709,16 +730,20 @@ async def job(job_id: str, request: Request, wait: float = 0.0):
                          "Vary": "Accept-Encoding"})
         return _Resp(content=ent[1], media_type="application/json",
                      headers={"Cache-Control": "no-store"})
-    # registry miss (post-restart): DB fallback, then populate
-    j = get_job(job_id)
+    # registry miss (post-restart): DB fallback off the event
+    # loop (sync SQLite busy_timeout blocked polls, v169)
+    import asyncio as _aio2
+    j = await _aio2.to_thread(get_job, job_id)
     if not j:
         return {"status": "error",
                 "error": "این سؤال پیدا نشد؛ دوباره بپرس."}
     if j.get("status") == "running" and j.get("started"):
         limit = _job_deadline_s(j.get("mode", "fast")) + 180
         if time.time() - j["started"] > limit:
-            job_finish(job_id, error="پاسخ این سؤال بیش از حد طول کشید؛ دوباره بپرس.")
-            j = get_job(job_id) or j
+            await _aio2.to_thread(
+                job_finish, job_id,
+                error="پاسخ این سؤال بیش از حد طول کشید؛ دوباره بپرس.")
+            j = await _aio2.to_thread(get_job, job_id) or j
     if j.get("status") in ("done", "error"):
         _registry_put(job_id, j)
     return j
