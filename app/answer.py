@@ -124,6 +124,32 @@ def _to_int(s: str) -> int:
 def _fa_num(n: int) -> str:
     return "".join(_FA_DIGITS[int(d)] for d in str(n))
 
+def _renumber_citations_first_cited(answer: str, hits: list):
+    """v190: sources are numbered in the order first cited in
+    the answer body, and the source list (hits order, which
+    web/bot enumerate) follows that numbering. Final assembly
+    (prune/head-reorder/thin supplement) used to leave the
+    remedy sentence cited [۱] sitting last in the body
+    (کفاره غیبت cites [2,3,4,1]; نماز جمعه [2,3,1,4,6,5]).
+    Uncited hits drop (v120); invalid bracket numbers drop;
+    Persian digits once."""
+    hits = list(hits or [])
+    if not answer or not hits:
+        return answer, hits
+    cited = []
+    for m in re.finditer(r"\[([0-9۰-۹٠-٩]+)\]", answer):
+        n = _to_int(m.group(1))
+        if 1 <= n <= len(hits) and n not in cited:
+            cited.append(n)
+    if not cited:
+        return answer, hits
+    remap = {old: i + 1 for i, old in enumerate(cited)}
+    answer = re.sub(
+        r"\[([0-9۰-۹٠-٩]+)\]",
+        lambda m: f"[{_fa_num(remap[_to_int(m.group(1))])}]"
+        if _to_int(m.group(1)) in remap else "", answer)
+    return answer, [hits[o - 1] for o in cited]
+
 def _vol_of(ranges, n: int):
     for a, b, v in ranges:
         if a <= n <= b:
@@ -4355,6 +4381,34 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                           "ندامت", "استغفار", "گناه", "عزم",
                           "ترک", "بازگشت", "بازگردند"}):
             return True
+    # surah-name homonym in its common-noun sense (عصر =
+    # age: «عصر مدرن», «عصر سلیمان» filled تفسیر سوره عصر
+    # body, fresh v190) with no surah/verse binding
+    if "سوره" in (query or "") and any(
+            x in (s or "") for x in (
+                "عصر مدرن", "عصر سلیمان", "عصر حاضر",
+                "در این عصر")) and not any(
+            x in (s or "") for x in ("سوره", "آیه", "تفسیر")):
+        return True
+    # contents-list furniture is never evidence (تفسیر سوره
+    # عصر body carried «سر فصل ها فهرست موضوعات کتاب پرسش
+    # ۱۵۹…», fresh v190)
+    if "فهرست" not in (query or "") and any(
+            x in (s or "") for x in (
+                "فهرست موضوعات", "فهرست مطالب", "سر فصل ها",
+                "سرفصل ها", "فهرست کتاب")):
+        return True
+    # مصافحه مؤمنان/نمازگزاران بعد از نماز (مستحب) is a
+    # neighbouring subtype, not the نامحرم ruling (دست دادن
+    # body v190); the doctor/زن/مرد sentence stands
+    if "نامحرم" in (query or "") and "مصافحه" in (s or "") \
+            and any(x in (s or "") for x in (
+                "مؤمنان", "نمازگزاران", "نماز‌گذاران",
+                "بعد از نماز", "پس از تمام شدن نماز",
+                "دعا برایش")) \
+            and not any(x in (s or "") for x in (
+                "نامحرم", "زن", "مرد", "دکتر", "پزشک")):
+        return True
     # دست دادن: a namahram ruling that never names the act
     # (مصافحه/لمس/دست دادن) is a neighbouring ruling, however
     # direct its جایز/حرام sounds (کف دست/صورت headed it)
@@ -15750,7 +15804,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 246  # v189: head supplement, remedy principle, occultation leak, wide waste
+_ANSWER_LOGIC_VERSION = 247  # v190: first-cited citation order, thin supplement forms/quantity/QA-clause, near-dup dedupe, rescue waste cuts
 
 _CACHE_PURGED = [False]
 
@@ -17483,6 +17537,7 @@ def _clean_answer_text_raw(text: str) -> str:
 
     out_paras = []
     seen: set = set()
+    seen_toks: list = []  # v190 near-duplicate sentence sets
     # quotation continuation of a DROPPED sentence: when the
     # sentence that opened a «…» quote is dropped (scrambled /
     # unreadable), the following sentences are still inside
@@ -17604,7 +17659,22 @@ def _clean_answer_text_raw(text: str) -> str:
                         if _skip_quote[0]:
                             _skip_budget[0] = 4
                         continue
+                    # near-duplicate twin from another edition
+                    # («اگر حرامی مانند شرط‌بندی و قمار همراهش
+                    # نباشد» x3 headed حکم قمار, fresh v190):
+                    # token containment >=0.9 of the smaller
+                    # set drops the later twin; enumeration
+                    # items differing by their condition noun
+                    # stay below that bar
+                    _st = set(content_tokens(s))
+                    if len(_st) >= 4 and any(
+                            len(_st & _pt) / max(
+                                1, min(len(_st), len(_pt)))
+                            >= 0.9 for _pt in seen_toks):
+                        continue
                     seen.add(k)
+                    if len(_st) >= 4:
+                        seen_toks.append(_st)
                 good_subs.append(s)
             if not good_subs:
                 continue
@@ -18028,7 +18098,21 @@ def _prune_secondary(query: str, ans: str) -> str:
                     re.sub(r"\[[0-9۰-۹٠-٩]+\]", " ", p)))
                 return bool(_t & _forms_b) or _rare_b in p
             _bound_n = sum(1 for p in kept if _bound(p))
-            if _bound_n >= 2 and _bound_n * 3 <= len(kept):
+            # v190: junk-dominated body with even one bound
+            # sentence (قمار: 1 bound of 14, greetings/سجده/
+            # آرایش filler kept when wide rescue was skipped)
+            if _bound_n >= 1 and len(kept) >= 6 \
+                    and _bound_n * 3 <= len(kept):
+                _kept_bnd = [p for p in kept if _bound(p)
+                        or _facet_carrying(query, p)
+                        or _remedy_principle_sentence(query, p)
+                        or re.match(
+                            r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
+                            r"هفتم|هشتم|نهم|دهم)\s*[:：]", p)
+                        or _direct_head_score(query, p) > 6]
+                if _kept_bnd:
+                    kept = _kept_bnd
+            elif _bound_n >= 2 and _bound_n * 3 <= len(kept):
                 kept = [p for p in kept if _bound(p)
                         or _facet_carrying(query, p)
                         or re.match(
@@ -18095,6 +18179,15 @@ def _prune_secondary(query: str, ans: str) -> str:
                 _nq = _norm_piece(_q0)
                 if _np and _nq and (_np in _nq or _nq in _np):
                     if len(_np) < len(_nq):
+                        # citation rides to the kept clause
+                        # (شطرنج composite cited at its tail,
+                        # direct clause kept uncited, v190)
+                        _cite_d = re.findall(
+                            r"\[[0-9۰-۹٠-٩]+\]", _q0)
+                        if _cite_d and not re.search(
+                                r"\[[0-9۰-۹٠-٩]+\]", _p):
+                            _p = _p.rstrip(" .؛") + \
+                                f" {_cite_d[-1]}."
                         _ddc[_i] = _p
                     _dup = True
                     break
@@ -18167,6 +18260,15 @@ def _prune_secondary(query: str, ans: str) -> str:
             if _k and _k not in _seen_k:
                 _seen_k.add(_k); _dedup.append(_p)
         kept = _dedup
+        if len(kept) == 1 and not re.search(
+                r"\[[0-9۰-۹٠-٩]+\]", kept[0]):
+            _dropped_cites = [c for p in pieces
+                              if p not in kept
+                              for c in re.findall(
+                                  r"\[[0-9۰-۹٠-٩]+\]", p)]
+            if _dropped_cites:
+                kept[0] = kept[0].rstrip(" .؛") + \
+                    f" {_dropped_cites[0]}."
         print(f"prune secondary: {len(pieces)}->{len(kept)}",
               flush=True)
         return prefix + " ".join(kept)
@@ -18225,8 +18327,21 @@ def _thin_supplement(query: str, result: dict, final: str,
         cond_q = "شرایط" in q or "شروط" in q
         ruling_q = any(w in q for w in ("حکم", "کفاره"))
         interp_q = _interpretation_intent(q)
-        if not (cond_q or ruling_q or interp_q):
+        # v190 quantity questions (خمس معدن چقدر است؟ head
+        # enumeration fragments, head supplement never ran:
+        # no حکم/شرایط/تفسیر word) are supplement-eligible
+        quantity_q = any(w in q for w in (
+            "چقدر", "مقدار", "نصاب", "چه مقدار"))
+        if not (cond_q or ruling_q or interp_q or quantity_q):
             return None
+        # topic in every form the sources use: synonyms and
+        # fused/stem forms (غیبتش، مصافحه‌اش) and the دست دادن
+        # phrase for prim مصافحه — exact-token prim binding
+        # rejected direct sentences phrased with the synonym
+        _prim_forms = {prim} | {
+            x for x in _SYNONYMS.get(prim, []) if " " not in x}
+        if prim == "مصافحه":
+            _prim_forms |= {"لمس"}
         if interp_q and not cond_q and not ruling_q:
             # tafsir thin body (کوثر pruned to the نهر sentence
             # alone): search the meaning phrasings themselves;
@@ -18236,6 +18351,15 @@ def _thin_supplement(query: str, result: dict, final: str,
             specs += [(f"تفسیر سوره {prim} یعنی", 12),
                       (f"{prim} یعنی مراد مقصود", 12),
                       (f"{prim} آیه نازل شد یعنی", 12)]
+        elif quantity_q and not ruling_q:
+            _others_q = [t for t in _anchor_tokens(q)
+                         if t != prim][:2]
+            specs = [(f"{prim} مقدار نصاب", 12),
+                     (f"{prim} خمس مقدار هزینه", 12),
+                     (f"مقدار {prim} واجب", 12),
+                     (f"{prim} نصاب معین ندارد", 12)]
+            for _o in _others_q:
+                specs.append((f"{_o} {prim} مقدار واجب", 12))
         elif cond_q:
             specs = [(f"شرایط صحت {prim}", 12),
                      (f"شرایط {prim}", 12),
@@ -18305,6 +18429,9 @@ def _thin_supplement(query: str, result: dict, final: str,
                          "واجب", "مکروه", "مستحب", "گناه",
                          "توبه", "استغفار", "حلالیت",
                          "نهی", "باطل"}
+        _qty_vocab = {"مقدار", "نصاب", "هزینه", "واجب", "خمس",
+                      "زکات", "پنج", "یکم", "درصد", "معین",
+                      "محاسبه", "کسر", "اضافه"}
         _have_toks = [set(content_tokens(p)) for p in
                       split_sentences(final) if p.strip()]
         _have_keys = {_sent_key(p) for p in
@@ -18327,20 +18454,52 @@ def _thin_supplement(query: str, result: dict, final: str,
                 # rewriting (same fold FTS already applies)
                 s = (s.replace("\u200f", "").replace("ى", "ی")
                      .replace("ك", "ک").replace("ة", "ه"))
-                if not (40 <= len(s) <= 420):
+                # v190 Q&A composite: the ruling clause can
+                # precede the quoted question («بازی شطرنج
+                # جایز است؛ این پرسشی است که… پرسش 1: حکم
+                # شطرنج…؟» was the only direct شطرنج ruling
+                # and supplement rejected every ؟ sentence).
+                # Keep the verbatim clause before the question
+                # marker when it itself binds topic+shape.
+                _clause_ok = False
+                if "؟" in s or "پرسش" in s:
+                    # only a composite with a question marker
+                    # yields its ruling clause; a plain quoted
+                    # question («آیا موضوع غیبت…؟», «در این
+                    # صورت آیا جایز است با مردان مصافحه کند؟»)
+                    # is never supplement substance
+                    _parts_c = re.split(
+                        r"این پرسشی است|پرسش\s*[0-9۰-۹٠-٩]*\s*[:：]",
+                        s)
+                    _clause = _parts_c[0].strip(" ؛:،")
+                    if len(_parts_c) > 1 \
+                            and len(_clause) >= 20 \
+                            and "؟" not in _clause \
+                            and not re.match(
+                                r"\s*(آیا|چگونه|چرا|چه\s)",
+                                _clause) and (
+                            _stem_forms(set(content_tokens(
+                                _clause))) & _prim_forms
+                            or prim in _clause):
+                        s = _clause + "."
+                        _clause_ok = True
+                    else:
+                        continue
+                if s.rstrip().endswith("؟") or re.match(
+                        r"\s*آیا\b", s):
+                    continue  # interrogative, not evidence
+                if not ((20 if _clause_ok else 40)
+                        <= len(s) <= 420):
                     continue
                 _sk = _sent_key(s)
                 if _sk in _have_keys or _sk in _seen_sent:
                     continue
-                _seen_sent.add(_sk)
-                if "پرسش:" in s or "پرسش :" in s \
-                        or "؟" in s:
-                    continue  # quoted Q&A composite
+                # v190: mark seen only after binding/shape
+                # gates — the same sentence first seen in an
+                # untitled chunk poisoned the titled-chunk
+                # copy that binds it (شطرنج exception)
                 toks = set(content_tokens(s))
                 _remedy = _remedy_principle_sentence(query, s)
-                if prim not in toks and prim not in s \
-                        and not _remedy:
-                    continue
                 # v184 exception shape: اگر + permission/
                 # hardship bound to the topic is substance a
                 # ruling answer must carry, even when the
@@ -18348,7 +18507,20 @@ def _thin_supplement(query: str, result: dict, final: str,
                 _exc = (not cond_q and "اگر" in toks
                         and bool(re.search(
                             r"(جایز|می‌توان|میتوان|مشقت|"
-                            r"اضطرار|ضرورت|مگر|دستکش)", s)))
+                            r"اضطرار|ضرورت|مگر|دستکش|نباشد)",
+                            s)))
+                if not (_stem_forms(toks) & _prim_forms) \
+                        and prim not in s \
+                        and not (prim == "مصافحه"
+                                 and "دست دادن" in s) \
+                        and not _remedy \
+                        and not (_exc and prim in (
+                            ch.title or "")):
+                    # v190 chunk-bound exception: «اگر حرامی
+                    # مانند شرط‌بندی و قمار همراهش نباشد» names
+                    # no شطرنج; its chunk title (حکم بازی
+                    # شطرنج) binds it to the asked ruling
+                    continue
                 if cond_q:
                     if not (toks & _shape) or not (
                             toks & _cond_vocab):
@@ -18356,9 +18528,15 @@ def _thin_supplement(query: str, result: dict, final: str,
                 elif interp_q and not ruling_q:
                     if not (toks & _MEANING_VOCAB):
                         continue
+                elif quantity_q and not ruling_q:
+                    if not (toks & _qty_vocab):
+                        continue
                 elif not (toks & _ruling_vocab) \
                         and not _exc:
                     continue
+                if _sk in _seen_sent:
+                    continue
+                _seen_sent.add(_sk)
                 if _secondary_sentence(query, s):
                     continue
                 if _is_continuation_head(s) \
@@ -18433,6 +18611,8 @@ def _thin_supplement(query: str, result: dict, final: str,
                     toks & (_cond_vocab if cond_q else
                             _MEANING_VOCAB if interp_q
                             and not ruling_q
+                            else _qty_vocab if quantity_q
+                            and not ruling_q
                             else _ruling_vocab))
                 if re.search(r"(باطل|صحیح نیست|شرط است|"
                              r"شرط هست|حرام است|جایز نیست|"
@@ -18474,9 +18654,13 @@ def _thin_supplement(query: str, result: dict, final: str,
         hit_ids = {ch.id for ch, _ in hits}
         out, added = final.rstrip(), 0
         _added_sents = []
+        _added_scores = []
         for rank, s, ch, toks, _score_c in cands:
-            if (len(out) >= 650 and not head_only) \
-                    or added >= (1 if head_only else 4):
+            # v190: thin floor raised (کفاره غیبت stopped at
+            # 351 chars with the 4-sentence cap); candidates
+            # already pass direct/secondary/readable gates
+            if (len(out) >= 700 and not head_only) \
+                    or added >= (1 if head_only else 5):
                 break
             if any(toks and ht and len(toks & ht) /
                    max(1, min(len(toks), len(ht))) >= 0.55
@@ -18498,6 +18682,7 @@ def _thin_supplement(query: str, result: dict, final: str,
                 sent_c += f" [{_fa_num(cite_i)}]."
             out = out + " " + sent_c
             _added_sents.append(sent_c)
+            _added_scores.append(_score_c)
             _have_toks.append(toks)
             added += 1
         if not added:
@@ -18512,7 +18697,16 @@ def _thin_supplement(query: str, result: dict, final: str,
         _body_t = final[_pm_t.end():] if _pm_t else final
         _pieces_t = [x.strip() for x in
                      split_sentences(_body_t) if x.strip()]
-        if head_only or any(
+        # v190 thin+indirect head (دست دادن doctor-case head
+        # kept although supplement appended direct material):
+        # a clearly more direct added sentence opens, same
+        # bar as the head-only supplement
+        _head_sc_t = _direct_head_score(
+            query, _pieces_t[0]) if _pieces_t else -99
+        _promote_head = bool(_added_scores) and \
+            max(_added_scores) >= 15 and \
+            max(_added_scores) >= _head_sc_t + 3
+        if head_only or _promote_head or any(
                 _remedy_principle_sentence(query, x)
                 for x in _added_sents) or (
                 _pieces_t and (_secondary_sentence(
@@ -19024,6 +19218,33 @@ def _final_topic_guard(query: str, pre_final: str,
         return final
 
 
+def _pool_has_direct_ruling(query: str, result: dict) -> bool:
+    """Any sentence in the kept pool binding the topic to a
+    ruling word (raw-text scan, cheap). Wide rescue over a
+    pool without one cannot fix ruling_missing."""
+    try:
+        prim = _primary_topic_anchor(query)
+        if not prim:
+            _cands = [t for t in _anchor_tokens(query)
+                      if t not in ("حکم", "چیست", "کفاره")]
+            prim = _cands[0] if _cands else None
+        if not prim:
+            return True
+        _rw = ("حرام", "حلال", "جایز", "واجب", "مکروه",
+               "مستحب", "باطل")
+        for ch, _sc in list(result.get("hits") or []) + \
+                list(result.get("related") or []):
+            for sent in split_sentences(ch.text or ""):
+                # token-bound ruling word: حرامی (conditional
+                # neighbour) is not the ruling حرام
+                if prim in sent and (
+                        set(content_tokens(sent)) & set(_rw)):
+                    return True
+        return False
+    except Exception:
+        return True
+
+
 def answer_question(query: str, mode: str = "fast",
                     deadline_s: float | None = None) -> dict:
     """Returns {"answer", "hits", "related", "found"}.
@@ -19085,9 +19306,14 @@ def answer_question(query: str, mode: str = "fast",
                             _fin_c, cached["hits"] = _thin_c
                     _fin_c = _final_topic_guard(
                         query, _pre_c, _fin_c)
+                    if _fin_c == NOT_FOUND:
+                        cached["found"] = False
+                        cached["hits"] = []
                     # never restore the unpruned body: it
                     # re-ships secondary filler (v164)
-                    cached["answer"] = _fin_c
+                    cached["answer"], cached["hits"] = \
+                        _renumber_citations_first_cited(
+                            _fin_c, cached.get("hits") or [])
                 _rel_before = [ch.id for ch, _ in
                                cached.get("related") or []]
                 _tcr = _time.perf_counter()
@@ -19129,7 +19355,35 @@ def answer_question(query: str, mode: str = "fast",
                 _stats = result.pop("_ground_stats", {})
                 _score, _fail = _substance_score(query, result,
                                                  _stats)
+                _supp_seen = set()
                 for _supp_try in range(3):
+                    # v190 speed: head-only failure on a
+                    # substantial body is fixed by prune/head
+                    # reorder + head supplement at the final
+                    # gate; facet supplement scans (merged
+                    # passages) bought nothing (شطرنج/خمس معدن
+                    # rescue_wide 6.1/1.0s local)
+                    if _fail and set(_fail) <= {
+                            "head_missing", "head_offtopic",
+                            "unclean_head"} and len(
+                            _clean_answer_text(
+                                result.get("answer") or "")
+                            ) >= 1200:
+                        print("substance: supplement skipped "
+                              "head-only substantial",
+                              flush=True)
+                        break
+                    # v190: thin interpretation — facet
+                    # supplement scans merged passages, then
+                    # prune+thin supplement rebuilds anyway
+                    # (کوثر supplement 3.8s local)
+                    if _fail and set(_fail) <= {
+                            "interpretation_thin",
+                            "thin_answer", "unclean_tail"}:
+                        print("substance: supplement skipped "
+                              "thin interpretation",
+                              flush=True)
+                        break
                     # deadline-aware: a supplement scan (search +
                     # merged passages) past 55% of budget only
                     # for hard completeness failures; soft fails
@@ -19153,6 +19407,16 @@ def answer_question(query: str, mode: str = "fast",
                     if not _missing_facets or not result.get(
                             "found"):
                         break
+                    # v190: identical (fail, terms) retry
+                    # cannot win (سحر ruling_missing supplement
+                    # loop rescanned merged passages, 25s local)
+                    _supp_key = (tuple(sorted(set(_fail))),
+                                 tuple(_missing_facets[:2]))
+                    if _supp_key in _supp_seen:
+                        print("substance: supplement skipped "
+                              "identical retry", flush=True)
+                        break
+                    _supp_seen.add(_supp_key)
                     _supp = _facet_supplement(
                         query, result, _missing_facets[:2])
                     if _supp is not None:
@@ -19216,8 +19480,37 @@ def answer_question(query: str, mode: str = "fast",
                     print(f"substance: floor triggered {_fail} "
                           f"score={_score}", flush=True)
                     _no_ev = "no_qualifying_evidence" in _fail
-                    _rescue = _extractive_rescue(
-                        query, result, judged=not _no_ev)
+                    # v190 speed: extractive rescue re-extracts
+                    # the same pool; head-only substantial and
+                    # thin-interpretation-with-direct-head are
+                    # rebuilt by prune+thin supplement at the
+                    # final gate anyway (شطرنج rescue 6.1s,
+                    # کوثر 3.8s local, candidate pruned back)
+                    _clean_len_r = len(_clean_answer_text(
+                        result.get("answer") or ""))
+                    _head_s_r = [x.strip() for x in
+                                 split_sentences(
+                                     _clean_answer_text(
+                                         result.get("answer")
+                                         or "")) if x.strip()]
+                    _skip_rescue = (
+                        set(_fail) <= {"head_missing",
+                                       "head_offtopic",
+                                       "unclean_head"}
+                        and _clean_len_r >= 1200) or (
+                        set(_fail) <= {"interpretation_thin",
+                                       "thin_answer",
+                                       "unclean_tail"}
+                        and _head_s_r and _direct_head_score(
+                            query, _head_s_r[0]) > 0
+                        and not _secondary_sentence(
+                            query, _head_s_r[0]))
+                    if _skip_rescue:
+                        print("substance: rescue skipped "
+                              "final-gate rebuild", flush=True)
+                    _rescue = None if _skip_rescue else \
+                        _extractive_rescue(
+                            query, result, judged=not _no_ev)
                     if _rescue is not None:
                         _rstats = _rescue.pop("_ground_stats", {})
                         _rscore, _rfail = _substance_score(
@@ -19363,6 +19656,18 @@ def answer_question(query: str, mode: str = "fast",
                         print("substance: wide skipped junk "
                               "kafara body", flush=True)
                         _wide = None
+                    elif "ruling_missing" in _fail and not \
+                            _pool_has_direct_ruling(
+                                query, result):
+                        # v190: wide re-extract over a pool
+                        # with no topic+ruling sentence cannot
+                        # create the ruling (قمار wide 7.9s
+                        # local, candidate same fails); the
+                        # thin supplement searches the library
+                        print("substance: wide skipped no "
+                              "direct ruling in pool",
+                              flush=True)
+                        _wide = None
                     elif _deadline_past(0.18) and not (
                             set(_fail) & _hard) and len(
                             _clean_answer_text(
@@ -19414,7 +19719,19 @@ def answer_question(query: str, mode: str = "fast",
                 # second supplement pass: a wide-rescue answer
                 # can still lack the method/conditions facet
                 # sentence (degraded نماز شب, 2026-12-29)
+                _supp_seen2 = set()
                 for _supp_try in range(3):
+                    if _fail and set(_fail) <= {
+                            "head_missing", "head_offtopic",
+                            "unclean_head"} and len(
+                            _clean_answer_text(
+                                result.get("answer") or "")
+                            ) >= 1200:
+                        break  # v190 head-only substantial
+                    if _fail and set(_fail) <= {
+                            "interpretation_thin",
+                            "thin_answer", "unclean_tail"}:
+                        break  # v190 thin interpretation
                     if _deadline_past(0.32) and not any(
                             f.startswith("facet_missing")
                             for f in _fail) and not (
@@ -19434,6 +19751,11 @@ def answer_question(query: str, mode: str = "fast",
                     if not _missing_facets or not result.get(
                             "found"):
                         break
+                    _supp_key2 = (tuple(sorted(set(_fail))),
+                                  tuple(_missing_facets[:2]))
+                    if _supp_key2 in _supp_seen2:
+                        break  # v190 identical retry
+                    _supp_seen2.add(_supp_key2)
                     _supp = _facet_supplement(
                         query, result, _missing_facets[:2])
                     if _supp is None:
@@ -19631,27 +19953,15 @@ def answer_question(query: str, mode: str = "fast",
         print(f"timing post final_gate={_t_final_gate:.2f}s "
               f"related={_time.perf_counter() - _trel0:.2f}s "
               f"total={_time.perf_counter() - t0:.2f}s", flush=True)
-        # v120: sources shown = sources actually cited; uncited
-        # hits were the guaranteed irrelevant source every
-        # question (ترامپ/داوکینز/هلال in fresh samples)
+        # v120/v190: sources shown = sources actually cited,
+        # numbered in first-cited order in the body; the
+        # source list follows that order
         try:
-            _hits0 = result.get("hits") or []
-            _cited = []
-            for _m in re.finditer(r"\[([0-9۰-۹٠-٩]+)\]",
-                                  result.get("answer") or ""):
-                _n = _to_int(_m.group(1))
-                if 1 <= _n <= len(_hits0) and _n not in _cited:
-                    _cited.append(_n)
-            if _cited and len(_cited) < len(_hits0):
-                _order = sorted(_cited)
-                _remap = {old: i + 1 for i, old in enumerate(_order)}
-                result = dict(result)
-                result["hits"] = [_hits0[o - 1] for o in _order]
-                result["answer"] = re.sub(
-                    r"\[([0-9۰-۹٠-٩]+)\]",
-                    lambda m: f"[{_fa_num(_remap[_to_int(m.group(1))])}]"
-                    if _to_int(m.group(1)) in _remap else "",
-                    result["answer"])
+            result = dict(result)
+            result["answer"], result["hits"] = \
+                _renumber_citations_first_cited(
+                    result.get("answer") or "",
+                    result.get("hits") or [])
         except Exception:
             pass
         _degraded = result.pop("_degraded", False)

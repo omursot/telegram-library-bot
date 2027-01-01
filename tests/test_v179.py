@@ -24,8 +24,9 @@ def test_neighbouring_namahram_rulings_secondary():
     assert _secondary_sentence(
         Q, "هیچ مردی با زن نامحرم خلوت نکند و با او "
            "شوخی نکند.")
-    # the act itself, and مؤمن مصافحه, stand
-    assert not _secondary_sentence(
+    # v190: مؤمن مصافحه (مستحب) is a neighbouring subtype
+    # for the نامحرم ruling, not its answer
+    assert _secondary_sentence(
         Q, "مصافحه و دست دادن مؤمن و دعا برایش مستحب است.")
     assert not _secondary_sentence(
         Q, "دست دادن با نامحرم جایز نیست و حرام است.")

@@ -54,4 +54,4 @@ def test_refusal_not_cached(monkeypatch=None):
 
 
 def test_logic_version_bumped():
-    assert A._ANSWER_LOGIC_VERSION == 246
+    assert A._ANSWER_LOGIC_VERSION == 247
