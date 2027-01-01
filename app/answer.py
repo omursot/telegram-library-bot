@@ -3651,7 +3651,7 @@ def _anecdote_sentence(query: str, s: str) -> bool:
         r"شهید شد|افطار نمود|ترک کرد|انجام داد)", t))
 
 
-def _secondary_sentence(query: str, s: str) -> bool:
+def _secondary_sentence_raw(query: str, s: str) -> bool:
     """Material that must not enter (or head) the answer body:
     a quoted question, a homonym trap, or another subtype's
     ruling. Sources/related keep their full Q&A text; only
@@ -4267,6 +4267,30 @@ _TOPIC_FACET_WORDS = {
 }
 
 
+_SECONDARY_CACHE: dict[tuple, bool] = {}
+
+
+def _secondary_sentence(query: str, s: str) -> bool:
+    """Memoized wrapper (v181 speed): the final reader gate
+    re-scores every body piece after _release_memory trimmed
+    the score caches; _secondary_sentence itself was uncached
+    (~600 lines, tokenizes per call, 18 call sites) and the
+    untimed final-gate tail reached 9-31s local. Never cache
+    a verdict computed under transient DF."""
+    _ck = (query, s)
+    _hit = _SECONDARY_CACHE.get(_ck)
+    if _hit is not None:
+        return _hit
+    _df0 = _DF_TRANSIENT_COUNT[0]
+    out = _secondary_sentence_raw(query, s)
+    if _DF_TRANSIENT_COUNT[0] == _df0:
+        if len(_SECONDARY_CACHE) > 2048:
+            for _k in list(_SECONDARY_CACHE)[:512]:
+                _SECONDARY_CACHE.pop(_k, None)
+        _SECONDARY_CACHE[_ck] = out
+    return out
+
+
 def _primary_topic_anchor(query: str) -> str | None:
     """The asked topic itself, in question order (v169).
 
@@ -4288,20 +4312,40 @@ def _primary_topic_anchor(query: str) -> str | None:
     _nb = _named_book(query)
     _title = set(_nb[0].split()) if _nb else set()
     cands = []
+    # syntactic candidates, DF aside: when DF lookup is
+    # transiently unavailable (FTS not ready / DB locked under
+    # concurrent load) _token_df returns a neutral huge value
+    # for every token, the DF filter below emptied cands, and
+    # every prim-bound gate silently disabled itself — final
+    # topic guard kept the off-topic وقف body, kafara body
+    # binding kept روغن‌مالی, thin supplement and the امانت
+    # definition rescue refused (unit log 2027-01-01, 25/34
+    # under concurrent probes; healthy DF passes 34/34).
+    # Topic identity is syntactic; DF only filters common /
+    # absent tokens, so unknown DF must not erase the topic.
+    _syn = []
+    _df0 = _DF_TRANSIENT_COUNT[0]
     for t in content_tokens(q):
-        if t.startswith("وال") and len(t) >= 5 \
-                and _token_df(t[3:]) > 0:
-            t = t[3:]  # والتین/والزیتون -> تین/زیتون
-        elif t.startswith("و") and len(t) >= 4 \
-                and _token_df(t[1:]) > 0:
-            t = t[1:]
+        if t.startswith("وال") and len(t) >= 5:
+            _c = _DF_TRANSIENT_COUNT[0]
+            if _token_df(t[3:]) > 0 \
+                    and _DF_TRANSIENT_COUNT[0] == _c:
+                t = t[3:]  # والتین/والزیتون -> تین/زیتون
+        elif t.startswith("و") and len(t) >= 4:
+            _c = _DF_TRANSIENT_COUNT[0]
+            if _token_df(t[1:]) > 0 \
+                    and _DF_TRANSIENT_COUNT[0] == _c:
+                t = t[1:]
         if t in _TOPIC_FACET_WORDS or t in _title \
-                or t in _QUESTION_WORDS or t in cands:
+                or t in _QUESTION_WORDS or t in _syn:
             continue
+        _syn.append(t)
         if 0 < _token_df(t) <= 20000:
             cands.append(t)
     if not cands:
-        return None
+        if _DF_TRANSIENT_COUNT[0] == _df0 or not _syn:
+            return None
+        cands = _syn
     _chapters = {"خمس", "زکات", "نماز", "روزه"}
     if cands[0] in _chapters and len(cands) > 1:
         for t in cands[1:]:
@@ -4316,6 +4360,7 @@ _RAREST_CACHE: dict[str, str | None] = {}
 def _rarest_anchor(query: str) -> str | None:
     if query in _RAREST_CACHE:
         return _RAREST_CACHE[query]
+    _df0 = _DF_TRANSIENT_COUNT[0]
     _nb_r = _named_book(query)
     _title_r = set(_nb_r[0].split()) if _nb_r else set()
     cands = [t for t in _anchor_tokens(query)
@@ -4330,9 +4375,13 @@ def _rarest_anchor(query: str) -> str | None:
         out = _prim
     else:
         out = min(cands, key=_token_df) if cands else _prim
-    if len(_RAREST_CACHE) > 256:
-        _RAREST_CACHE.clear()
-    _RAREST_CACHE[query] = out
+    # never memoize a verdict computed under transient DF:
+    # it would poison the process after DF recovers (same
+    # rule _clean_answer_text/_memo already follow)
+    if _DF_TRANSIENT_COUNT[0] == _df0:
+        if len(_RAREST_CACHE) > 256:
+            _RAREST_CACHE.clear()
+        _RAREST_CACHE[query] = out
     return out
 
 
@@ -4350,10 +4399,13 @@ def _direct_head_score(query: str, s: str) -> float:
     _hit = _DIRECT_CACHE.get(_ck)
     if _hit is not None:
         return _hit
+    _df0 = _DF_TRANSIENT_COUNT[0]
     out = _direct_head_score_raw(query, s)
-    if len(_DIRECT_CACHE) > 2048:
-        _DIRECT_CACHE.clear()
-    _DIRECT_CACHE[_ck] = out
+    if _DF_TRANSIENT_COUNT[0] == _df0:
+        if len(_DIRECT_CACHE) > 2048:
+            for _k in list(_DIRECT_CACHE)[:512]:
+                _DIRECT_CACHE.pop(_k, None)
+        _DIRECT_CACHE[_ck] = out
     return out
 
 
@@ -4763,10 +4815,13 @@ def _sentence_qualifies(query: str, s: str) -> bool:
     hit = _QUALIFIES_CACHE.get(key)
     if hit is not None:
         return hit
+    _df0 = _DF_TRANSIENT_COUNT[0]
     out = _sentence_qualifies_raw(query, s)
-    if len(_QUALIFIES_CACHE) > 2048:
-        _QUALIFIES_CACHE.clear()
-    _QUALIFIES_CACHE[key] = out
+    if _DF_TRANSIENT_COUNT[0] == _df0:
+        if len(_QUALIFIES_CACHE) > 2048:
+            for _k in list(_QUALIFIES_CACHE)[:512]:
+                _QUALIFIES_CACHE.pop(_k, None)
+        _QUALIFIES_CACHE[key] = out
     return out
 
 
@@ -14846,6 +14901,7 @@ def _release_memory() -> None:
             ("_PHRASE_UPTO_CACHE", 4096),
             ("_PHRASE_NORM_CACHE", 4096),
             ("_QUALIFIES_CACHE", 1024), ("_DIRECT_CACHE", 1024),
+            ("_SECONDARY_CACHE", 1024),
             ("_EXTRACT_DTOKS_CACHE", 4096),
             ("_EXTRACT_USABLE_CACHE", 2048)):
         _trim(globals().get(_name), _keep)
@@ -15004,7 +15060,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 237  # v180 direct-principle heads vehicle/lams/riba/perfume/tawba
+_ANSWER_LOGIC_VERSION = 238  # v181 DF-transient gates + prune-before-rescue + final-gate timing/cache
 
 _CACHE_PURGED = [False]
 
@@ -18005,7 +18061,14 @@ def _final_topic_guard(query: str, pre_final: str,
                     content_tokens(final or ""))) < 2:
                 return NOT_FOUND
         prim = _primary_topic_anchor(query)
-        if not prim or _token_df(prim) > 10000:
+        if not prim:
+            return final
+        # a transient-neutral DF (1e9) is unknown, not
+        # "topic too common to guard": disabling the guard
+        # on it shipped the off-topic وقف body
+        _df0 = _DF_TRANSIENT_COUNT[0]
+        if _token_df(prim) > 10000 \
+                and _DF_TRANSIENT_COUNT[0] == _df0:
             return final
         forms = {prim} | {x for x in _SYNONYMS.get(prim, [])
                           if " " not in x}
@@ -18212,6 +18275,37 @@ def answer_question(query: str, mode: str = "fast",
                 if set(_fail) == {"head_offtopic"} and len(
                         result.get("answer") or "") >= 1200:
                     _fail = []
+                # v181 speed: head-only failure on a substantial
+                # answer — try the deterministic prune+head
+                # reorder (which the final gate runs anyway)
+                # BEFORE paying extractive/wide rescue. Local
+                # vehicle-prayer: rescue 7.8s bought nothing,
+                # prune alone made the head direct. Adopt only
+                # if rescoring shows the head fails gone and no
+                # new completeness fail appeared.
+                if _fail and set(_fail) <= {
+                        "head_missing", "head_offtopic",
+                        "unclean_head"} and result.get("found") \
+                        and len(_clean_answer_text(
+                            result.get("answer") or "")) >= 1200:
+                    _pre_p = _clean_answer_text(
+                        result.get("answer") or "")
+                    _pruned = _head_direct_first(
+                        query, _prune_secondary(query, _pre_p))
+                    if len(_pruned) >= 700:
+                        _cand = dict(result)
+                        _cand["answer"] = _pruned
+                        _pscore, _pfail = _substance_score(
+                            query, _cand, _stats)
+                        if not (set(_pfail) & {
+                                "head_missing", "head_offtopic",
+                                "unclean_head"}) and not (
+                                set(_pfail) - set(_fail)):
+                            print("substance: prune-before-rescue "
+                                  f"adopted fail={_pfail}",
+                                  flush=True)
+                            result, _score, _fail = \
+                                _cand, _pscore, _pfail
                 if _fail and result.get("found"):
                     print(f"substance: floor triggered {_fail} "
                           f"score={_score}", flush=True)
@@ -18472,6 +18566,7 @@ def answer_question(query: str, mode: str = "fast",
                 _release_memory()
         # final reader-view gate after grounding/rescue, which
         # can replace the answer _done already cleaned
+        _tfg0 = _time.perf_counter()
         if result.get("found") and result.get("answer"):
             result = dict(result)
             _pre_final = _clean_answer_text(result["answer"])
@@ -18543,9 +18638,17 @@ def answer_question(query: str, mode: str = "fast",
                 result["found"] = False
                 result["hits"] = []
             result["answer"] = _final
+        _t_final_gate = _time.perf_counter() - _tfg0
+        try:
+            result["_stages"] = {
+                **(result.get("_stages") or {}),
+                "final_gate": round(_t_final_gate, 1)}
+        except Exception:
+            pass
         _trel0 = _time.perf_counter()
         result = _ensure_related(query, result)
-        print(f"timing post related={_time.perf_counter() - _trel0:.2f}s "
+        print(f"timing post final_gate={_t_final_gate:.2f}s "
+              f"related={_time.perf_counter() - _trel0:.2f}s "
               f"total={_time.perf_counter() - t0:.2f}s", flush=True)
         # v120: sources shown = sources actually cited; uncited
         # hits were the guaranteed irrelevant source every
@@ -18573,6 +18676,26 @@ def answer_question(query: str, mode: str = "fast",
         _degraded = result.pop("_degraded", False)
         result["degraded"] = bool(_degraded)
         _fail = result.pop("_substance_fail", [])
+        # v181: cacheability was decided by substance-time
+        # fails; an answer whose head the final gate made
+        # direct shipped well but never cached, so every
+        # repeat re-paid the full pipeline (vehicle 36s).
+        # Clear ONLY head fails, only when the shipped head
+        # is direct and not secondary; completeness fails
+        # (conditions/enumeration/method/ruling) stay.
+        if _fail and set(_fail) <= {
+                "head_missing", "head_offtopic",
+                "unclean_head"} and result.get("found"):
+            _head_sents = [x.strip() for x in split_sentences(
+                _clean_answer_text(result.get("answer") or ""))
+                if x.strip()]
+            if _head_sents and not _secondary_sentence(
+                    query, _head_sents[0]) and \
+                    _direct_head_score(
+                        query, _head_sents[0]) > 0:
+                print("cache: head fails cleared by final gate",
+                      flush=True)
+                _fail = []
         # a complete multi-claim answer whose only remaining
         # failure is coverage-grade must cache, or every repeat
         # re-pays the full pipeline (وصیت loop, live v111);
