@@ -19028,7 +19028,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 300  # v232 elided-subject neighbour enumeration subject resolution, promotion replaces near-dup twin + final near-dup dedupe last (fresh+cache), prune ordinal sequence symmetry (was 299 v231)
+_ANSWER_LOGIC_VERSION = 301  # v233 scattered stated-count enum gather + complete-enum body binding, heading-anchored enum block fallback (facet/division/order guards, seen-seed fix), block heads + complete-run head guards (was 300 v232)
 
 _CACHE_PURGED = [False]
 
@@ -21406,7 +21406,7 @@ def _is_enum_unit(p: str) -> bool:
                 and _items >= 3)
 
 
-def _atomic_enum_pieces(pieces: list) -> list:
+def _atomic_enum_pieces(pieces: list, query: str = "") -> list:
     """Merge consecutive fragments of one complete numbered
     enumeration into a single piece. An unterminated
     neighbouring ruling glued to the opener («مسئلۀ سوم: …
@@ -21465,6 +21465,96 @@ def _atomic_enum_pieces(pieces: list) -> list:
                 out.append(" ".join(unit))
                 i = j
                 continue
+            # v233 scattered stated-count list (diag v192-hajj):
+            # extractive delivered حج پنج شرط scrambled and
+            # non-adjacent (دوم glued after a مادر/ولایت clause,
+            # سوم/پنجم/چهارم later, consequence cases between),
+            # so consecutive merge failed and prune then deleted
+            # items 2-5 as scattered ordinals — opener+اول shipped
+            # with نیابت/راه cases. When the opener states count
+            # N>=3 and is topic-bound for a شرایط question, gather
+            # items 1..N from the whole piece list, reorder, and
+            # ship as one unit. An opener naming an unasked
+            # neighbour act (نیابت سه شرط under حج) never gathers;
+            # duplicate ordinals (foreign دوم نهی‌ازمنکر) lose to
+            # the candidate carrying topic/condition vocabulary.
+            if count >= 3 and query and any(
+                    w in query for w in ("شرایط", "شروط")) \
+                    and _conditions_enumeration(query, p) \
+                    and not _enum_subject_unasked(query, p):
+                _op_pre = p[:_ENUM_OPENER_RE.search(p).start()] \
+                    if _ENUM_OPENER_RE.search(p) else p
+                _unasked = (set(content_tokens(_op_pre))
+                            & _NEIGHBOUR_ACTS) - set(
+                                content_tokens(query))
+                if not _unasked:
+                    _forms_g = _topic_forms_of(
+                        query, drop=_COND_Q_WORDS)
+                    _cand = {}
+                    for _idx_g in range(i + 1, len(pieces)):
+                        _q_g = pieces[_idx_g] or ""
+                        _marks_g = list(
+                            _ENUM_ITEM_ANY_RE.finditer(_q_g))
+                        if not _marks_g:
+                            continue
+                        _ns_g = [_ENUM_ORDINAL_V[_m_g.group(1)]
+                                 for _m_g in _marks_g]
+                        _ns_g = [n for n in _ns_g
+                                 if 1 <= n <= count
+                                 and n not in seen]
+                        if not _ns_g:
+                            continue
+                        _m0_g = _marks_g[0]
+                        _txt_g = _q_g[_m0_g.start():].strip()
+                        _pre_g = _q_g[:_m0_g.start()].strip()
+                        _score_g = (
+                            3 * sum(1 for f in _forms_g
+                                    if len(f) >= 3
+                                    and f in _txt_g)
+                            + 2 * len(set(content_tokens(_txt_g))
+                                      & _COND_ITEMS)
+                            - 5 * len((set(content_tokens(_txt_g))
+                                       & _NEIGHBOUR_ACTS)
+                                      - set(content_tokens(query))))
+                        for n in _ns_g:
+                            _cand.setdefault(n, []).append(
+                                (_score_g, _idx_g, _txt_g,
+                                 _pre_g, tuple(_ns_g)))
+                    _need_g = [n for n in range(1, count + 1)
+                               if n not in seen]
+                    if all(n in _cand for n in _need_g):
+                        _chosen_g = {}
+                        _used_g = set()
+                        for n in _need_g:
+                            if n in _chosen_g:
+                                continue
+                            _best_g = max(_cand[n],
+                                          key=lambda x: x[0])
+                            for _n2_g in _best_g[4]:
+                                if _n2_g in _need_g:
+                                    _chosen_g[_n2_g] = _best_g
+                            _used_g.add(_best_g[1])
+                        _unit_g = [p] + [
+                            _chosen_g[n][2] for n in _need_g
+                            if _chosen_g[n][1] not in
+                            {_chosen_g[m][1] for m in _need_g
+                             if m < n}]
+                        if sum(len(x) for x in _unit_g) <= 2400:
+                            _rest_g = []
+                            for _idx_g in range(i + 1,
+                                                len(pieces)):
+                                if _idx_g in _used_g:
+                                    _pre_g = next(
+                                        (c[3] for n in _need_g
+                                         for c in [_chosen_g[n]]
+                                         if c[1] == _idx_g
+                                         and c[3]), "")
+                                    if len(_pre_g) >= 30:
+                                        _rest_g.append(_pre_g)
+                                    continue
+                                _rest_g.append(pieces[_idx_g])
+                            return out + [" ".join(_unit_g)] \
+                                + _rest_g
         # bare consecutive item sequence from اول (خمس
         # اول: غنایم؛ دوم: …) with no opener piece present
         m0 = _ENUM_ITEM_START_RE.match(p or "")
@@ -21618,7 +21708,7 @@ def _prune_secondary(query: str, ans: str) -> str:
         # any per-piece gate (diag v187-nazr: fragments of
         # «دو شرط دارد» scored -24/-34 and were shredded,
         # leaving اعتکاف/حج cases as the whole body)
-        pieces = _atomic_enum_pieces(pieces)
+        pieces = _atomic_enum_pieces(pieces, query)
         if len(pieces) < 2 and not (pieces and re.search(
                 r"(?:بیان داشتم|بیان کردم|گفته بودم)", pieces[0])
                 and "؛" in pieces[0]):
@@ -21784,6 +21874,22 @@ def _prune_secondary(query: str, ans: str) -> str:
             _nums = [n for n, _ in _ords_all]
             _consecutive = len(_nums) >= 2 and _nums == list(
                 range(_nums[0], _nums[0] + len(_nums)))
+            # v233: a complete ordinal SET matching a stated
+            # opener count is one list even when extractive
+            # scrambled body order ([3,5,4,2] حج, diag v192);
+            # order/foreign ordinal must not condemn it
+            if not _consecutive:
+                _embedded = set()
+                _op_counts = set()
+                for p in kept:
+                    _embedded |= {_ENUM_ORDINAL_V[g] for g in
+                                  _ENUM_ITEM_ANY_RE.findall(p)}
+                    _oc = _enum_opener_count(p)
+                    if _oc:
+                        _op_counts.add(_oc)
+                if any(set(range(1, _oc + 1)) <= _embedded
+                       for _oc in _op_counts):
+                    _consecutive = True
             _has_direct = any(
                 _ord_num(p) is None
                 and _direct_head_score(query, p) >= 8
@@ -21795,6 +21901,32 @@ def _prune_secondary(query: str, ans: str) -> str:
                 if _drop and len(kept) - len(_drop) >= 1:
                     kept = [p for p in kept
                             if id(p) not in _drop]
+        # v233 complete-enumeration body binding (diag
+        # v192-hajj): beside a complete topic-bound list,
+        # lexical شرایط/وجوب/حج tokens no longer keep a case
+        # governed by an unasked act (نیابت: نایب شود /
+        # به‌جای کس دیگری / به نیابت از کس دیگری; route choice:
+        # مخیر از راه دریا و خشکی / شرط شده از راه مشخصی).
+        # Gated on a complete enum unit present, so no-list
+        # conditions answers keep their case/gloss body.
+        if any(_is_enum_unit(p) and _enum_opener_count(p)
+               for p in kept):
+            _q_toks_b = set(content_tokens(query or ""))
+            def _unasked_governed(p):
+                if re.search(r"به‌جای کس دیگری|به جای کس دیگری|"
+                             r"به نیابت از|نایب شود|نایب شدن",
+                             p) and "نیابت" not in _q_toks_b:
+                    return True
+                if re.search(r"مخیر است|از راه دیگری|"
+                             r"شرط شده که از راه", p) and \
+                        "راه" not in _q_toks_b:
+                    return True
+                return False
+            _kept_b233 = [p for p in kept
+                          if _is_enum_unit(p)
+                          or not _unasked_governed(p)]
+            if len(_kept_b233) >= 1:
+                kept = _kept_b233
         # v231 ordinal restart beside a complete inline
         # enumeration: شرط اول/دوم of the روزه-صحت list sat
         # after the complete 6-item سفر list, shielded by
@@ -22401,11 +22533,16 @@ def _enumeration_block(query: str, chunks):
                          for f in _forms)
             if not _bind0:
                 continue
-            if ch.source_id in _seen_src:
-                continue
-            _seen_src.add(ch.source_id)
             from .store import get_chunks_range
             _idx = getattr(ch, "chunk_index", 0) or 0
+            # v233: marking the source seen on first seed
+            # poisoned later windows (روزه صحت: first seed was
+            # the وجوب list, its window failed, and every seed
+            # whose window held heading+items was skipped,
+            # diag v192-roze). Only exact seed windows repeat.
+            if (ch.source_id, _idx) in _seen_src:
+                continue
+            _seen_src.add((ch.source_id, _idx))
             _win = get_chunks_range(ch.source_id,
                                     _idx - 4, _idx + 4)
             _win = [c for c in _win
@@ -22416,17 +22553,124 @@ def _enumeration_block(query: str, chunks):
                 f in (c.title or "")
                 or f in (getattr(c, "section", "") or "")
                 for c in _win for f in _forms)
+            # v233 heading-anchored fallback (diag v192-roze):
+            # the only complete صحت روزه list sits in a
+            # mis-titled source («احکام زکات», section='') with
+            # its «شش تا است و عبارت‌اند از» opener word-reversed
+            # by OCR, so title/section binding and _open_re both
+            # fail while a clean heading «شرایط لازم برای کسی که
+            # روزه توسط او صحیح است» + شرط اول..ششم run sits in
+            # the window. A conditions heading naming topic +
+            # asked facet binds from raw text; contradictory
+            # facet (وجوب/قضا heading under صحت query) rejects —
+            # that is what separates the three روزه lists sharing
+            # one source and item labels.
+            def _norm_raw(_c):
+                return _cut_footer((_c.text or "").replace(
+                    "\u200f", "").replace("ى", "ی")
+                    .replace("ي", "ی").replace("ك", "ک")
+                    .replace("ة", "ه"))
+            _qfacet = ("صحت" if any(w in query for w in
+                                     ("صحت", "صحیح"))
+                       else "وجوب" if any(w in query for w in
+                                           ("وجوب", "واجب"))
+                       else "قضا" if "قضا" in query else "")
+            def _heading_in(_chunks_h):
+                for _c_h in _chunks_h:
+                    _raw_h = _norm_raw(_c_h)
+                    for _mh in re.finditer(
+                            r"(?:شرایط|شروط)\s+"
+                            r"(?:لازم|وجوب|صحت|برای)\b",
+                            _raw_h):
+                        _slice_h = _raw_h[_mh.start():
+                                          _mh.start() + 160]
+                        if not any(f in _slice_h
+                                   for f in _forms):
+                            continue
+                        # division-list heading («1. شرایط
+                        # لازم برای وجوب… 2. شرایط لازم برای
+                        # …صحیح است 3. شرایط…قضا») names all
+                        # facets together and is not the section
+                        # heading; scanning from it spliced وجوب
+                        # items under a صحت opener
+                        if "شرایط" in _slice_h[10:90] or \
+                                "شروط" in _slice_h[10:90]:
+                            continue
+                        # facet = first facet word in the
+                        # heading phrase itself
+                        _facet_h, _pos_h = "", 10 ** 9
+                        for _w_h, _f_h in (("صحیح", "صحت"),
+                                           ("صحت", "صحت"),
+                                           ("قضا", "قضا"),
+                                           ("وجوب", "وجوب"),
+                                           ("واجب", "وجوب")):
+                            _p_h = _slice_h[:90].find(_w_h)
+                            if 0 <= _p_h < _pos_h:
+                                _pos_h, _facet_h = _p_h, _f_h
+                        if _qfacet and _facet_h != _qfacet:
+                            continue
+                        if _enum_subject_unasked(
+                                query, _slice_h):
+                            continue
+                        _op_h = _slice_h
+                        _m_end = re.search(
+                            r"صحیح است|صحت\s+\S+|"
+                            r"وجوب\s+\S+|قضای?\s+\S+",
+                            _op_h)
+                        if _m_end:
+                            _op_h = _op_h[:_m_end.end()]
+                        elif ":" in _op_h[:90] or \
+                                "：" in _op_h[:90]:
+                            _op_h = re.split(
+                                r"[:：]", _op_h, maxsplit=1)[0]
+                        else:
+                            _op_h = _op_h[:70].rsplit(
+                                " ", 1)[0]
+                        _op_h = re.sub(r"\s+", " ",
+                                       _op_h).strip(" :：")
+                        if 10 <= len(_op_h) <= 110:
+                            return _op_h, _c_h, _mh.start() + len(_op_h)
+                return None
+            _heading = None
             if not _bound:
-                continue
+                _heading = _heading_in(_win)
+                if not _heading:
+                    continue
             _opener = None
             _opener_ch = None
             _count = None
+            _op_off = 0
+            _fallback = False
             for c in _win:
                 _raw = _cut_footer((c.text or "").replace(
                     "\u200f", "").replace("ى", "ی") \
                     .replace("ي", "ی").replace("ك", "ک") \
                     .replace("ة", "ه"))
                 _mo = _open_re.search(_raw)
+                if _mo and _qfacet:
+                    # v233 opener facet must match asked facet:
+                    # وجوب «هفت شرط» opener assembled a spliced
+                    # صحت دوم..پنجم + وجوب ششم/هفتم block under
+                    # شرایط صحت روزه (diag v192-roze)
+                    _ctx_o = _raw[max(0, _mo.start() - 200):
+                                  _mo.end() + 40]
+                    # nearest facet word to the opener wins:
+                    # the division heading names وجوب/صحت/قضا
+                    # together within 200 chars
+                    _facet_o, _best_o = "", 10 ** 9
+                    for _w_o, _f_o in (("صحیح", "صحت"),
+                                       ("صحت", "صحت"),
+                                       ("قضا", "قضا"),
+                                       ("وجوب", "وجوب"),
+                                       ("واجب", "وجوب")):
+                        _pos_o = _ctx_o.rfind(
+                            _w_o, 0, min(len(_ctx_o), 240))
+                        if _pos_o >= 0 and abs(
+                                200 - _pos_o) < _best_o:
+                            _best_o = abs(200 - _pos_o)
+                            _facet_o = _f_o
+                    if _facet_o and _facet_o != _qfacet:
+                        _mo = None
                 if _mo:
                     _count = _NUMERAL_WORDS[_mo.group(2)]
                     _op = _mo.group(1).strip()
@@ -22458,7 +22702,29 @@ def _enumeration_block(query: str, chunks):
                             _op = _sec.strip() + "، " + _op
                     _opener = _op
                     _opener_ch = c
+                    _op_off = _mo.end()
                     break
+            if _opener_ch is None:
+                if _heading is None:
+                    _heading = _heading_in(_win)
+                if _heading is None:
+                    # heading may sit just outside the +-4
+                    # window (وجوب روزه heading at idx135,
+                    # seeds near idx141)
+                    try:
+                        _win8 = get_chunks_range(
+                            ch.source_id, _idx - 8, _idx + 8)
+                        _win8 = [c for c in _win8
+                                 if not _is_nav_chunk(
+                                     c.text or "")
+                                 and not _is_title_toc_chunk(c)]
+                        _heading = _heading_in(_win8)
+                    except Exception:
+                        _heading = None
+                if _heading is not None:
+                    _opener, _opener_ch, _op_off = _heading
+                    _count = 10  # inferred from the run below
+                    _fallback = True
             _items = {}
             if _opener_ch is not None:
                 # sequence locality (v222 first run): longest-
@@ -22480,7 +22746,8 @@ def _enumeration_block(query: str, chunks):
                     _oi = getattr(_opener_ch,
                                   "chunk_index", 0) or 0
                     _fwd = _gcr(_opener_ch.source_id,
-                                _oi, _oi + 6)
+                                _oi, _oi + (10 if _fallback
+                                            else 6))
                 except Exception:
                     pass
                 for c in _fwd:
@@ -22497,7 +22764,21 @@ def _enumeration_block(query: str, chunks):
                         .replace("ي", "ی").replace("ك", "ک") \
                         .replace("ة", "ه"))
                     _marks = list(_ord_re.finditer(_raw))
+                    if _op_off and c.source_id == \
+                            _opener_ch.source_id and \
+                            (getattr(c, "chunk_index", 0) or 0) \
+                            == (getattr(_opener_ch,
+                                        "chunk_index", 0) or 0):
+                        # v233 scan after opener/heading offset:
+                        # scanning idx144 from its start took
+                        # وجوب's شرط ششم + the صحت heading itself
+                        # as items 6/2 (diag v192-roze splice)
+                        _marks = [_m for _m in _marks
+                                  if _m.start() >= _op_off]
                     for _mi, _m in enumerate(_marks):
+                        if _fallback and not _raw[
+                                _m.start():].startswith("شرط"):
+                            continue
                         _n = _ORDINAL_WORDS[_m.group(1)]
                         if _n in _items:
                             continue
@@ -22508,7 +22789,17 @@ def _enumeration_block(query: str, chunks):
                                 else len(_raw))
                         _txt = _raw[_m.start():_end].strip()
                         _txt = re.split(
-                            r"\sنکات?\s*[:：]",
+                            r"\s(?:نکته|نکات)\s*[:：]",
+                            _txt)[0].strip()
+                        # v233 item tail trim: مسائل/استثنا
+                        # subsections and the next conditions
+                        # heading (قضا list after صحت ششم) are
+                        # not part of the item statement
+                        _txt = re.split(
+                            r"\s(?:مسائل|استثنا|استثناء)"
+                            r"\s*[:：]|\s(?:اول|دوم|سوم|چهارم)"
+                            r"\s*[:：]\s*(?:شرایط|شروط)\s+"
+                            r"(?:لازم|وجوب|صحت|برای)\b",
                             _txt)[0].strip()
                         # v228 dangling next-heading tail
                         # («…به همین صورت است. مسائل سه‌گانه:»
@@ -22526,6 +22817,22 @@ def _enumeration_block(query: str, chunks):
                                       _txt).strip()
                         if 15 <= len(_txt) <= 700:
                             _items[_n] = (_txt, c)
+            if _fallback:
+                # items must appear in ascending order in the
+                # source; a spliced run (وجوب دوم..هفتم then
+                # صحت اول) is two lists, never one
+                _order = [_items[n][1].chunk_index
+                          for n in sorted(_items)]
+                if _order != sorted(_order):
+                    continue
+                _run = 0
+                while _run + 1 in _items:
+                    _run += 1
+                if _run < 3:
+                    continue
+                _count = _run
+                _items = {k: v for k, v in _items.items()
+                          if k <= _count}
             if not _opener or not _count:
                 continue
             if any(i not in _items
@@ -22663,6 +22970,16 @@ def _thin_supplement(query: str, result: dict, final: str,
             return None
         q = query or ""
         cond_q = "شرایط" in q or "شروط" in q
+        # v233: a complete ordinal run already heads/ships in
+        # the body (صحت روزه شرط اول..ششم block) — head repair
+        # must not promote a later item (شرط ششم direct-high)
+        # and drop opener+اول as secondary/near-dup
+        if head_only and cond_q:
+            _ords_t = {_ENUM_ORDINAL_V[g] for g in
+                       _ENUM_ITEM_ANY_RE.findall(final or "")}
+            if len(_ords_t) >= 3 and _ords_t == set(
+                    range(1, max(_ords_t) + 1)):
+                return None
         ruling_q = any(w in q for w in ("حکم", "کفاره"))
         interp_q = _interpretation_intent(q)
         # v190 quantity questions (خمس معدن چقدر است؟ head
@@ -23189,9 +23506,15 @@ def _thin_supplement(query: str, result: dict, final: str,
                     # enumeration; an existing enumeration
                     # head (مقدمات نماز / حج قران) is never
                     # displaced
+                    # v233: adoption only happens when the
+                    # body holds <half the items, so an existing
+                    # «enum head» is a fragment (اول/دوم روزه),
+                    # never a complete list — the block heads
+                    # the answer; appending it after keep_b let
+                    # head repair promote شرط ششم and drop
+                    # opener+اول (diag v192-roze)
                     _out_b = ("بر اساس منابع: " + " ".join(
-                        _keep_b + _parts_b if _head_enum_b
-                        else _parts_b + _keep_b))
+                        _parts_b + _keep_b))
                     print(f"thin supplement: enumeration "
                           f"block +{len(_seq_b)} items "
                           f"{len(final)}->{len(_out_b)} chars",
@@ -23980,7 +24303,7 @@ def _head_direct_first(query: str, ans: str) -> str:
         # judgement — the old head must never be inserted
         # inside a list, and an unterminated neighbouring
         # ruling glued to the opener must not ride its score
-        pieces = _atomic_enum_pieces(pieces)
+        pieces = _atomic_enum_pieces(pieces, query)
         if len(pieces) < 2:
             return ans
         # v232 ordinal run opens at its first item: شرط دوم
@@ -23999,6 +24322,26 @@ def _head_direct_first(query: str, ans: str) -> str:
             _h_ord = _ord_head(pieces[0])
             if _h_ord == 1:
                 return ans
+            # v233 complete ordinal run in body: head repair
+            # must never promote a later item or drop the
+            # heading/opener piece before item 1
+            _ord_set = {_ENUM_ORDINAL_V[g] for g in
+                        _ENUM_ITEM_ANY_RE.findall(
+                            " ".join(pieces))}
+            if len(_ord_set) >= 3 and _ord_set == set(
+                    range(1, max(_ord_set) + 1)):
+                if _h_ord is None and any(
+                        w in pieces[0] for w in
+                        ("شرایط", "شروط", "مورد است",
+                         "شرط دارد", "واجب می‌شود")):
+                    return ans
+                _first_i = next(
+                    (i for i, p in enumerate(pieces)
+                     if _ord_head(p) == 1), None)
+                if _first_i:
+                    pieces.insert(
+                        0, pieces.pop(_first_i))
+                    return _prefix + " ".join(pieces)
             if _h_ord and _h_ord > 1:
                 _first_i = next(
                     (i for i, p in enumerate(pieces)
