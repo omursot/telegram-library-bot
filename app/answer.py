@@ -4212,6 +4212,35 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                 "خدایا", "اللهم", "درود فرست", "یاری کن",
                 "مرا در برابر", "پروردگارا")):
         return True
+    # v201 fresh food-ruling body: a riding/transport ruling
+    # («حکم سوار شدن بر دوچرخه، موتورسیکلت، اسب… برای زن
+    # مکروه است» headed حکم خوردن گوشت اسب) and rhetorical
+    # narrative («فرق شما با آن جماعت… کجاست که نجاتش
+    # دهد؟») state no eating ruling; only sentences binding
+    # خوردن/گوشت or a ruling on the animal itself are body
+    if "خوردن" in (query or "") and not (
+            _stoks & {"خوردن", "گوشت", "ذبح", "حلال"}) and (
+            _stoks & {"سوار", "دوچرخه", "موتورسیکلت",
+                      "وسیله"} or (s or "").rstrip().endswith(
+                          ("؟", "!", "?"))):
+        return True
+    # v201 fresh conditions body: narrative/practice
+    # sentences («دو رکعت را خواند و در تشهد… سلام گفت و
+    # فرمود: ای حماد این‌گونه نماز بگزار», «شخصی که کافر
+    # متولد شود») filled شرایط صحت نماز; a conditions
+    # answer's body must carry condition/validity or the
+    # enumerated preliminaries vocabulary
+    if _COND_Q_WORDS & set(content_tokens(query or "")) \
+            and not (_stoks & {
+                "شرط", "شرایط", "صحت", "صحیح", "باطل",
+                "واجب", "مقدمات", "قبله", "لباس", "مکان",
+                "نیت", "طهارت", "وضو", "غسل",
+                "تیمم", "سجده", "اذان", "اقامه", "پاک",
+                "نجس", "استطاعت", "مستطیع"}) and any(
+                x in (s or "") for x in (
+                    "فرمود", "سلام گفت", "تشهد", "رکعت را",
+                    "شخصی که")):
+        return True
     # Latin binomial/catalog line («Istiompax indica حلال…»
     # headed ماهی بدون فلس although the supplement held the
     # direct ruling, unseen v151)
@@ -6959,6 +6988,11 @@ _SYNONYMS = {
     # سوره مسد material sits under ابولهب/ام جمیل/تبت یدا
     # (دفاع از قرآن سبب نزول), never «تفسیر سوره مسد»
     "مسد": ["ابولهب", "ام جمیل", "تبت یدا", "حمالة الحطب"],
+    # v201 fresh: سوره همزه material sits under its opening
+    # ويل لكل همزة لمزة / الحطمة, never «تفسیر سوره همزه»
+    # (local refusal 2027-01-01)
+    "همزه": ["همزة", "لمزه", "لمزة", "حطمه", "الحطمة",
+             "ویل لکل"],
 }
 
 # Facet vocabulary: the word(s) the sources use for the very
@@ -16795,7 +16829,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 259  # v200: quantity supplement amount-shape gate, nisab-tax head, conditional purification head, علت نزول expansion
+_ANSWER_LOGIC_VERSION = 260  # v201: همزه synonyms, food-ruling riding/narrative secondary, conditions narrative secondary
 
 _CACHE_PURGED = [False]
 
