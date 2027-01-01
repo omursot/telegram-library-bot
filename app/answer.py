@@ -3925,6 +3925,15 @@ def _secondary_sentence(query: str, s: str) -> bool:
                 - set(content_tokens(query or ""))) and not (
                 _prim_s and _prim_s in (s or "")):
             return True
+    # نماز عید تکبیر material in generic شرایط صحت نماز
+    # («نه تکبیر… پنج تکبیر در رکعت اول… نماز عید» headed
+    # it live v170)
+    if "شرایط" in (query or "") and "نماز" in (query or "") \
+            and "عید" not in (query or "") and (
+            "نماز عید" in (s or "") or "تکبیر" in _stoks) \
+            and not (_stoks & {"طهارت", "قبله", "ستر",
+                               "نیت", "شروط", "ارکان"}):
+        return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
 
@@ -3941,6 +3950,7 @@ _TOPIC_FACET_WORDS = {
     "می‌شود", "باید", "کرد", "شود", "شهادت", "وفات", "قتل",
     "رحلت", "داستان", "معنای", "معنی", "یعنی", "مراد", "تعریف",
     "نامحرم", "بانکی", "سود", "اصحاب", "حادثه", "ماجرا",
+    "امروز", "امروزه", "کیست", "کدام", "چرا", "برای",
 }
 
 
@@ -3966,6 +3976,12 @@ def _primary_topic_anchor(query: str) -> str | None:
     _title = set(_nb[0].split()) if _nb else set()
     cands = []
     for t in content_tokens(q):
+        if t.startswith("وال") and len(t) >= 5 \
+                and _token_df(t[3:]) > 0:
+            t = t[3:]  # والتین/والزیتون -> تین/زیتون
+        elif t.startswith("و") and len(t) >= 4 \
+                and _token_df(t[1:]) > 0:
+            t = t[1:]
         if t in _TOPIC_FACET_WORDS or t in _title \
                 or t in _QUESTION_WORDS or t in cands:
             continue
@@ -14468,7 +14484,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 227  # v170 final topic guard, head force, example/asker/other-conditions secondary
+_ANSWER_LOGIC_VERSION = 228  # v171 final-guard facet/who-is exceptions, primary و-strip, نماز عید secondary
 
 _CACHE_PURGED = [False]
 
@@ -17110,6 +17126,25 @@ def _final_topic_guard(query: str, pre_final: str,
         elif any(t in final for t in forms):
             return final
         if _scope_intent(query):
+            return final
+        # who-is identity answers name the person, often
+        # without repeating the title («مهدی اول کیست؟» ->
+        # احمدالحسن; final guard false-refused it, v170)
+        if _WHOIS_RE.search(query or "") or "کیست" in (
+                query or ""):
+            return final
+        # facet/meaning vocabulary stands for the topic:
+        # کوثر answered فاطمه/خیر, فیل هلاکت/ابابیل, زیتون
+        # آل محمد — literal topic absent, answer direct
+        _facet_all = {t for grp in _FACET_TERMS.get(prim, [])
+                      for t in grp}
+        _facet_all |= {"فاطمه", "نهر", "خیر", "هلاکت",
+                       "ابابیل", "پناه", "یتیم", "مسکین",
+                       "الملك", "الأمانة", "الامانة",
+                       "الكوثر", "الفيل", "ال" + prim,
+                       prim + "ة", "آل محمد", "احمدالحسن",
+                       "احمد الحسن"}
+        if any(t in final for t in _facet_all):
             return final
         _ft = set(content_tokens(final))
         if _ft & {"یاری", "معاونت"} and _ft & {"ظالم", "گناه"} \
