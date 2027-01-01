@@ -3513,6 +3513,15 @@ def _other_kafara_sentence(query: str, s: str) -> bool:
         # روزه/ظهار expiation even when روزه is glyph-split
         # («دو ماه روز ۀ پیاپی… اطعام شصت مسکین» headed غیبت,
         # v171 local) and no subtype token survives
+        # penalty-shape sentence with no asked topic is
+        # another chapter's expiation even without the word
+        # کفاره («یک کف دست غذا اطعام نماید» / «ضامن نیز هست»
+        # احرام penalties filled the غیبت tail, local v176)
+        if _topic0 and not (_topic0 & toks) \
+                and not any(t in (s or "") for t in _topic0) \
+                and (toks & {"اطعام", "ضامن", "فدیه", "دیه"}) \
+                and not (toks & {"استغفار", "حلالیت", "توبه"}):
+            return True
         if _topic0 and not (_topic0 & toks) \
                 and not any(t in (s or "") for t in _topic0) \
                 and (toks & {"شصت", "۶۰", "60"}) \
@@ -4017,6 +4026,18 @@ def _secondary_sentence(query: str, s: str) -> bool:
             and not (_stoks & {"طهارت", "قبله", "ستر",
                                "نیت", "شروط", "ارکان"}):
         return True
+    # ihram/haram penalty material («لباس دوخته‌شده یا
+    # استعمال بوی خوش», «درختی که متعلق به حرم است») is
+    # another chapter when the question is not حج/عمره/احرام
+    # (غیبت tail, local v176)
+    if not (_qtoks_s & {"حج", "عمره", "احرام", "حرم", "محرم"}) \
+            and any(x in (s or "") for x in (
+                "لباس دوخته", "استعمال بوی خوش",
+                "متعلق به حرم", "درخت حرم", "صید حرم")) \
+            and not (_stoks & (_topic_forms_of(query)
+                               - {"حکم", "کفاره", "كفارة",
+                                  "الكفارة", "چیست"})):
+        return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
 
@@ -4222,6 +4243,18 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                   "فاطمه", "محمد", "جعفر", "موسی", "رضا",
                   "جواد", "هادی", "عسکری", "قائم", "یمانی"}
         sc += 3.0 * min(4, len(toks & _names))
+    # definitional statement of the asked topic («موضوع
+    # غیبت عبارت است از اینکه برادرت را…») is a direct head
+    # for a چیست/حکم question; an ordinal fragment opening
+    # («دوم اینکه اساسا داخل در موضوع…») is mid-argument
+    # furniture, not a head (غیبت local v176)
+    if has_rare and any(x in (s or "") for x in (
+            "عبارت است از", "عبارتست از", "تعریف آن",
+            "در تعریف")):
+        sc += 8.0
+    if re.match(r"\s*(اول|دوم|سوم|چهارم|پنجم) اینکه\b",
+                s or ""):
+        sc -= 6.0
     if any(w in q for w in ("یعنی", "معنای", "معنی", "تفسیر",
                             "درباره چه", "چه حادثه")):
         if has_rare and toks & {"یعنی", "مراد", "مقصود",
@@ -14617,7 +14650,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 232  # v175 grounding numeral-spec, named-prayer generic conditions, footnote prefix
+_ANSWER_LOGIC_VERSION = 233  # v176 conditions body binding, ihram-kafara tail, final-restore direct floor
 
 _CACHE_PURGED = [False]
 
@@ -16755,6 +16788,20 @@ def _prune_secondary(query: str, ans: str) -> str:
                 continue
             _scores = [_direct_head_score(query, c)
                        for c in _clauses]
+            if len(_clauses) >= 2 and re.match(
+                    r"\s*(اول|دوم|سوم|چهارم|پنجم) اینکه\b",
+                    _clauses[0]) and any(
+                    "عبارت است از" in c for c in _clauses[1:]):
+                _clauses = _clauses[1:]
+                _scores = _scores[1:]
+                if len(_clauses) == 1:
+                    _cite1 = re.findall(
+                        r"\[[0-9۰-۹٠-٩]+\]", _p)
+                    _one = _clauses[0]
+                    if _cite1 and _cite1[-1] not in _one:
+                        _one = _one.rstrip(".") + " " + _cite1[-1] + "."
+                    _refined.append(_one)
+                    continue
             if max(_scores) >= 8 and min(_scores) \
                     <= max(_scores) - 8:
                 _cite = re.findall(
@@ -16777,6 +16824,13 @@ def _prune_secondary(query: str, ans: str) -> str:
                     continue
             _refined.append(_p)
         pieces = _refined
+        # ordinal-fragment piece («دوم اینکه اساسا داخل در
+        # موضوع غیبت…») split from its definitional clause
+        # by split_sentences: mid-argument furniture when a
+        # definition piece is present (غیبت local v176)
+        if any("عبارت است از" in p for p in pieces):
+            pieces = [p for p in pieces if not re.match(
+                r"\s*(اول|دوم|سوم|چهارم|پنجم) اینکه\b", p)]
         kept = [p for p in pieces
                 if not _secondary_sentence(query, p)
                 or (_facet_carrying(query, p)
@@ -16854,6 +16908,72 @@ def _prune_secondary(query: str, ans: str) -> str:
                             r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
                             r"هفتم|هشتم|نهم|دهم)\s*[:：]", p)
                         or _direct_head_score(query, p) > 6]
+        # kafara body binding (غیبت local v176): کفاره of a
+        # topic with no known subtype and no medium in the
+        # library — body pieces naming neither the topic nor
+        # استغفار/حلالیت/توبه/حرمت are other chapters'
+        # penalties (روغن‌مالی/ناخن/قیمت‌گذاری/قضای رمضان)
+        if "کفاره" in (query or "") and kept:
+            _prim_b = _primary_topic_anchor(query)
+            _known_b = any(forms & set(content_tokens(query))
+                           for forms in _KAFARA_SUBTYPES.values())
+            if _prim_b and not _known_b and max(
+                    _direct_head_score(query, p)
+                    for p in kept) >= 8:
+                _bind_b = {_prim_b, "استغفار", "حلالیت",
+                           "توبه", "حرام", "حرمت"}
+                _kept_k = [p for p in kept
+                           if set(content_tokens(p)) & _bind_b
+                           or _prim_b in p
+                           or "عبارت است از" in p]
+                if _kept_k:
+                    kept = _kept_k
+        # conditions body binding (شرایط صحت نماز local
+        # v176): with a strong enumeration head, body pieces
+        # carrying no conditions vocabulary are neighbouring
+        # narrative (حماد تشهد/انگشتان, علامات مؤمن) however
+        # often they name نماز. Facet/enumeration/ordinal
+        # continuations stay; never below one piece.
+        if "شرایط" in (query or "") and kept and max(
+                _direct_head_score(query, p) for p in kept) >= 15:
+            _cond_vocab = {"شرط", "شرایط", "شروط", "صحت",
+                           "وجوب", "ارکان", "مقدمات", "طهارت",
+                           "قبله", "ستر", "نیت", "وقت", "وضو",
+                           "لباس", "مکان", "عورت", "غسل",
+                           "تیمم", "اذان", "اقامه", "سجده"}
+            _kept_c = [kept[0]] + [
+                p for p in kept[1:]
+                if set(content_tokens(p)) & _cond_vocab
+                or _facet_carrying(query, p)
+                or _conditions_enumeration(query, p)
+                or re.match(
+                    r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
+                    r"هفتم|هشتم|نهم|دهم)\s*[:：]", p)]
+            if _kept_c:
+                kept = _kept_c
+        # near-duplicate containment (enumeration repeated
+        # inside a longer piece with علامات مؤمن glued on,
+        # شرایط نماز local v176): a piece whose normalized
+        # text contains / is contained by a kept piece is
+        # the same sentence twice; keep the shorter direct
+        # form, drop the glued longer one
+        def _norm_piece(p):
+            return re.sub(r"\s+", " ", re.sub(
+                r"\[[0-9۰-۹٠-٩]+\]", "", p)).strip(" .؛")
+        _ddc = []
+        for _p in kept:
+            _np = _norm_piece(_p)
+            _dup = False
+            for _i, _q0 in enumerate(_ddc):
+                _nq = _norm_piece(_q0)
+                if _np and _nq and (_np in _nq or _nq in _np):
+                    if len(_np) < len(_nq):
+                        _ddc[_i] = _p
+                    _dup = True
+                    break
+            if not _dup:
+                _ddc.append(_p)
+        kept = _ddc
         _seen0, _dd0 = set(), []
         for _p in kept:
             _k0 = re.sub(r"\[[0-9۰-۹٠-٩]+\]", "", _p).strip()
@@ -16875,9 +16995,25 @@ def _prune_secondary(query: str, ans: str) -> str:
             # never restore a secondary piece: the guard
             # re-added شارون/شبکه news to کوثر and the جمعه
             # narrative to نماز شب (live v162)
+            # same direct floor as final restore: حماد
+            # narrative (score 5-7, no conditions vocab)
+            # was restored here to reach 700 chars, undoing
+            # the conditions body binding (local v176)
+            _kept_norm = re.sub(r"\s+", " ", re.sub(
+                r"\[[0-9۰-۹٠-٩]+\]", "", " ".join(kept)))
             _dropped = [p for p in pieces if p not in kept
                         and not _secondary_sentence(query, p)
-                        and _direct_head_score(query, p) >= 2]
+                        and _direct_head_score(query, p) >= 8
+                        and re.sub(r"\s+", " ", re.sub(
+                            r"\[[0-9۰-۹٠-٩]+\]", "",
+                            p)).strip(" .؛") not in _kept_norm
+                        and ("شرایط" not in (query or "") or (
+                            set(content_tokens(p)) & {
+                                "شرط", "شرایط", "شروط", "صحت",
+                                "وجوب", "ارکان", "مقدمات",
+                                "طهارت", "قبله", "ستر", "نیت",
+                                "وقت", "وضو", "لباس", "مکان",
+                                "عورت"}))]
             _dropped.sort(key=lambda p: -_direct_head_score(query, p))
             for _p in _dropped:
                 if sum(len(k) for k in kept) >= 700:
@@ -17805,11 +17941,35 @@ def answer_question(query: str, mode: str = "fast",
                 # most direct dropped sentences until substantial
                 _have = {_sent_key(x) for x in
                          split_sentences(_final)}
+                # direct floor: restoring negative-score
+                # filler to reach 700 chars re-shipped the
+                # احرام-kafara tail under غیبت (local v176);
+                # a short honest body beats junk padding
+                _final_norm = re.sub(
+                    r"\s+", " ", re.sub(
+                        r"\[[0-9۰-۹٠-٩]+\]", "", _final))
+                _cond_q = "شرایط" in (query or "")
+                _cond_vocab_r = {"شرط", "شرایط", "شروط",
+                                 "صحت", "وجوب", "ارکان",
+                                 "مقدمات", "طهارت", "قبله",
+                                 "ستر", "نیت", "وقت", "وضو",
+                                 "لباس", "مکان", "عورت"}
                 _dropped = [x.strip() for x in
                             split_sentences(_pre_final)
                             if x.strip() and _sent_key(x)
                             not in _have
-                            and not _secondary_sentence(query, x)]
+                            and not _secondary_sentence(query, x)
+                            and _direct_head_score(query, x) >= 8
+                            and not re.match(
+                                r"\s*(بر اساس منابع\s*[:：]\s*)?"
+                                r"(اول|دوم|سوم|چهارم|پنجم) اینکه\b", x)
+                            and re.sub(r"\s+", " ", re.sub(
+                                r"\[[0-9۰-۹٠-٩]+\]", "",
+                                x)).strip(" .؛")
+                            not in _final_norm
+                            and (not _cond_q or (
+                                set(content_tokens(x))
+                                & _cond_vocab_r))]
                 _dropped.sort(
                     key=lambda x: -_direct_head_score(query, x))
                 for _x in _dropped:
