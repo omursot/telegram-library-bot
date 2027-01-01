@@ -4347,7 +4347,8 @@ def _conditions_enumeration(query: str, s: str) -> bool:
     # the conditions enumeration for every such topic
     if re.search(r"(?:یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|"
                  r"[0-9۰-۹٠-٩]+)\s*(?:مورد|چیز|قسم)", s or "") \
-            and toks & {"واجب", "وجوب", "واجبات"}:
+            and toks & {"واجب", "وجوب", "واجبات", "شامل",
+                        "عبارت"}:
         forms = _topic_forms_of(query, drop=_COND_Q_WORDS)
         if toks & forms or any(f in (s or "") for f in forms
                                if len(f) >= 3):
@@ -10116,6 +10117,23 @@ def _diversify(hits: list[tuple[Chunk, float]], limit: int, per_source: int,
                 counts[ch.source_id] = counts.get(
                     ch.source_id, 0) + 1
                 _id_added += 1
+        _sel_now = {ch.id for ch, _ in selected}
+        rest_sorted = [p for p in rest_sorted
+                       if p[0].id not in _sel_now]
+    # v229: protect-fill must not starve a chunk topping its
+    # own search (خمس opener sc=1.0 evicted by six الخمس
+    # carriers, enumeration never reached the pool); reserve
+    # up to half the open slots for sc>=0.5 first
+    _open_slots = max(0, limit - len(selected))
+    _hi_added = 0
+    for ch, sc in rest_sorted:
+        if len(selected) >= limit or _hi_added >= max(
+                1, _open_slots // 2) or sc < 0.5:
+            break
+        selected.append((ch, sc))
+        counts[ch.source_id] = counts.get(ch.source_id, 0) + 1
+        _hi_added += 1
+    if _hi_added:
         _sel_now = {ch.id for ch, _ in selected}
         rest_sorted = [p for p in rest_sorted
                        if p[0].id not in _sel_now]
@@ -18787,7 +18805,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 296  # v228 atomic conditions enumeration, method-unit completion, prim binding anchor, facet dedupe/lazy-wide/prefilter, search memo across top_k (was 295 v227)
+_ANSWER_LOGIC_VERSION = 297  # v229 complete-enum no-pad + qualified opener, enum trigger independent of length, موارد شامل shape, diversify high-score pre-fill (was 296 v228)
 
 _CACHE_PURGED = [False]
 
@@ -22507,7 +22525,7 @@ def _thin_supplement(query: str, result: dict, final: str,
         _head_enum_b = bool(_head0_b) and (
             _conditions_enumeration(query, _head0_b)
             or _is_enum_unit(_head0_b))
-        if cond_q and not (head_only and _head_enum_b):
+        if cond_q:
             _block = _enumeration_block(
                 query, [c for c, _ in pool])
             if _block is not None:
@@ -22526,7 +22544,41 @@ def _thin_supplement(query: str, result: dict, final: str,
                 _have_b = sum(
                     1 for _t_b, _ in _seq_b
                     if _norm_have(_t_b)[:40] in _final_norm_b)
-                if _have_b < len(_seq_b) // 2:
+                if _have_b >= len(_seq_b) // 2:
+                    # v229 complete enumeration already ships:
+                    # the length floor must not pad it with
+                    # case/anecdote filler (نذر 296->790, three
+                    # fillers thin re-added after prune dropped
+                    # them). Adopt the qualified opener over a
+                    # subjectless one («دو شرط دارد» -> «حجی که
+                    # با نذر… دو شرط دارد») so a section list
+                    # never ships as the general list; else the
+                    # answer stands as-is at any length.
+                    _op_norm_b = _norm_have(_op_b)
+                    if _op_norm_b and _op_norm_b not in \
+                            _final_norm_b:
+                        _tail_b = _op_b.rstrip(" :：")
+                        # bare tail = last clause of opener
+                        _tail_b = re.split(
+                            r"[،,؛]", _tail_b)[-1].strip()
+                        if _tail_b and _tail_b in final:
+                            _out_q = final.replace(
+                                _tail_b,
+                                _op_b.rstrip(" :："), 1)
+                            print("thin supplement: qualified "
+                                  "enumeration opener, no pad "
+                                  f"{len(final)}->"
+                                  f"{len(_out_q)} chars",
+                                  flush=True)
+                            return _out_q, list(
+                                result.get("hits") or [])
+                    print("thin supplement: complete "
+                          "enumeration stands, no pad",
+                          flush=True)
+                    return None
+                if head_only and _head_enum_b:
+                    pass  # existing enum head never displaced
+                elif _have_b < len(_seq_b) // 2:
                     _hits_b = list(result.get("hits") or [])
                     _ids_b = {c.id for c, _ in _hits_b}
 
@@ -25043,7 +25095,26 @@ def answer_question(query: str, mode: str = "fast",
                     # v225 desc-only head: ref upgrade scan
                     or (_WHOIS_RE.search(query or "")
                         and not _whois_head_referent(
-                            query, _final))) \
+                            query, _final))
+                    # v229 conditions answer with no enumeration
+                    # unit and a non-direct head: the list may
+                    # sit outside the pool while substance
+                    # fail=[] and length>=650 starve every
+                    # supplement (خمس broken run); head_only
+                    # thin adopts the block or changes nothing
+                    or (("شرایط" in (query or "")
+                         or "شروط" in (query or ""))
+                        and not _final_head_direct(
+                            query, _final)
+                        and not any(
+                            _is_enum_unit(_x_e)
+                            or _conditions_enumeration(
+                                query, _x_e)
+                            for _x_e in _atomic_enum_pieces([
+                                _p_e.strip() for _p_e in
+                                split_sentences(
+                                    _final.split(":", 1)[-1])
+                                if _p_e.strip()]))) ) \
                     and not (_WHOIS_RE.search(query or "")
                         and _final_head_direct(
                             query, _final, strong=True)
