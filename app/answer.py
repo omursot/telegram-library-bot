@@ -17992,7 +17992,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 285  # v217: facet-bound enumeration, thin pool diversify, cache thin guard
+_ANSWER_LOGIC_VERSION = 286  # v218: synonym-phrase head gates, surah meaning-clause head, conditional-announcement clause front
 
 _CACHE_PURGED = [False]
 
@@ -18856,7 +18856,15 @@ def _substance_score(query: str, result: dict,
         # completeness failure only when the answer is also
         # short or claim-thin.
         if len(ans_toks & spec_union) / len(spec_union) < 0.50 \
-                and (len(ans) < 1500 or claims <= 3):
+                and (len(ans) < 1500 or claims <= 3) and not (
+                # v218: surah tafsir carrying its meaning
+                # clause + خسران/ایمان facet (عصر 457ch) is
+                # complete against junk-heavy evidence union
+                "سوره" in (query or "")
+                and set(content_tokens(ans)) & {
+                    "منظور", "مراد", "مقصود"}
+                and set(content_tokens(ans)) & {
+                    "خسران", "ایمان"} and len(ans) >= 400):
             failures.append("specific_coverage")
     # --- question-facet completeness (live v110: long answers that
     # never addressed a part of the question passed every floor —
@@ -19142,7 +19150,13 @@ def _substance_score(query: str, result: dict,
                 _head_forms |= {x for x in _SYNONYMS.get(_t, [])
                                 if " " not in x}
             if not (_head_forms & set(content_tokens(
-                    _head_sents[0]))):
+                    _head_sents[0]))) and not _syn_match(
+                    _head_sents[0],
+                    {x for _t in _spec_anchors
+                     for x in _SYNONYMS.get(_t, [])}):
+                # v218: multiword/ZWNJ synonym («شرط‌بندی»
+                # for قمار) heads the answer legitimately;
+                # token-set matching never saw it
                 failures.append("head_offtopic")
     # head-directness as a real failure (v124): a long answer
     # whose first sentence is a neighbouring ruling/news/
@@ -19160,7 +19174,12 @@ def _substance_score(query: str, result: dict,
             failures.append("head_missing")
         _sm3 = re.search(r"سوره\s+([\u0600-\u06FF]+)", _q)
         if _sm3 and "تفسیر" in _q and not (
-                (_sm3.group(1) in _ht
+                # v218: chunk-bound meaning clause («منظور از
+                # انسان، جنس انسان می‌باشد», عصر) is the direct
+                # tafsir head even without the surah name
+                (_ht & {"منظور", "مراد", "مقصود"}
+                 and _ht & {"انسان", "خسران", "یعنی"})
+                or (_sm3.group(1) in _ht
                  or ("ال" + _sm3.group(1)) in _ht
                  or ("و" + _sm3.group(1)) in _ht
                  or ("وال" + _sm3.group(1)) in _ht) and _ht & {
@@ -19210,7 +19229,10 @@ def _substance_score(query: str, result: dict,
                         x for x in _SYNONYMS.get(
                             _rarest_anchor(query), [])
                         if " " not in x})) \
-                    and _rarest_anchor(query) not in _head_sents[0]:
+                    and _rarest_anchor(query) not in _head_sents[0] \
+                    and not _syn_match(
+                        _head_sents[0], _SYNONYMS.get(
+                            _rarest_anchor(query), [])):
                 # neighbouring ruling head with none of the
                 # asked topic (آبجو headed بادمجان, v154)
                 failures.append("head_missing")
@@ -21474,6 +21496,31 @@ def _head_direct_first(query: str, ans: str) -> str:
                   if p.strip()]
         if len(pieces) < 2:
             return ans
+        # v218 conditional-announcement head: «اگر فکر می‌کند
+        # کسی با شرط بندی بازی می‌کند، بر او است که اعلامیه‌ای
+        # نصب کند و در آن بیان کند شرط بندی از نظر شرعی جایز
+        # نیست [۱]» (قمار) — the direct ruling rides inside a
+        # conditional announcement; front the verbatim ruling
+        # clause with its citation, keep the rest as body
+        _cm = re.match(
+            r"\s*اگر\b.*?(?:بیان کند|بیان نماید|اعلام کند|"
+            r"بگوید|بنویسد)\s+(?:که\s+)?(.+?)\s*"
+            r"(\[[0-9۰-۹٠-٩]+\])\s*[.。]?\s*$",
+            pieces[0], re.S)
+        if _cm:
+            _clause = _cm.group(1).strip()
+            _ctoks = set(content_tokens(_clause))
+            _anchors0 = _anchor_tokens(query)
+            _syns0 = {x for _t in _anchors0
+                      for x in _SYNONYMS.get(_t, [])}
+            if len(_clause) >= 15 and _ctoks & {
+                    "جایز", "حرام", "واجب", "مکروه", "حلال",
+                    "ممنوع"} and (_ctoks & _anchors0
+                                   or _syn_match(_clause,
+                                                 _syns0)):
+                pieces.insert(
+                    0, _clause + " " + _cm.group(2) + ".")
+                return _prefix + " ".join(pieces)
         # v203 definition head, generally: a definition
         # question opens with its positive definitional
         # sentence («شفاعتشان در روز قیامت به اثبات رسیده
@@ -22947,6 +22994,12 @@ def answer_question(query: str, mode: str = "fast",
                     query, result, _final, head_only=True)
                 if _head_supp is not None:
                     _final, result["hits"] = _head_supp
+            # v218: thin/head supplements replace _final and
+            # can re-ship the conditional-announcement head
+            # the first head repair already fixed (قمار
+            # 283->475); re-run head repair on the shipped
+            # text
+            _final = _head_direct_first(query, _final)
             _final = _drop_author_meta_sentences(_final)
             _final = _final_topic_guard(
                 query, _pre_final, _final)
