@@ -4193,6 +4193,116 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
             r"نماز جمعه[^.؛]{0,60}(?:واجب نمی‌شود|واجب می‌شود"
             r"|شرط نماز جمعه)", s or ""):
         return True
+    # v213 conditions body cleanup (local fresh): attendance
+    # obligation («حضور پیدا کردن واجب است», «شروط نماز جمعه…
+    # حضور یافتن واجب می‌گردد») is about attendees, not the
+    # asked subject's conditions; sermon conduct («خطبه را
+    # طولانی نکنند… آسان بگیرند») is manner, not conditions;
+    # preference form-detail («بهتر است لفظ ایجاب و قبول با
+    # فعل ماضی… مثل اینکه بگوید») and ordinal negated
+    # non-conditions («دوم: حاضر بودن ولی شرط نیست», «چهارم:
+    # خیار… باطل نمی‌شود») filled شرایط bodies generally
+    if any(w in (query or "") for w in ("شرایط", "شروط")):
+        if not any(w in (query or "") for w in (
+                "حضور", "حاضر", "وجوب")) and re.search(
+                r"حضور\s+(?:پیدا کردن|یافتن|داشتن)?[^.؛]{0,40}"
+                r"واجب\s+(?:است|می‌شود|می‌گردد)", s or ""):
+            return True
+        if not any(w in (query or "") for w in (
+                "خطبه", "آداب", "وظایف", "طولانی")) and (
+                re.search(r"خطبه[^.؛]{0,60}طولانی\s+نکن", s or "")
+                or any(x in (s or "") for x in (
+                    "آسان بگیرند", "مراعات کنند",
+                    "وضعیت مؤمنان را مدنظر"))):
+            return True
+        if not any(w in (query or "") for w in (
+                "ایجاب", "قبول", "صیغه", "لفظ")) and re.match(
+                r"\s*(?:بهتر است|مستحب است)\b", s or "") and any(
+                x in (s or "") for x in (
+                    "لفظ", "فعل ماضی", "صیغه",
+                    "مثل اینکه بگوید")):
+            return True
+        if re.match(r"\s*(?:اول|دوم|سوم|چهارم|پنجم|ششم|هفتم|"
+                    r"هشتم|نهم|دهم)\s*[:：]", s or "") and any(
+                x in (s or "") for x in (
+                    "شرط نیست", "باطل نمی‌شود",
+                    "باطل شدن عقد نمی‌شود")) and not (
+                _conditions_enumeration(query, s)):
+            return True
+    # v213 fragment conditional («اگر حرامی مانند شرط‌بندی و
+    # قمار، همراهش نباشد» was the whole حکم قمار answer): a
+    # lone اگر-clause with no main ruling clause states no
+    # ruling; asking the condition itself keeps it
+    if re.match(r"\s*اگر\b", s or "") and len(s or "") < 120 \
+            and not any(x in (s or "") for x in (
+                "جایز است", "حرام است", "حلال است", "واجب است",
+                "مکروه است", "صحیح است", "باطل است", "شرط است",
+                "لازم", "فسخ")) \
+            and (s or "").rstrip().rstrip("[۱۲۳۴۵۶۷۸۹۰0123456789] .؛").endswith(
+                "نباشد"):
+        return True
+    # v213 پرسش listing («-پرسش 28: حجاب‌های نور و ظلمت…»
+    # in حجاب یعنی چه body) is a question heading, not body
+    if re.match(r"\s*[-–]?\s*پرسش\s*[0-9۰-۹]+\s*[:：]",
+                s or ""):
+        return True
+    # v213 past narrative under eating ruling («موسی… خواست
+    # گاوی را ذبح کنند تا قاتل شناخته شود», «ماجرای ذبح گاو
+    # پس از کشته شدن بنی‌اسرائیل» filled حکم خوردن گوشت گاو):
+    # story with no present ruling stated is not the ruling
+    if "خوردن" in (query or "") and not any(
+            w in (query or "") for w in ("موسی", "تاریخ", "قصه")) \
+            and any(x in (s or "") for x in (
+                "ماجرای ذبح", "قاتل شناخته شود",
+                "قاتل واقعی را", "کشته شدن یکی از بنی")) \
+            and not any(x in (s or "") for x in (
+                "حلال است", "حرام است", "جایز است",
+                "مکروه است")):
+        return True
+    # v213 other-prayer/sermon under method («مکروه است بر یک
+    # جنازه دو بار نماز خوانده شود», خطبه عربی sentence in
+    # نماز آیات چگونه body): neighbouring prayer/sermon
+    # material when one prayer's method was asked
+    if _method_intent(query) and not any(
+            w in (query or "") for w in ("جنازه", "خطبه")) and (
+            "جنازه" in (s or "")
+            or ("خطبه" in (s or "") and "رکعت" not in (s or ""))):
+        return True
+    # v213 work/selling under eating («کار کردن در محل خرید و
+    # فروش گوشت… جایز است» + fragment «در حالت فقط با توجه به
+    # اینکه گوشت خوک را کس دیگری شریکم می خرد» in حکم خوردن
+    # گوشت خوک body): neighbouring act, not the eating ruling
+    if "خوردن" in (query or "") and not any(
+            w in (query or "") for w in (
+                "کار", "خرید", "فروش", "راننده")) and (
+            re.search(r"کار کردن در محل|به عنوان راننده", s or "")
+            or re.match(r"\s*در حالت فقط با توجه به اینکه",
+                        s or "")):
+        return True
+    # v213 other named prayers under method («نماز
+    # امیرالمؤمنین چهار رکعت…», «نماز فاطمه دو رکعت…», کسوف
+    # اولویت, موالات قرائت in نماز شب چگونه body)
+    if _method_intent(query) and not any(
+            w in (query or "") for w in (
+                "امیرالمؤمنین", "فاطمه", "غفیله", "کسوف",
+                "موالات")) and (
+            re.search(r"نماز (?:امیرالمؤمنین|فاطمه|غفیله)",
+                      s or "")
+            or "اولویت دارد" in (s or "")
+            or "موالات در قرائت" in (s or "")):
+        return True
+    # v213 definition body drift («قبله مسلمانان کجاست» body:
+    # یهود/بیت‌المقدس/مشرق/شروط نماز خوف/ذبح رو به قبله):
+    # historical/other-act material under a present identity
+    # question, unless that act/history was asked
+    if any(w in (query or "") for w in ("کجاست", "چیست", "یعنی چه")) \
+            and "قبله" in (query or "") and not any(
+            w in (query or "") for w in (
+                "یهود", "مشرق", "خوف", "ذبح", "تاریخ")) and any(
+            x in (s or "") for x in (
+                "قبله‌ی یهود", "تنفر یهود", "به سوی مشرق است",
+                "شروط نماز خوف", "هنگام ذبح", "محل ذبح")):
+        return True
     # v209 conditions specific-case: for a general conditions
     # question («شرایط صحت عقد ازدواج») a case ruling about
     # one person's state (ارتداد/مستی/مجنون شدن ولی) or a
@@ -17644,7 +17754,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 276  # v211: منظور tafsir exempt, bibliographic/citation head, enumeration ordinal+supplement, definition praise head
+_ANSWER_LOGIC_VERSION = 277  # v213: conditions attendance/sermon/form-detail/scattered-ordinal, fragment-conditional, narrative/other-prayer body
 
 _CACHE_PURGED = [False]
 
@@ -19984,6 +20094,37 @@ def _prune_secondary(query: str, ans: str) -> str:
                 if not _secondary_sentence(query, p)
                 or (_facet_carrying(query, p)
                     and _direct_head_score(query, p) > 6)]
+        # v213 scattered ordinal items (چهارم/هفتم/دوم in شرایط
+        # صحت عقد ازدواج body): single ordinal pieces that are
+        # not an enumeration and do not form a consecutive
+        # ascending sequence are neighbouring cases when a
+        # direct/enumeration piece already answers; sole
+        # ordinal evidence and real sequences survive
+        if any(w in (query or "") for w in ("شرایط", "شروط")):
+            _ord_map = {"اول": 1, "دوم": 2, "سوم": 3, "چهارم": 4,
+                        "پنجم": 5, "ششم": 6, "هفتم": 7,
+                        "هشتم": 8, "نهم": 9, "دهم": 10}
+            def _ord_num(p):
+                m = re.match(r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
+                             r"هفتم|هشتم|نهم|دهم)\s*[:：]", p)
+                return _ord_map[m.group(1)] if m else None
+            _ords = [(_ord_num(p), p) for p in kept
+                     if _ord_num(p) is not None
+                     and not _conditions_enumeration(query, p)]
+            _nums = [n for n, _ in _ords]
+            _consecutive = len(_nums) >= 2 and _nums == list(
+                range(_nums[0], _nums[0] + len(_nums)))
+            _has_direct = any(
+                _ord_num(p) is None
+                and _direct_head_score(query, p) >= 8
+                for p in kept) or any(
+                _conditions_enumeration(query, p) for p in kept)
+            if _ords and _has_direct and not _consecutive:
+                _drop = {id(p) for _, p in _ords
+                         if not _facet_carrying(query, p)}
+                if _drop and len(kept) - len(_drop) >= 1:
+                    kept = [p for p in kept
+                            if id(p) not in _drop]
         # v195 untranslated Arabic body pieces («إذ نزلت عليه
         # سورة النصر: فسبح بحمد ربك…» sat untranslated in the
         # نصر body; Reza: Arabic in fluent Persian): drop
