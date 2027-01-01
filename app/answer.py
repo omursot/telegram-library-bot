@@ -3553,6 +3553,74 @@ def _other_kafara_sentence(query: str, s: str) -> bool:
     return False
 
 
+def _anecdote_sentence(query: str, s: str) -> bool:
+    """Episodic anecdote/memory narrative inside a fiqh answer.
+
+    A conditions/ruling question must be answered with the
+    general rule, not with one person's episode: «آقای من،
+    یکی از برادران انصار ما در حین درگیری‌های خشونت بار
+    امروز با داعشی‌ها در موصل … نتوانست روزه را کامل کند و
+    افطار نمود» sat in the شرایط روزه body (local v176)
+    because it carries شرایط+روزه and scored 15, so the
+    conditions-vocabulary binding kept it. The shape is
+    general: an address to the answerer, a specific actor,
+    a scene/event, or a memory frame, plus a past episodic
+    verb, and no generic rule shape (اگر…باید/واجب, شرط…است,
+    حرام/جایز/واجب است). Historical/anecdote questions keep
+    their narrative: it is the answer there."""
+    q = query or ""
+    if not any(w in q for w in ("شرایط", "شرط", "حکم",
+                                "کفاره", "مبطلات", "ارکان",
+                                "واجبات")):
+        return False
+    if any(w in q for w in ("شهادت", "وفات", "داستان",
+                            "ماجرا", "حادثه", "سیره",
+                            "خاطره", "شرح حال")):
+        return False
+    try:
+        if _anecdote_intent(q):
+            return False
+    except Exception:
+        pass
+    t = s or ""
+    # generic rule shapes are the answer, however narrative
+    # their framing: conditional ruling, conditions copula,
+    # or a ruling copula bound in the sentence
+    if re.search(r"(اگر|هرگاه|هرکس|کسی که|چنانچه)", t) and \
+            re.search(r"(باید|واجب|جایز|اشکالی ندارد|قضا|"
+                      r"حرام|حلال|صحیح نیست|باطل)", t):
+        return False
+    if re.search(r"(شرط|شرایط|شروط|مقدمات)[^.؟]{0,60}"
+                 r"(است|دارد|می‌باشد|میباشد|هستند)", t) and \
+            not re.search(r"(در حین|میدان نبرد|درگیری)", t):
+        return False
+    if re.search(r"(حرام|حلال|واجب|جایز|مکروه|مستحب)\s+"
+                 r"(است|نیست|می‌باشد)", t):
+        return False
+    cats = 0
+    if re.search(r"(آقای من|سرورم|مولای من|آقا و مولای|"
+                 r"عزیز من|برادر عزیز)", t):
+        cats += 1
+    if re.search(r"(یکی از برادران|یکی از انصار|"
+                 r"برادران انصار ما|یکی از مؤمنان|"
+                 r"یکی از مومنان|یکی از اصحاب ما)", t):
+        cats += 1
+    if re.search(r"(در حین|میدان نبرد|درگیری‌های|"
+                 r"درگیری های|در اثر گرمای|جنگ امروز|"
+                 r"خشونت بار امروز|خشونت‌بار امروز)", t):
+        cats += 1
+    if re.search(r"(به یاد دارم|به‌یاد دارم|خاطره‌ای|"
+                 r"خاطره ای|آن روز که|روزی که|"
+                 r"در آن زمان که|یادم هست|یادم می‌آید)", t):
+        cats += 1
+    if cats < 2:
+        return False
+    return bool(re.search(
+        r"(نتوانست|نمود|رفت|آمد|گفت|افتاد|رسید|برخاست|"
+        r"نشست|ایستاد|گریست|خندید|دوید|جنگید|کشته شد|"
+        r"شهید شد|افطار نمود|ترک کرد|انجام داد)", t))
+
+
 def _secondary_sentence(query: str, s: str) -> bool:
     """Material that must not enter (or head) the answer body:
     a quoted question, a homonym trap, or another subtype's
@@ -3621,6 +3689,12 @@ def _secondary_sentence(query: str, s: str) -> bool:
     if re.match(r"\s*حکم\s+\S+(?:\s+\S+){0,5}\s+"
                 r"(حلال|حرام|مکروه|مستحب|واجب)\s+است", s or "") \
             and not (_stoks & _forms_s):
+        return True
+    # episodic anecdote/memory narrative in a fiqh answer
+    # (داعش/موصل episode in شرایط روزه body, local v176):
+    # شرایط+روزه tokens scored it 15, so vocabulary binding
+    # alone cannot exclude it; the narrative shape can
+    if _anecdote_sentence(query, s):
         return True
     # anecdote/joke material without a ruling word
     # («مردم عراق … طنز می‌ساختند» headed بادمجان)
@@ -3813,7 +3887,8 @@ def _secondary_sentence(query: str, s: str) -> bool:
     # example / opinion-survey openings («بهعنوان مثال اگر
     # سرمایه گذاری… سهام» headed توبه; «نظر دوم: تعدادی از
     # مفسرین» headed یونس, fresh v162)
-    if re.match(r"\s*(به\s?عنوان\s?مثال|بهعنوان مثال|مثالاً|"
+    if re.match(r"\s*(به[\s\u200c]?عنوان[\s\u200c]?مثال|"
+                r"بهعنوان مثال|مثالاً|"
                 r"مثلا|نظر\s+(اول|دوم|سوم)|دیدگاه\s+(اول|دوم))\b",
                 s or ""):
         return True
@@ -14650,7 +14725,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 233  # v176 conditions body binding, ihram-kafara tail, final-restore direct floor
+_ANSWER_LOGIC_VERSION = 234  # v177 anecdote/memory body binding, thin-answer substance supplement
 
 _CACHE_PURGED = [False]
 
@@ -17047,6 +17122,180 @@ def _prune_secondary(query: str, ans: str) -> str:
         return ans
 
 
+def _thin_supplement(query: str, result: dict, final: str):
+    """Substance floor for a thin honest answer (v177).
+
+    Pruning secondary filler can leave a correct but thin
+    body (شرایط صحت نماز 287 chars: the مقدمات enumeration
+    alone; غیبت 132: the definition alone) while direct
+    material exists in the library («هرگاه طهارت نباشد،
+    نماز باطل می‌شود», «غیبت حرام است و منظور، یاد کردن
+    عیب پنهان مؤمن در غیابش می‌باشد»). Restoring dropped
+    pre-final sentences cannot fix that: they were dropped
+    as secondary/other-kafara filler. Instead search the
+    library for topic-bound direct sentences and append
+    them verbatim with citations: conditions questions need
+    a conditions shape word plus conditions vocabulary
+    bound to the topic; ruling/kafara questions need the
+    topic plus a ruling word (حرمت/تعریف/توبه/استغفار for
+    غیبت — no کفاره medium is invented when the library
+    has none). Secondary/anecdote/Q&A-composite/garbled/
+    near-duplicate sentences never supplement. Returns
+    (new_final, new_hits) or None."""
+    try:
+        if not final or final == NOT_FOUND \
+                or len(final) >= 650:
+            return None
+        prim = _primary_topic_anchor(query)
+        if not prim:
+            return None
+        q = query or ""
+        cond_q = "شرایط" in q or "شروط" in q
+        ruling_q = any(w in q for w in ("حکم", "کفاره"))
+        if not (cond_q or ruling_q):
+            return None
+        if cond_q:
+            specs = [(f"شرایط صحت {prim}", 12),
+                     (f"مقدمات {prim}", 12),
+                     (f"ارکان {prim} شرط", 12),
+                     (f"طهارت شرط صحت {prim}", 12),
+                     (f"{prim} شرط است صحیح", 12)]
+        else:
+            specs = [(f"{prim} حرام است", 12),
+                     (f"حکم {prim} حرام", 12),
+                     (f"{prim} توبه استغفار حلالیت", 12),
+                     (f"تعریف {prim} عبارت است از", 12)]
+        pool, seen = [], set()
+        for ch, sc in list(result.get("hits") or []) + \
+                list(result.get("related") or []):
+            if ch.id not in seen:
+                seen.add(ch.id)
+                pool.append((ch, sc))
+        try:
+            with _RETRIEVAL_SEM:
+                for alt in search_many(specs):
+                    for ch, sc in alt:
+                        if ch.id not in seen:
+                            seen.add(ch.id)
+                            pool.append((ch, sc))
+        except Exception:
+            pass
+        pool = [(ch, sc) for ch, sc in pool
+                if not _is_nav_chunk(ch.text)
+                and not _is_title_toc_chunk(ch)][:72]
+        _shape = {"شرط", "شروط", "شرایط", "صحت", "مقدمات",
+                  "مقدمه", "ارکان", "وجوب", "متوقف"}
+        _cond_vocab = {"طهارت", "قبله", "ستر", "نیت", "وقت",
+                       "لباس", "مکان", "عورت", "اذان",
+                       "اقامه", "سجده", "وضو", "غسل",
+                       "تیمم", "بلوغ", "عقل", "ایمان",
+                       "سفر", "مسافر", "حیض"}
+        _ruling_vocab = {"حرام", "حرمت", "حلال", "جایز",
+                         "واجب", "مکروه", "مستحب", "گناه",
+                         "توبه", "استغفار", "حلالیت",
+                         "نهی", "باطل"}
+        _have_toks = [set(content_tokens(p)) for p in
+                      split_sentences(final) if p.strip()]
+        _have_keys = {_sent_key(p) for p in
+                      split_sentences(final)}
+        cands = []
+        for ch, _sc in pool:
+            for raw in split_sentences(
+                    display_clean(ch.text or "")):
+                s = _strip_imprint_prefix(
+                    str(raw).strip())
+                s = re.sub(r"^\s*(پاسخ|جواب)\s*[:：]\s*",
+                           "", s).strip()
+                s = re.sub(r"^\s*[-–—*•]+\s*", "", s)
+                if not (40 <= len(s) <= 420):
+                    continue
+                if _sent_key(s) in _have_keys:
+                    continue
+                if "پرسش:" in s or "پرسش :" in s \
+                        or "؟" in s:
+                    continue  # quoted Q&A composite
+                toks = set(content_tokens(s))
+                if prim not in toks and prim not in s:
+                    continue
+                if cond_q:
+                    if not (toks & _shape) or not (
+                            toks & _cond_vocab):
+                        continue
+                elif not (toks & _ruling_vocab):
+                    continue
+                if _secondary_sentence(query, s):
+                    continue
+                if _is_continuation_head(s) \
+                        or _is_fragment_head(s):
+                    continue
+                if re.match(r"\s*(اول|دوم|سوم|چهارم|پنجم)"
+                            r"\s+اینکه\b", s):
+                    continue
+                if not _sentence_readable(s) \
+                        or _seam_drop(s):
+                    continue
+                score = _direct_head_score(query, s)
+                if score < 5:
+                    continue
+                # near-duplicate of the body or of an
+                # already-chosen supplement (the مقدمات
+                # enumeration in another wording)
+                if any(toks and ht and len(toks & ht) /
+                       max(1, min(len(toks), len(ht)))
+                       >= 0.55 for ht in _have_toks):
+                    continue
+                rank = score + 3 * len(
+                    toks & (_cond_vocab if cond_q
+                            else _ruling_vocab))
+                if re.search(r"(باطل|صحیح نیست|شرط است|"
+                             r"شرط هست|حرام است|جایز نیست|"
+                             r"متوقف)", s):
+                    rank += 6
+                if re.search(r"(شرط نیست|شروط نیست|"
+                             r"شرط نمی‌باشد)", s):
+                    rank -= 8  # negation for another act
+                    # («لفظ خاصی در نیّت شرط نیست» اهدای ثواب)
+                cands.append((rank, s, ch, toks))
+        if not cands:
+            return None
+        cands.sort(key=lambda x: -x[0])
+        hits = list(result.get("hits") or [])
+        hit_ids = {ch.id for ch, _ in hits}
+        out, added = final.rstrip(), 0
+        for rank, s, ch, toks in cands:
+            if len(out) >= 650 or added >= 4:
+                break
+            if any(toks and ht and len(toks & ht) /
+                   max(1, min(len(toks), len(ht))) >= 0.55
+                   for ht in _have_toks):
+                continue
+            if ch.id in hit_ids:
+                cite_i = [c.id for c, _ in hits].index(
+                    ch.id) + 1
+            else:
+                hits.append((ch, 0.0))
+                hit_ids.add(ch.id)
+                cite_i = len(hits)
+            sent_c = s.rstrip()
+            if sent_c.rstrip("»\"'’)]").endswith(
+                    (".", "!", "؛")):
+                sent_c = sent_c[:-1].rstrip() + \
+                    f" [{_fa_num(cite_i)}]" + sent_c[-1]
+            else:
+                sent_c += f" [{_fa_num(cite_i)}]."
+            out = out + " " + sent_c
+            _have_toks.append(toks)
+            added += 1
+        if not added:
+            return None
+        print(f"thin supplement: +{added} sentences "
+              f"{len(final)}->{len(out)} chars", flush=True)
+        return out, hits
+    except Exception as e:
+        print(f"thin supplement failed: {e}", flush=True)
+        return None
+
+
 def _head_direct_first(query: str, ans: str) -> str:
     """Move the most direct sentence to the front when the
     answer opens off-topic (زیتون opened with سوره عصر, direct
@@ -17567,10 +17816,16 @@ def answer_question(query: str, mode: str = "fast",
                 if cached.get("found") and cached.get("answer"):
                     cached = dict(cached)
                     _pre_c = _clean_answer_text(cached["answer"])
+                    _fin_c = _head_direct_first(
+                        query, _prune_secondary(
+                            query, _pre_c))
+                    if len(_fin_c) < 650:
+                        _thin_c = _thin_supplement(
+                            query, cached, _fin_c)
+                        if _thin_c is not None:
+                            _fin_c, cached["hits"] = _thin_c
                     _fin_c = _final_topic_guard(
-                        query, _pre_c, _head_direct_first(
-                            query, _prune_secondary(
-                                query, _pre_c)))
+                        query, _pre_c, _fin_c)
                     # never restore the unpruned body: it
                     # re-ships secondary filler (v164)
                     cached["answer"] = _fin_c
@@ -17976,6 +18231,16 @@ def answer_question(query: str, mode: str = "fast",
                     if len(_final) >= 700:
                         break
                     _final = (_final.rstrip() + " " + _x).strip()
+            # substance floor (v177): a thin honest body
+            # (شرایط نماز enumeration alone, غیبت definition
+            # alone) is supplemented from the library with
+            # topic-bound direct sentences, never by
+            # restoring secondary/other-kafara filler
+            if len(_final) < 650:
+                _thin = _thin_supplement(query, result,
+                                         _final)
+                if _thin is not None:
+                    _final, result["hits"] = _thin
             _final = _final_topic_guard(
                 query, _pre_final, _final)
             if _final == NOT_FOUND:
