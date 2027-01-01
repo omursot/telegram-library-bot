@@ -3926,9 +3926,41 @@ def _secondary_sentence(query: str, s: str) -> bool:
     # جهاد اسدی، ۱ خاطره» headed تواضع از تبار مهر, fresh v162)
     if len(re.findall(r"[0-9۰-۹]+\s+خاطره\s*[؛;]", s or "")) >= 2:
         return True
-    # neighbouring ruling: looking vs shaking hands
+    # vehicle prayer: قضا/میت/آیات/عید chapters do not rule
+    # on praying in a moving plane/train (daily 2027-01-01:
+    # هواپیما/قطار answered قضای یومیه + نماز میت material)
+    if "نماز" in (query or "") and any(
+            w in (query or "") for w in (
+                "هواپیما", "قطار", "وسیله نقلیه", "اتوبوس",
+                "کشتی")) and not (
+            _stoks & {"هواپیما", "قطار", "مرکب", "نقلیه",
+                      "حرکت", "مسافر", "سفر", "قبله",
+                      "استقرار"}) and (
+            _stoks & {"قضا", "قضای", "میت", "میّت", "آیات",
+                      "عید", "جمعه", "جنازه"}):
+        return True
+    # neighbouring ruling: looking vs shaking hands. A
+    # sentence binding لمس (touching) to نامحرم+حرام is the
+    # closest citable principle when no sentence rules on
+    # مصافحه itself («نگاه و لمس کردن اعضایی از بدن زن بر
+    # نامحرم حرام است», local v179) — نگاه alone is the
+    # neighbour, لمس is not.
     if "دست دادن" in (query or "") and "نگاه" in _stoks \
-            and not (_stoks & {"مصافحه", "دست‌دادن"}) \
+            and not (_stoks & {"مصافحه", "دست‌دادن", "لمس"}) \
+            and "دست دادن" not in (s or ""):
+        return True
+    # neighbouring namahram rulings (makeup/hijab/seclusion/
+    # joking) do not rule on shaking hands: «آرایشکردن صورت
+    # … در برابر نامحرم جایز نیست» headed حکم دست دادن
+    # (local v179) while the لمس principle sat in evidence.
+    if "دست دادن" in (query or "") and (
+            _stoks & {"آرایش", "آرایشکردن", "حجاب", "سرمه",
+                      "خلوت", "شوخی", "پوشاندن"}
+            # glyph-split «آرا یشکردن» tokenizes as آرا+یشکردن
+            or any(x in re.sub(r"[\s\u200c]", "", s or "")
+                   for x in ("آرایش", "حجاب", "سرمه",
+                             "خلوت", "شوخی"))) and not (
+            _stoks & {"مصافحه", "لمس"}) \
             and "دست دادن" not in (s or ""):
         return True
     # single contents-list entry («سید طالب صافی، ۱ خاطره»):
@@ -5358,6 +5390,29 @@ def _synonym_expansions(query: str) -> list[str]:
     if "توبه" in (query or ""):
         out += ["توبه پشیمانی ترک گناه بازگشت به خدا",
                 "شرایط پذیرش توبه ندامت"]
+    # vehicle prayer: the ruling sits under مرکب/وسیله نقلیه
+    # wording («نماز در قطار، هواپیما یا هر وسیلۀ نقلیه جایز
+    # است»), not under قضا/میت chapters (daily 2027-01-01)
+    if "نماز" in (query or "") and any(
+            w in (query or "") for w in (
+                "هواپیما", "قطار", "وسیله نقلیه", "ماشین",
+                "اتوبوس", "کشتی", "مرکب")):
+        out = ["نماز در قطار هواپیما وسیله نقلیه جایز است",
+               "نماز بر مرکب رو به قبله ضرورت",
+               "نماز در حال حرکت وسیله نقلیه قبله"] + out
+    # perfumed alcohol: ruling under عطرهای خارجی/الکل اتیلیک
+    # wording, پاک مگر الکل مست‌کننده (daily 2027-01-01
+    # false refusal عطر الکلی)
+    if any(w in (query or "") for w in ("عطر", "ادکلن")):
+        out = ["حکم استفاده عطرهای خارجی الکل پاک نجس",
+               "عطر الکل پاک است مگر مست کننده"] + out
+    if "همزه" in (query or "") and "سوره" in (query or ""):
+        out = ["سوره همزه عیب جو طعنه زن جمع مال حطمه",
+               "ویل لکل همزة لمزة یعنی عیب جو"] + out
+    if "قرض" in (query or "") and any(
+            w in (query or "") for w in ("سود", "بهره")):
+        out = ["قرض با بهره ربا حرام است",
+               "سود در قرض دادن شخصی ربوی حرام"] + out
     if "یونس" in (query or ""):
         out += ["یونس سوار کشتی شد نهنگ او را بلعید قوم خود",
                 "یونس در شکم ماهی تسبیح کرد نجات یافت"]
@@ -14226,6 +14281,15 @@ def full_text_page(ch: Chunk, cursor: int | None = None) -> dict:
     except Exception:
         pass
     start = lo if cursor is None else max(lo, min(int(cursor), hi + 1))
+    if cursor is None and not _question_book(ch) \
+            and ch.chunk_index - lo > 2:
+        # start alignment (daily 2027-01-01: full text of
+        # the first source opened elsewhere in 3/4 cases —
+        # a huge section's beginning, pages before the
+        # cited quote). Open one chunk before the cited
+        # chunk so the displayed passage is on the first
+        # page; pagination still runs complete to hi.
+        start = max(lo, ch.chunk_index - 1)
     end = min(hi, start + _FULLTEXT_PAGE_CHUNKS - 1)
     chunks = get_chunks_range(ch.source_id, start - 1, end) \
         if start > lo else get_chunks_range(ch.source_id, start, end)
@@ -14247,7 +14311,7 @@ def full_text_page(ch: Chunk, cursor: int | None = None) -> dict:
             parts.append(s)
     # first page never opens mid-sentence (watchdog 2026-12-28:
     # full text of some sources still cut/fragment-headed)
-    if start <= lo:
+    if cursor is None:
         while len(parts) > 1 and (_is_fragment_head(parts[0])
                                   or _is_continuation_head(parts[0])) \
                 and not _QA_SECTION_RE.search(parts[0]) \
@@ -14783,7 +14847,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 235  # v178 bounded cache retention across questions (speed)
+_ANSWER_LOGIC_VERSION = 236  # v179 لمس principle not secondary, neighbouring namahram rulings, general conditions vocab
 
 _CACHE_PURGED = [False]
 
@@ -17214,10 +17278,12 @@ def _thin_supplement(query: str, result: dict, final: str):
             return None
         if cond_q:
             specs = [(f"شرایط صحت {prim}", 12),
+                     (f"شرایط {prim}", 12),
                      (f"مقدمات {prim}", 12),
                      (f"ارکان {prim} شرط", 12),
                      (f"طهارت شرط صحت {prim}", 12),
-                     (f"{prim} شرط است صحیح", 12)]
+                     (f"{prim} شرط است صحیح", 12),
+                     (f"{prim} پشیمانی ندامت عزم ترک", 12)]
         else:
             specs = [(f"{prim} حرام است", 12),
                      (f"حکم {prim} حرام", 12),
@@ -17242,12 +17308,21 @@ def _thin_supplement(query: str, result: dict, final: str):
                 if not _is_nav_chunk(ch.text)
                 and not _is_title_toc_chunk(ch)][:72]
         _shape = {"شرط", "شروط", "شرایط", "صحت", "مقدمات",
-                  "مقدمه", "ارکان", "وجوب", "متوقف"}
+                  "مقدمه", "ارکان", "وجوب", "متوقف",
+                  "یعنی", "عبارت"}
+        # conditions vocabulary is topic-general, not only
+        # prayer: توبه conditions are پشیمانی/ندامت/عزم/ترک
+        # گناه (thin 259 chars, local v179) and حج/روزه/طلاق
+        # each carry their own condition nouns.
         _cond_vocab = {"طهارت", "قبله", "ستر", "نیت", "وقت",
                        "لباس", "مکان", "عورت", "اذان",
                        "اقامه", "سجده", "وضو", "غسل",
                        "تیمم", "بلوغ", "عقل", "ایمان",
-                       "سفر", "مسافر", "حیض"}
+                       "سفر", "مسافر", "حیض", "پشیمانی",
+                       "ندامت", "عزم", "ترک", "گناه",
+                       "بازگشت", "استغفار", "استطاعت",
+                       "بلوغ", "قصد", "اختیار", "توانایی",
+                       "سلامت", "مریض", "حیض", "نفاس"}
         _ruling_vocab = {"حرام", "حرمت", "حلال", "جایز",
                          "واجب", "مکروه", "مستحب", "گناه",
                          "توبه", "استغفار", "حلالیت",
@@ -18266,7 +18341,13 @@ def answer_question(query: str, mode: str = "fast",
                                  "صحت", "وجوب", "ارکان",
                                  "مقدمات", "طهارت", "قبله",
                                  "ستر", "نیت", "وقت", "وضو",
-                                 "لباس", "مکان", "عورت"}
+                                 "لباس", "مکان", "عورت",
+                                 # topic-general (توبه thin
+                                 # collapse, local v179)
+                                 "پشیمانی", "ندامت", "عزم",
+                                 "ترک", "گناه", "بازگشت",
+                                 "استغفار", "استطاعت",
+                                 "قصد", "اختیار", "توانایی"}
                 _dropped = [x.strip() for x in
                             split_sentences(_pre_final)
                             if x.strip() and _sent_key(x)
