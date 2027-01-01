@@ -2145,7 +2145,9 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                                "مکروه", "مستحب", "واجب", "مباح"}
         if any(w in query for w in ("فضیلت", "ثواب", "پاداش")):
             _facet_targets |= {"فضیلت", "ثواب", "نیمه"}
-        if "چگونه" in query:
+        if "چگونه" in query and "شب" in query:
+            # v208: شفع/وتر are نماز شب parts, not every
+            # چگونه نماز (آیات facet supplement + rescue)
             _facet_targets |= {"شفع", "وتر", "نافله"}
         # time facet: «چه زمانی پرداخت می‌شود؟» needs the time
         # sentence (عید فطر/هلال), not only amount/recipient
@@ -5935,10 +5937,47 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # headed رجعت چیست, v187): a sentence opening with a
     # subordinate conjunction answers a why that was not
     # asked and reads mid-argument as a head
-    if re.match(r"\s*(زیرا|چون|به این دلیل|از این رو|لذا)\b",
+    if re.match(r"\s*(زیرا|چون|به این دلیل|به همین دلیل|"
+                r"به این خاطر|به همین خاطر|از این رو|"
+                r"از همین رو|لذا)\b",
                 s or "") and not any(
             w in q for w in ("چرا", "دلیل", "علت")):
         sc -= 6.0
+    # v208 specific-case outcome head: «اگر یکی از زوجین
+    # … مرتد شود، عقد فسخ می‌شود» headed شرایط صحت عقد
+    # after the موقت head fell; an اگر-case stating an
+    # outcome is not the conditions list, generally
+    if _COND_Q_WORDS & set(content_tokens(q)) and re.match(
+            r"\s*(و\s+)?اگر\b", s or "") and (
+            toks & {"فسخ", "مرتد", "ارتداد", "باطل"}) and not \
+            _conditions_enumeration(query, s):
+        sc -= 12.0
+    # v208 concession opener («البته تا هنگامی که گوشت خوک
+    # … فروخته شود» headed حکم خوردن گوشت خوک): البته
+    # opens a qualification, not the ruling itself
+    if re.match(r"\s*البته\b", s or "") and any(
+            w in q for w in ("حکم", "خوردن", "شرایط")):
+        sc -= 8.0
+    # v208 neighbouring-act ruling: «کار کردن در محل خرید
+    # و فروش گوشت خوک جایز است» headed حکم خوردن گوشت
+    # خوک; work/selling rulings do not head an eating
+    # question that never asked them, generally
+    if "خوردن" in q and not any(
+            w in q for w in ("کار", "فروش", "خرید", "شغل")) and (
+            toks & {"کار", "فروخته", "فروش", "خرید"}
+            and any(x in (s or "") for x in (
+                "کار کردن", "خرید و فروش", "فروخته شود"))):
+        sc -= 12.0
+    # v208 named-subtype head: a condition of the temporary
+    # marriage («مشخص بودن مدت در عقد ازدواج موقت شرط
+    # است», direct 19) is not the head of the general
+    # marriage-contract conditions question that never named
+    # موقت/دائم; the subtype's own question keeps it direct
+    if toks & {"عقد", "ازدواج", "نکاح"} and (
+            toks & {"موقت", "متعه", "دائم", "دائمی"}) and not (
+            set(content_tokens(q))
+            & {"موقت", "متعه", "دائم", "دائمی"}):
+        sc -= 14.0
     # attributed-opinion sentence is not a definition head
     # («محسن امین: رجعت از نظر او چیزی نیست که اعتقاد به آن
     # واجب باشد» headed رجعت چیست locally, v187, while
@@ -6085,11 +6124,22 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         # «آن زمان… بیت المقدس بود» (22) and «قبلۀ اهل
         # عراق بین جنوب و غرب…» (tied 19), local v202
         if _location_identity_sentence(q, s):
-            sc += 12.0
+            sc += 22.0
         if _historical_location_narrative(q, s):
             sc -= 16.0
         if _region_scoped_location(q, s):
             sc -= 6.0
+        # v208 symbolic-direction sentence («این قبله به
+        # علامتی اشاره دارد که به وضوح اشاره به مشرق
+        # می‌کند», direct 26) interprets a symbol; it does
+        # not state where the asked place is, however many
+        # anchors it carries
+        if toks & {"اشاره", "علامت", "نماد", "سمبل"} and (
+                toks & {"مشرق", "مغرب", "شرق", "غرب",
+                        "شمال", "جنوب"}) and not any(
+                w in q for w in ("اشاره", "علامت", "نماد",
+                                 "نشانه", "سمبل")):
+            sc -= 16.0
     # enumeration / opinion-survey fragment opening is
     # mid-list furniture, not a head, unless the question
     # asks for the enumeration or the opinions themselves
@@ -7775,8 +7825,15 @@ def _synonym_expansions(query: str) -> list[str]:
                if t not in ("نماز",) and t not in _QUESTION_WORDS
                and _token_df(t) > 0][:1]
         _np = "نماز " + (_nt[0] if _nt else "")
-        out = [f"{_np} رکعت شفع وتر", f"{_np} چگونه خوانده می‌شود",
-               "صلاة الليل الشفع الوتر"] + out
+        # v208: شفع/وتر/صلاة الليل expansions only for
+        # نماز شب; other prayers get their own method words
+        if "شب" in (query or ""):
+            out = [f"{_np} رکعت شفع وتر",
+                   f"{_np} چگونه خوانده می‌شود",
+                   "صلاة الليل الشفع الوتر"] + out
+        else:
+            out = [f"{_np} چگونه خوانده می‌شود",
+                   f"چگونگی {_np} دو رکعت روش"] + out
         if "شب" in (query or ""):
             out = ["نماز شب یازده رکعت شفع وتر",
                    "هشت رکعت نافله دو رکعت شفع یک رکعت وتر"] + out
@@ -17370,7 +17427,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 269  # v207: fresh body cleanup (lecture meta, questioner voice, historical food, method nafila edge, chapter furniture)
+_ANSWER_LOGIC_VERSION = 270  # v208: qibla identity/symbolic heads, marriage subtype head, causal openers
 
 _CACHE_PURGED = [False]
 
@@ -18429,7 +18486,7 @@ def _substance_score(query: str, result: dict,
                                    "۱۱ رکعت",
                                    "هشت رکعت نافله")):
             failures.append("method_missing")
-        if ({"شفع", "وتر"} <= _ev_union or
+        if "شب" in _q and ({"شفع", "وتر"} <= _ev_union or
                 {"الشفع", "الوتر"} <= _ev_union) and not (
                 ("شفع" in ans or "الشفع" in ans) and
                 ("وتر" in ans or "الوتر" in ans)):
@@ -20895,7 +20952,8 @@ def _missing_facet_terms(query: str, fail: list,
         if _rare_q and _rare_q not in terms:
             terms.append(_rare_q)
     ans_toks = set(content_tokens(answer or ""))
-    if "method_missing" in fail and "نماز" in (query or ""):
+    if "method_missing" in fail and "نماز" in (query or "") \
+            and "شب" in (query or ""):
         terms += [t for t in ("شفع", "وتر", "یازده")
                   if t not in ans_toks
                   and ("ال" + t) not in ans_toks]
