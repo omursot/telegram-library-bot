@@ -4291,6 +4291,23 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
             or "اولویت دارد" in (s or "")
             or "موالات در قرائت" in (s or "")):
         return True
+    # v214 bibliographic title+subtitle («التفسیر والمفسرون
+    # (بحث تفصيلي عن نشأة التفسیر وتطوره…» facet supplement
+    # candidate for عصر): book title shape, no meaning/ruling
+    # predicate, is never body/supplement
+    if re.search(r"\((?:بحث|دراسة|دراسه|تحقیق|تحقيق)\s",
+                 s or "") and not any(x in (s or "") for x in (
+            "یعنی", "مراد", "جایز", "حرام است", "حلال است")):
+        return True
+    # v214 method virtue exhortation («بر تو باد… نماز غفیله و
+    # نماز شب… ثواب آن بسیار بزرگ است»): virtue, not method
+    if _method_intent(query) and not any(
+            w in (query or "") for w in ("فضیلت", "ثواب")) and (
+            "بر تو باد" in (s or "")
+            or ("ثواب" in (s or "") and "رکعت" not in (s or "")
+                and any(x in (s or "") for x in (
+                    "ترک نکن", "بزرگ و عظیم")))):
+        return True
     # v213 definition body drift («قبله مسلمانان کجاست» body:
     # یهود/بیت‌المقدس/مشرق/شروط نماز خوف/ذبح رو به قبله):
     # historical/other-act material under a present identity
@@ -17754,7 +17771,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 277  # v213: conditions attendance/sermon/form-detail/scattered-ordinal, fragment-conditional, narrative/other-prayer body
+_ANSWER_LOGIC_VERSION = 278  # v214: bibliographic supplement, method virtue
 
 _CACHE_PURGED = [False]
 
