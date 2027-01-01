@@ -3585,7 +3585,14 @@ def _identity_referent_named(query: str, s: str) -> bool:
                 if x in ("و", "پرچم", "صفات", "امر", "حکم",
                          "خدای", "کلمه", "علت", "خروج",
                          "شکست", "نام", "اسم", "اصحاب",
-                         "یاران", "پیروان", "انصار", "اهل"):
+                         "یاران", "پیروان", "انصار", "اهل",
+                         # v224 possessive/common-noun subject
+                         # («دشمن اصلی حضرت… دجال و نیروهای
+                         # دجال هستند» referent=True, headed
+                         # دجال کیست over امریکا equation)
+                         "نیروهای", "نیروهاي", "دشمن", "اصلی",
+                         "طبق", "احادیث", "جبهه", "لشکر") \
+                        or x.endswith(("های", "هاي")):
                     break
                 if len(x) >= 3 and _token_df(x) <= 20000 \
                         and not _is_verbish(x):
@@ -3675,6 +3682,20 @@ def _identity_description(query: str, s: str) -> bool:
         j += 1
     rest = toks[j:]
     if not rest:
+        return False
+    # v224 temporal-event predicate is not identity:
+    # «سفيانی در ماه رجب خواهد بود» matched description
+    # (subject + بود) and would head سفیانی کیست with a
+    # timing report; a lineage/sign predicate in the same
+    # sentence («از وادی یابس خواهد بود و او از فرزندان
+    # عتبة… است») still counts
+    if any(x in ("ماه", "سال", "رجب", "شعبان", "رمضان",
+                 "محرم", "صفر", "آخرالزمان")
+           for x in rest[:6]) and any(
+            x in ("خواهد", "خواهند") for x in rest[:8]) \
+            and not any(x in ("فرزندان", "نشانه", "علامت",
+                              "علائم", "نماد", "حجتی",
+                              "مردی") for x in rest):
         return False
     # nominal predicate immediately after the topic
     if rest[0] in ("نماد", "نشانه", "علامت", "دشمن", "شخصیت",
@@ -18456,7 +18477,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 291  # v222 enumeration block, surah supplement, whois filler (was 289 v221)  # v221: referent identity, ritual-use secondary, facet recall خمس/اخلاص
+_ANSWER_LOGIC_VERSION = 292  # v224 whois identity zero-bound floor, description-shape supplement specs, whois head repair (was 291 v223)
 
 _CACHE_PURGED = [False]
 
@@ -19211,19 +19232,21 @@ def _substance_score(query: str, result: dict,
     # identity completeness: a who-is answer must bind a
     # name when its evidence does
     if _WHOIS_RE.search(query or ""):
-        if any(_identity_named(query, s) for s in ev_sents) \
+        if not any(_identity_referent_named(query, s)
+                   or _identity_description(query, s)
+                   for s in _ans_sents):
+            # v224 zero-bound floor, not evidence-gated
+            # (v216 conditions precedent): سفیانی pool held
+            # no description sentence at all, so the
+            # evidence-gated check stayed silent and an
+            # event-narrative body passed with no identity
+            # sentence; a who-is answer carrying neither a
+            # referent equation nor a description has not
+            # answered, whatever the pool held
+            failures.append("identity_missing")
+        elif any(_identity_named(query, s) for s in ev_sents) \
                 and not any(_identity_named(query, s)
                             for s in _ans_sents):
-            failures.append("identity_missing")
-        elif any(_identity_referent_named(query, s)
-                 or _identity_description(query, s)
-                 for s in ev_sents) and not any(
-                _identity_referent_named(query, s)
-                or _identity_description(query, s)
-                for s in _ans_sents):
-            # v223 bare-named false positives («امر سفیانی…
-            # حتمی است») satisfied identity completeness
-            # while no description/referent stood in answer
             failures.append("identity_missing")
     # quantity completeness: evidence states an amount, the
     # answer must state one too (زکات صاع, 2026-12-20)
@@ -21586,8 +21609,20 @@ def _thin_supplement(query: str, result: dict, final: str,
             if _bw >= 1.0:
                 _prim_forms |= _anchor_forms(_bt)
         if whois_q and not cond_q and not ruling_q:
+            # v224 description-shape specs: equation
+            # expansions retrieved zero description sentences
+            # for سفیانی/یمانی (measured pool marks=0); the
+            # clean identity sits under sign/lineage wording
+            # («یمانی موعود یکی از علائم حتمی…», «سفیانی…
+            # از فرزندان عتبة…») — general figure shapes,
+            # candidate gate still requires named/description
             specs = [(e, 12) for e in
-                     _synonym_expansions(query)[:3]]
+                     _synonym_expansions(query)[:4]]
+            specs += [(f"{prim} علائم حتمی ظهور", 12),
+                      (f"{prim} نشانه حتمی ظهور", 12),
+                      (f"{prim} از فرزندان", 12),
+                      (f"نسب {prim} فرزند", 12),
+                      (f"{prim} حجتی است زمینه‌ساز", 12)]
         elif interp_q and not cond_q and not ruling_q:
             # tafsir thin body (کوثر pruned to the نهر sentence
             # alone): search the meaning phrasings themselves;
@@ -21883,6 +21918,19 @@ def _thin_supplement(query: str, result: dict, final: str,
                     r"^\s*\[[0-9۰-۹٠-٩]+\]\s*[-–—]\s*",
                     "", s).strip()
                 s = re.sub(r"^\s*[-–—*•]+\s*", "", s)
+                # v224 author-meta frame strip (یمانی thin
+                # supplement headed with «اکنون به همین
+                # مقدار بسنده می‌کنیم که یکی از این پنج
+                # علامت ظهور، یمانی است…»): frame is meta,
+                # tail carries identity — same strip prune
+                # applies, supplement never did
+                _fm_s = re.match(
+                    r"\s*[^:：]{0,160}?(?:بسنده می‌کنیم"
+                    r"|بسنده میکنیم|نگاهی گذرا|می‌پردازیم"
+                    r"|میپردازیم)[^:：]{0,80}?(?:[:：]|که)\s*",
+                    s)
+                if _fm_s and len(s[_fm_s.end():]) >= 40:
+                    s = s[_fm_s.end():].strip()
                 # v188 script-variant normalization: the only
                 # فاطمه/خیر کثیر sentence (varesin article)
                 # carries Arabic-script variants (هاى/بهشتى/
@@ -22214,6 +22262,13 @@ def _thin_supplement(query: str, result: dict, final: str,
                     # ruling sentences in a kafara supplement
                     # (it was 5th, past the 4-sentence cap)
                     rank += 18
+                if whois_q and not cond_q and not ruling_q:
+                    # v224 identity tier outranks bare-named
+                    # mention in supplement ranking too
+                    if _identity_referent_named(query, s):
+                        rank += 8
+                    elif _identity_description(query, s):
+                        rank += 6
                 cands.append((rank, s, ch, toks, score))
         if not cands:
             return None
@@ -22234,7 +22289,34 @@ def _thin_supplement(query: str, result: dict, final: str,
             _head_sc_h = _direct_head_score(
                 query, _pieces_h[0]) if _pieces_h else -99
             _best_h = max(cands, key=lambda x: x[4])
-            if _best_h[4] < 12 or _best_h[4] < _head_sc_h + 3:
+            if _WHOIS_RE.search(query or "") and not \
+                    _whois_head_identity(query, final):
+                # bare-named mention (direct 12) must not
+                # outrank the description sentence (11)
+                _id_cands = [
+                    x for x in cands
+                    if _identity_referent_named(query, x[1])
+                    or _identity_description(query, x[1])]
+                if _id_cands:
+                    _best_h = max(_id_cands,
+                                  key=lambda x: (x[0], x[4]))
+            # v224 who-is identity candidate vs narrative
+            # head: description direct 11 (سفیانی نشانه)
+            # never cleared the 12/head+3 bar against a
+            # saturated narrative head (12); identity shape
+            # is the directness here
+            _whois_id_h = (
+                _WHOIS_RE.search(query or "")
+                and (_identity_referent_named(
+                    query, _best_h[1])
+                    or _identity_description(
+                        query, _best_h[1]))
+                and not _whois_head_identity(query, final))
+            if _whois_id_h:
+                if _best_h[4] < 8:
+                    return None
+            elif _best_h[4] < 12 \
+                    or _best_h[4] < _head_sc_h + 3:
                 return None
             cands = [_best_h]
         hits = list(result.get("hits") or [])
@@ -22795,6 +22877,27 @@ def _final_head_direct(query: str, final: str,
         return False
 
 
+def _whois_head_identity(query: str, final: str) -> bool:
+    """v224: a who-is answer opens with an identity
+    sentence (referent equation or description), not event
+    narrative whose saturated direct score (12) passed the
+    strong-head bar (سفیانی headed with بیت‌المقدس defeat,
+    یمانی with «این به معنی آن است که…»)."""
+    try:
+        if not _WHOIS_RE.search(query or ""):
+            return True
+        _pm = re.match(r"\s*بر اساس منابع\s*[:：]\s*",
+                       final or "")
+        _body = final[_pm.end():] if _pm else (final or "")
+        _pieces = [x.strip() for x in split_sentences(_body)
+                   if x.strip()]
+        return bool(_pieces) and (
+            _identity_referent_named(query, _pieces[0])
+            or _identity_description(query, _pieces[0]))
+    except Exception:
+        return True
+
+
 def _final_topic_guard(query: str, pre_final: str,
                        final: str) -> str:
     """Reader-view topic guard (v170): prune/head/clean can
@@ -23152,9 +23255,11 @@ def answer_question(query: str, mode: str = "fast",
                     # repair as fresh (نماز شب cached with
                     # the روایت/اذان head, composition
                     # sentence outside the body)
-                    if _method_intent(query) and not \
+                    if (_method_intent(query) and not
                             _final_head_direct(
-                                query, _fin_c, strong=True):
+                                query, _fin_c, strong=True)) \
+                            or not _whois_head_identity(
+                                query, _fin_c):
                         _head_c = _thin_supplement(
                             query, cached, _fin_c,
                             head_only=True)
@@ -23867,9 +23972,18 @@ def answer_question(query: str, mode: str = "fast",
             if _final != NOT_FOUND and (
                     "head_missing" in (
                         result.get("_substance_fail") or [])
-                    or _method_intent(query)) \
-                    and not _final_head_direct(
-                        query, _final, strong=True):
+                    or "identity_missing" in (
+                        result.get("_substance_fail") or [])
+                    or _method_intent(query)
+                    # v224 who-is narrative head at saturated
+                    # direct 12 passed strong bar and substance
+                    # fail was cleared by facet adoption
+                    # (سفیانی); identity head shape decides
+                    or not _whois_head_identity(query, _final)) \
+                    and not (_final_head_direct(
+                        query, _final, strong=True)
+                        and _whois_head_identity(
+                            query, _final)):
                 _head_supp = _thin_supplement(
                     query, result, _final, head_only=True)
                 if _head_supp is not None:
