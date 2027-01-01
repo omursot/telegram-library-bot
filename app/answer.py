@@ -3406,7 +3406,7 @@ def _conditions_enumeration(query: str, s: str) -> bool:
     # (شرایع ج۱ ص۸۳) — no شرط token, numeral binds مقدمات
     if toks & {"مقدمات", "مقدمه"} and re.search(
             r"(?:یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|"
-            r"[0-9۰-۹]+)\s*(?:مورد|مقدمه)", s or ""):
+            r"[0-9۰-۹]+)\s*(?:مورد|مقدمه|تاست|تا است|است)", s or ""):
         forms = _topic_forms_of(query, drop=_COND_Q_WORDS)
         if toks & forms or any(f in (s or "") for f in forms
                                if len(f) >= 3):
@@ -3495,6 +3495,19 @@ def _other_kafara_sentence(query: str, s: str) -> bool:
                "کند", "شود", "است"})
         if _present0 and _topic0 and not (_topic0 & toks) \
                 and not any(t in (s or "") for t in _topic0):
+            return True
+        # any کفاره sentence not naming the asked topic is
+        # another kafara when the topic is no known subtype:
+        # «کفارۀ مردی که کنیزش را…/پیراهنش را در سوگ…» and
+        # «در مدت انتظار… کفاره بپردازد» carry no subtype
+        # token yet filled the غیبت body (local v173). The
+        # asked medium (استغفار/حلالیت/توبه) and a general
+        # definition of کفاره itself stand.
+        if _topic0 and not (_topic0 & toks) \
+                and not any(t in (s or "") for t in _topic0) \
+                and any(x in (s or "") for x in ("کفار", "كفار")) \
+                and not (toks & {"استغفار", "حلالیت", "توبه",
+                                 "یعنی", "مراد"}):
             return True
         # sixty-poor / free-a-slave / two-months shape is the
         # روزه/ظهار expiation even when روزه is glyph-split
@@ -3754,7 +3767,7 @@ def _secondary_sentence(query: str, s: str) -> bool:
     # جعفر طیار, fresh v162)
     _prayers = {"شب", "جمعه", "جعفر", "میت", "آیات", "غفیله",
                 "شکر", "زیارت", "صبح", "ظهر", "عصر", "مغرب",
-                "عشا", "قضا", "مسافر", "نافله"}
+                "عشا", "قضا", "مسافر", "نافله", "جماعت"}
     # only a NAMED prayer counts: «شرایط صحت نماز چیست» made
     # چیست the asked prayer and every نماز sentence secondary
     # (v166 local: good conditions sentence pruned to NOT_FOUND)
@@ -3844,8 +3857,8 @@ def _secondary_sentence(query: str, s: str) -> bool:
     # other topic's conditions («شرایط صحت روزه برقرار باشد»
     # headed شرایط صحت نماز, v164): شرایط صحت/وجوب + a topic
     # noun absent from the question
-    _cond_m = re.search(r"شرایط\s+(?:صحت|وجوب)\s+([\u0600-\u06FF]+)",
-                        s or "")
+    _cond_m = re.search(r"(?:شرایط\s+(?:صحت|وجوب)|صحت|وجوب)"
+                        r"\s+([\u0600-\u06FF]+)", s or "")
     if _cond_m and _cond_m.group(1) not in _qtoks_s \
             and "شرایط" in (query or ""):
         return True
@@ -3964,11 +3977,27 @@ def _secondary_sentence(query: str, s: str) -> bool:
         _prim_s = _primary_topic_anchor(query)
         _other_cond = {"نذر", "حج", "طلاق", "زکات", "خمس",
                        "اعتکاف", "احرام", "عمره", "ذبح",
-                       "قربانی", "نیابت"}
+                       "قربانی", "نیابت", "متعه", "روزه"}
         if ((_other_cond & _stoks)
                 - set(content_tokens(query or ""))) and not (
                 _prim_s and _prim_s in (s or "")):
             return True
+    # fragment conditions line («از دیگر شروط صحت نماز است»)
+    # states no condition; جماعت/نافله rulings with no
+    # conditions vocabulary are not the enumeration
+    # (شرایط صحت نماز head/body, local v173)
+    if "شرایط" in (query or "") and re.match(
+            r"\s*(از دیگر|از جمله)\s+(شروط|شرایط)\b", s or "") \
+            and not (_stoks & {"طهارت", "قبله", "ستر", "نیت",
+                               "وقت", "وضو", "لباس", "مکان"}):
+        return True
+    if "شرایط" in (query or "") and "نماز" in (query or "") \
+            and (_stoks & {"جماعت", "نافله", "نافله‌ها"}) \
+            and "جماعت" not in (query or "") and not (
+            _stoks & {"طهارت", "قبله", "ستر", "نیت", "شروط",
+                      "ارکان", "مقدمات", "وقت", "وضو", "لباس",
+                      "مکان", "عورت"}):
+        return True
     # نماز عید تکبیر material in generic شرایط صحت نماز
     # («نه تکبیر… پنج تکبیر در رکعت اول… نماز عید» headed
     # it live v170)
@@ -4082,7 +4111,7 @@ def _direct_head_score(query: str, s: str) -> float:
     if _hit is not None:
         return _hit
     out = _direct_head_score_raw(query, s)
-    if len(_DIRECT_CACHE) > 8192:
+    if len(_DIRECT_CACHE) > 2048:
         _DIRECT_CACHE.clear()
     _DIRECT_CACHE[_ck] = out
     return out
@@ -4406,7 +4435,7 @@ def _sentence_qualifies(query: str, s: str) -> bool:
     if hit is not None:
         return hit
     out = _sentence_qualifies_raw(query, s)
-    if len(_QUALIFIES_CACHE) > 8192:
+    if len(_QUALIFIES_CACHE) > 2048:
         _QUALIFIES_CACHE.clear()
     _QUALIFIES_CACHE[key] = out
     return out
@@ -5271,7 +5300,8 @@ def _synonym_expansions(query: str) -> list[str]:
                         f"مبطلات {_t}", f"شرایط صحت {_t}",
                         f"{_t} صحیح است", f"شروط {_t}"]
         if "نماز" in (query or "") and "شرایط" in (query or ""):
-            out = ["مقدمات نماز هفت مورد وقت قبله لباس مکان",
+            out = ["مقدمات نماز هفت مورد",
+                   "مقدمات نماز هفت مورد وقت قبله لباس مکان",
                    "شرایط صحت نماز طهارت قبله ستر وقت نیت",
                    "شروط نماز طهارت رو به قبله بودن"] + out
         if "وضو" in (query or ""):
@@ -14428,7 +14458,7 @@ def _release_memory() -> None:
                   "_EVIDENCE_QUOTE_CACHE", "_DF_CACHE",
                   "_PHRASE_DF_CACHE", "_PHRASE_UPTO_CACHE",
                   "_PHRASE_NORM_CACHE", "_DISPLAYABLE_CACHE",
-                  "_QUALIFIES_CACHE"):
+                  "_QUALIFIES_CACHE", "_DIRECT_CACHE"):
         _c = globals().get(_name)
         if isinstance(_c, dict):
             _c.clear()
@@ -14577,7 +14607,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 230  # v172 quoted-verse rare exclusion, definitional copula, surah-meaning intent, syn normalize, other-kafara amount, generic نماز conditions
+_ANSWER_LOGIC_VERSION = 231  # v172 quoted-verse rare exclusion, definitional copula, surah-meaning intent, syn normalize, other-kafara amount, generic نماز conditions
 
 _CACHE_PURGED = [False]
 
@@ -17175,6 +17205,17 @@ def _missing_facet_terms(query: str, fail: list,
         _rare_t = _rarest_anchor(query)
         if _rare_t and _rare_t not in terms:
             terms.append(_rare_t)
+    if ("conditions_missing" in fail
+            or "enumeration_missing" in fail
+            or "head_missing" in fail) \
+            and "شرایط" in (query or "") \
+            and "نماز" in (query or ""):
+        # clean enumeration is مقدمات نماز هفت مورد (شرایع
+        # ج۱ ص۸۳); supplement scan must search those terms
+        # first, not generic شرایط synonyms (local v173:
+        # مقدمات sentence never retrieved/headed)
+        terms = [t for t in ("مقدمات", "طهارت", "قبله",
+                             "شروط") if t not in terms] + terms
     if "conditions_missing" in fail or \
             "enumeration_missing" in fail:
         for _a in _anchor_tokens(query):
