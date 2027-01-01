@@ -5369,6 +5369,12 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # Q&A fragment whose question was cut, not a head
     if re.match(r"\s*(خیر|بله|نه)(\s|\[|$)", _s):
         sc -= 6.0
+    # Q&A-index fragment opening («پاسخ سؤال ۵- اگر برای تقیه
+    # باشد کفایت می‌کند…» headed معنای تقیه, v194) is book
+    # furniture, never the direct head
+    if re.match(r"\s*(پاسخ\s+)?(سؤال|سوال|پرسش)\s*"
+                r"[0-9۰-۹]+\s*[-–—:]", _s):
+        sc -= 14.0
     # surah-tafsir binding (v191): the sentence naming
     # «سوره X» with tafsir/meaning vocabulary is the head;
     # X only in a homonym collocation (نماز عصر, عصر حاضر)
@@ -5673,6 +5679,97 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                 toks & {"پشیمانی", "ندامت", "عزم", "ترک",
                         "گناه", "استغفار"}):
             sc -= 10.0  # «با شرایط پذیرش» states no condition
+    # v194 dependent-fragment head («همان‌طور که عمل به تقیه
+    # در سایر موارد… هلاکت» headed معنای تقیه, definition
+    # second): a sentence opening by referring back to an
+    # unstated main clause / other cases is mid-argument
+    if re.match(r"\s*(همان‌طور که|همانطور که|همان‌گونه که|"
+                r"همان گونه که|در سایر موارد|در این صورت|"
+                r"در آن صورت)\b", _s) and not (
+            toks & {"یعنی", "مراد", "مقصود"}):
+        sc -= 12.0
+    # «بلکه وی باید با اخلاص…» / «یعنی اگر بخواهد می‌تواند
+    # تقیه کند» headed اخلاص/تقیه locally v194: بلکه/یعنی
+    # openings continue an unstated previous clause; یعنی
+    # only heads when it defines the topic itself
+    if re.match(r"\s*بلکه\b", _s):
+        sc -= 12.0
+    if re.match(r"\s*یعنی\b", _s) and not (
+            has_rare and re.match(
+                r"\s*یعنی\s+[^.؛]{0,40}(عبارت|به معنی)",
+                _s)):
+        sc -= 12.0
+    # v194 conditions specific-case head: an ordinal case
+    # binding the topic to one particular act (نذر حج /
+    # نذر اعتکاف) states that case's ruling, not the general
+    # conditions asked; a general شرط/منعقد statement without
+    # a neighbouring act is the closer head
+    if _COND_Q_WORDS & set(content_tokens(q)):
+        _case_acts = {"حج", "اعتکاف", "عمره", "قربانی",
+                      "زیارت", "صدقه", "روزه"} - set(
+                          content_tokens(q))
+        if re.match(r"\s*(و\s+)?(اول|دوم|سوم|چهارم|پنجم|"
+                    r"ششم|هفتم|هشتم)\s*[:：]", _s) and (
+                toks & _case_acts) and not (
+                _conditions_enumeration(query, s)):
+            sc -= 10.0
+        elif (toks & _case_acts) and (
+                toks & {"شرط", "شرایط", "منعقد", "صحیح",
+                        "باطل"}) and re.match(
+                r"\s*(اگر|وقتی|هرگاه)\b", _s):
+            sc -= 6.0
+    # v194 surah-tafsir concept/verse/writing shapes: a
+    # concept definition naming neither surah nor verse
+    # («اخلاص حقیقی یعنی چشم‌پوشیدن…» headed تفسیر سوره
+    # اخلاص) and a writing ritual (کاغذ/گلاب/زعفران بنویس
+    # headed فلق) are not the tafsir; verse-content and
+    # protection-purpose sentences are
+    _sm_v = re.search(r"سوره\s+([\u0600-\u06FF]+)", q)
+    if _sm_v and _interpretation_intent(q):
+        _sn_v = _sm_v.group(1)
+        _verse_v = bool(toks & {
+            "صمد", "الصمد", "اعوذ", "أعوذ", "احد", "أحد",
+            "یلد", "یولد", "کفوا", "کفواً", "وسواس",
+            "خناس", "نفاثات", "حاسد", "غاسق", "وقب"}) or any(
+                x in _s for x in ("قل هو", "رب الفلق",
+                                  "رب الناس", "شر حسد",
+                                  "شر حاسد"))
+        if _verse_v and not _arabic_dominant(_s):
+            sc += 16.0
+        if not re.search(r"سوره[\s\u200cی]*"
+                         + re.escape(_sn_v), _s) \
+                and not _verse_v and (
+                toks & {"یعنی", "مراد", "حقیقی", "مقصود"}):
+            # definition/meaning bonuses stack to ~25 on
+            # concept sentences; decisive demotion (v194)
+            sc -= 30.0
+        if toks & {"محافظت", "پناه", "دفع", "حفظ"} and (
+                "معوذتین" in _s or re.search(
+                    r"سوره[\s\u200cی]*" + re.escape(_sn_v),
+                    _s)):
+            sc += 8.0
+        if any(x in _s for x in ("کاغذ", "گلاب", "زعفران")) \
+                and ("بنویس" in _s or "نوشتن" in _s):
+            sc -= 30.0  # decisive: سوره/معوذتین bonuses stack
+        # criticism / medical-exam sentences naming the
+        # surah («مردم… معوذتین می‌خوانند و برای امور دنیوی
+        # که ارزشی ندارد به قبور تقرب می‌جویند», «سبب روحی:
+        # معاینه: شروع کن به خواندن سوره فلق») are not tafsir
+        if any(x in _s for x in ("تقرب می‌جویند",
+                                 "ارزشی ندارد",
+                                 "سبب روحی", "معاینه")):
+            sc -= 28.0
+    # v194 food-property head: for حکم خوردن X a sentence
+    # binding X to دارو/بیماری/خواص/ضرر is closer than a
+    # memory anecdote (بادمجان داروست/بیماری است vs به یاد
+    # دارم… آوردند); anecdote penalty deepens under حکم
+    if any(w in q for w in ("حکم", "خوردن")) and has_rare:
+        if toks & {"دارو", "بیماری", "خواص", "فایده",
+                   "ضرر", "مفید", "شفا"}:
+            sc += 8.0
+        if any(x in _s for x in ("به یاد دارم", "یادم هست",
+                                 "یک بار برای ما")):
+            sc -= 8.0
     # identity-recognition head (v182): the sentence naming
     # the asked figure's recognition signs (قانون معرفت
     # حجت، وصیت/پرچم یمانی) is the direct head; generic
@@ -6489,7 +6586,8 @@ _SYNONYMS = {
     "ستاره": ["آل محمد", "مهدی اول"],
     "حسین": ["سیدالشهدا", "امام حسین"],
     "خضر": ["کهف", "الکهف"],
-    "اخلاص": ["توحید", "الصمد", "صمد"],
+    "اخلاص": ["توحید", "الصمد", "صمد", "سوره توحید",
+              "قل هو الله احد"],
     # نماز آیات triggers: the ruling's conditions are stated
     # per trigger (کسوف/خسوف/زلزله) — synonym coverage keeps
     # the زلزله condition from dropping out of the answer
@@ -6514,7 +6612,7 @@ _SYNONYMS = {
     # الناس is the everyday word مردم (df 22169), so the
     # ال-form expansion is pure noise for ناس (v123)
     "ناس": ["معوذتین", "اعوذ", "وسواس"],
-    "فلق": ["معوذتین", "اعوذ"],
+    "فلق": ["معوذتین", "اعوذ", "دفع حسد", "محافظت"],
     "پناه": ["معوذتین", "اعوذ"],
     # v193 source vocabulary: conditions of قضاوت are stated
     # as صفات قاضی, daughter's share as میراث/بنت
@@ -16318,7 +16416,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 250  # v193: binding anchors (specific noun coverage in head/body/evidence/supplement, incidental mention, surah concept/recitation, معوذتین guard)
+_ANSWER_LOGIC_VERSION = 251  # v194: dependent-fragment/specific-case/surah-concept+verse+writing/food-property heads, rescue pool 22x12 + spec dedupe
 
 _CACHE_PURGED = [False]
 
@@ -17893,6 +17991,10 @@ def _wide_rescue(query: str, result: dict):
         for _i in range(len(_atoks)):
             for _j in range(_i + 1, len(_atoks)):
                 specs.append((f"{_atoks[_i]} {_atoks[_j]}", 16))
+        # v194 rescue speed: identical phrasings (synonym =
+        # anchor pair = conditions spec) re-searched the same
+        # pool; dedupe before the semantic scan
+        specs = list(dict.fromkeys(specs))
         pool: list[tuple[Chunk, float]] = []
         _seen: set = set()
         with _RETRIEVAL_SEM:
@@ -17921,14 +18023,17 @@ def _wide_rescue(query: str, result: dict):
             for _a in anchors:
                 for _t in _SYNONYMS.get(_a, []):
                     _protect |= set(_t.split())
-        pool = _diversify(pool, limit=28, per_source=3,
+        # v194: 28-chunk pool x 14 sentences made rescue
+        # extract 20-28s locally (قسم/نصر); 22x12 keeps the
+        # protected facet chunks, cuts sentence scoring ~35%
+        pool = _diversify(pool, limit=22, per_source=3,
                           protect_terms=_protect)
         pool = _scope_filter(query, pool)
         pool = _order_by_priority(pool)
         if not pool:
             return None
         text, used = _extractive_answer(
-            query, pool, max_sentences=14, judged=True)
+            query, pool, max_sentences=12, judged=True)
         if not used:
             return None
         used_ids = {ch.id for ch, _ in used}
@@ -19567,10 +19672,15 @@ def _head_direct_first(query: str, ans: str) -> str:
                      and _score(pieces[best]) >= 0)
         if not _sem_veto and not _broken(pieces[0]) \
                 and _score(pieces[0]) >= 2 \
+                and _direct_head_score(query, pieces[0]) >= 0 \
                 and _score2(best) <= _score2(0) + 1:
             return ans
-        if _score2(best) < 3 and not _broken(pieces[0]):
+        if _score2(best) < 3 and not _broken(pieces[0]) \
+                and _direct_head_score(query, pieces[0]) >= 0:
             return ans
+        # v194: when every piece scores low (فلق: بنویس /
+        # سبب روحی / تقرب) a negative-direct head still
+        # yields to the least-bad piece instead of staying
         head = pieces.pop(best)
         if _broken(pieces[0]):
             pieces.pop(0)  # drop the garbled splice entirely
