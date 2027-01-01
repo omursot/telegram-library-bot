@@ -1518,7 +1518,7 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                 # v187): the chunk's raw display sentences are
                 # candidates too, same gates apply
                 _ms_q += [s for s, _g in
-                          _display_sentences(_ch_q.text)]
+                          _display_sentences_cached(_ch_q.text)]
             except Exception:
                 continue
             for _s_q in _ms_q:
@@ -2866,7 +2866,7 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
             # when the displayed passage window dropped it
             _passage_keys[_j] += [
                 _sent_key(p) for p, _g in
-                _display_sentences(hits[_j][0].text)]
+                _display_sentences_cached(hits[_j][0].text)]
             _passage_toks[_j] |= set(
                 content_tokens(hits[_j][0].text))
         if _sk and any(_sent_match(_pk, _sk) or _sk in _pk
@@ -4032,12 +4032,95 @@ def _generic_zuhur_sign_sentence(query: str, s: str,
 
 
 
+def _definition_intent(query: str) -> bool:
+    """«X یعنی چه / معنای X / مراد از X / X چیست» (no ruling
+    facet): the answer must state what X is, in a positive
+    definitional sentence bound to X itself."""
+    q = query or ""
+    if any(w in q for w in ("یعنی چه", "یعنی چی", "معنای",
+                            "معنی", "مراد از", "تعریف")):
+        return True
+    return "چیست" in q and not any(
+        w in q for w in ("حکم", "شرایط", "کفاره", "چقدر"))
+
+
+def _positive_definition_sentence(query: str, s: str) -> bool:
+    """A sentence positively defining/affirming the asked
+    topic («شفاعت یعنی…», «مراد از رجعت…», «شفاعت در روز
+    قیامت ثابت شده است… اجماع دارند رسول خدا شفاعت‌کننده
+    است», «وجودداشتن شفاعت را به اذن خداوند ثابت می‌کند»,
+    «توسل… واسطه‌نمودن آن بزرگوار»): definitional shape
+    bound to a topic form, not a bare یعنی glossing some
+    other noun («اولیایشان یعنی دشمنان خدا» in the
+    commentator sentence that headed شفاعت یعنی چه)."""
+    t = re.sub(r"\[[0-9۰-۹٠-٩]+\]", " ", s or "")
+    forms = [f for f in _topic_forms_of(query) if len(f) >= 3]
+    if not forms:
+        return False
+    for f in forms:
+        if re.search(re.escape(f) + r"[^.؛؟]{0,28}?"
+                     r"(یعنی|عبارت است از|عبارتست از|"
+                     r"به معنای|به معنی|مراد|مقصود|"
+                     r"ثابت شده|ثابت می‌کند|ثابت می کند|"
+                     r"به اثبات رسیده|واسطه|وساطت)", t):
+            return True
+        if re.search(r"(معنای|معنی|مراد از|مقصود از|تعریف)\s+"
+                     r"(?:ال)?" + re.escape(f) + r"\b", t):
+            return True
+    # consensus/affirmation shape naming the topic anywhere
+    # («همۀ مسلمین بر اینکه رسول خدا در روز قیامت
+    # شفاعت‌کننده است و شفاعتش مورد قبول است، اجماع نظر
+    # دارند» — the topic form is fused, شفاعت‌کننده/شفاعتش)
+    if any(f in t for f in forms) and any(
+            x in t for x in ("اجماع", "ثابت شده است",
+                             "به اثبات رسیده")):
+        return True
+    return False
+
+
+_COMMENTATOR_OPEN_RE = re.compile(
+    r"^\s*(?:\[[0-9۰-۹٠-٩]+\]\s*)?[«(\"]?\s*"
+    r"(?:(?:بعضی|برخی|گروهی|عده‌ای|عده ای|شماری)\s+از\s+)?"
+    r"(مفسران|مفسرین|مفسّرین|علما|فقها|دانشمندان|"
+    r"اهل\s*سنت|اهل\s*تسنن)\b")
+
+
+def _commentator_attribution_opening(s: str) -> bool:
+    """«بعضی از مفسران شفاعت در این آیه را… تأویل می‌نمایند»
+    reports what others made of a verse; it does not state
+    what the topic is (headed شفاعت یعنی چه, local v202,
+    while positive definition sentences sat in the pool)."""
+    return bool(_COMMENTATOR_OPEN_RE.match(s or ""))
+
+
+# Pronoun-tail fragments («یشان» = ایشان minus its first
+# glyph, in the reversed-OCR body piece «…مهدی اول یا یشان»):
+# never standalone Persian words, whatever their inflated
+# garbled-corpus document frequency (یشان df 2005), so a
+# sentence carrying one is extraction garble, not prose.
+_GARBLE_TAIL_TOKENS = {"یشان", "یتان", "ینها", "نها",
+                       "دشان", "هشان", "یشانها"}
+
+
+def _garble_fragment_sentence(s: str) -> bool:
+    toks = [t.strip("،.:؛؟?!«»()[]{}\"'") for t in
+            re.sub(r"\[[0-9۰-۹٠-٩]+\]", " ", s or "").split()]
+    return any(t in _GARBLE_TAIL_TOKENS for t in toks)
+
+
 def _secondary_sentence_raw(query: str, s: str) -> bool:
     """Material that must not enter (or head) the answer body:
     a quoted question, a homonym trap, or another subtype's
     ruling. Sources/related keep their full Q&A text; only
     the composed answer body is pruned."""
     if _is_interrogative_sentence(s):
+        return True
+    # present-location question: the historical/change
+    # narrative («آن زمان قبلۀ مسلمانان بیت المقدس بود»,
+    # «تغییر جهت قبله…») is secondary unless the history
+    # itself was asked; the present identity sentence
+    # («مراد از قبله، جهت کعبه است») is the body/head
+    if _historical_location_narrative(query, s):
         return True
     # table-of-contents listing («مبحث اول: متن وصیت… مبحث
     # دوم: پاسخ به اشکالات…») is never answer body (وصیت head,
@@ -4249,6 +4332,28 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                 "نفی می‌کند", "نفی می کند", "منتفی", "نفی کند",
                 "نفی کرده")) and not (_stoks & {
                     "یعنی", "مراد", "ثابت", "اجماع", "عبارت است"}):
+        return True
+    # v203 definition head, generally: a commentator-
+    # attribution opening («بعضی از مفسران… تأویل می‌نمایند»)
+    # is secondary for a definition question — it reports
+    # others' reading of a verse, it does not define the
+    # topic; the positive definitional sentence bound to
+    # the topic («شفاعت… ثابت شده است… اجماع…») heads
+    # instead (direct-score bonus below). Asking for the
+    # commentators' view itself keeps them. A commentator
+    # sentence that itself positively defines the topic
+    # stays.
+    if _definition_intent(query) and \
+            _commentator_attribution_opening(s) and not any(
+                w in (query or "") for w in (
+                    "مفسران", "مفسرین", "علما", "فقها",
+                    "نظر", "دیدگاه", "قول")) and not \
+            _positive_definition_sentence(query, s):
+        return True
+    # v203 garble fragment: a pronoun-tail token («اول یا
+    # یشان») is reversed/glyph-split extraction debris in
+    # any answer body, however topical its neighbours look
+    if _garble_fragment_sentence(s):
         return True
     # v201 fresh conditions body: narrative/practice
     # sentences («دو رکعت را خواند و در تشهد… سلام گفت و
@@ -5254,6 +5359,100 @@ _FIQH_CHAPTERS = {
 }
 
 
+# --- location/identity question (قبله کجاست) -------------
+# A present-location question («X کجاست / به کدام سمت است»)
+# is answered by the present-tense identity sentence naming
+# where/what direction X is («مراد از قبله، جهت کعبه است»,
+# «قبله، جهت کعبه است», «مسجدالحرام در مکه واقع است»), not
+# by the historical narrative of where it used to be
+# («آن زمان قبلۀ مسلمانان بیت المقدس بود», «در خصوص تغییر
+# جهت قبله… دستور داد به‌سمت بیت المقدس رو کند» headed
+# «قبله مسلمانان کجاست» at score 22, local v202) and not by
+# a direction scoped to one region's people the question
+# never named («قبلۀ اهل عراق بین جنوب و غرب واقع می‌شود»
+# tied the مراد sentence at 19 and headed «قبله کجاست»).
+# Asking the history/change itself, or another community's
+# place (قبله یهود), keeps the historical material.
+_LOCATION_Q_WORDS = ("کجا", "کجاست", "کدام سمت", "کدام جهت",
+                     "به چه سمت", "به چه جهت")
+_LOCATION_HISTORY_Q = (
+    "تغییر", "تحویل", "آن زمان", "قبلاً", "قبلا", "پیش از",
+    "تاریخ", "گذشته", "سابق", "بیت المقدس", "بیت‌المقدس",
+    "یهود", "مسیحی", "نصارا", "ذوالقبلتین", "هجرت")
+_PLACE_WORDS = {
+    "کعبه", "مسجدالحرام", "مکه", "مدینه", "حرم", "مقدس",
+    "کوه", "شهر", "سرزمین", "منطقه", "کشور", "روستا",
+    "دریا", "رودخانه", "مسجد", "جنوب", "شمال", "شرق",
+    "غرب", "غربی", "شرقی", "جنوبی", "شمالی", "رکن",
+}
+
+
+def _location_intent(query: str) -> bool:
+    return any(w in (query or "")
+               for w in _LOCATION_Q_WORDS)
+
+
+def _historical_location_narrative(query: str, s: str) -> bool:
+    """Past-location / change-of-location narrative under a
+    present-location question that never asked the history:
+    explicit past markers only («آن زمان… بود», «تغییر جهت
+    قبله», «هنگامی که… بود… دستور داد… رو کند»), so a bare
+    past copula or another community's stated place stands."""
+    q = query or ""
+    if not _location_intent(q) or any(
+            w in q for w in _LOCATION_HISTORY_Q):
+        return False
+    if not (_stem_forms(set(content_tokens(s or "")))
+            & _topic_forms_of(query)):
+        return False
+    return bool(re.search(
+        r"آن زمان|تغییر جهت|تغییر قبله|تحویل قبله|"
+        r"هنگامی که[^.]{0,90}بود|پیش از هجرت|قبل از تغییر|"
+        r"دستور داد[^.]{0,90}رو کند|"
+        r"سفارش نمودند[^.]{0,140}بود", s or ""))
+
+
+def _location_identity_sentence(query: str, s: str) -> bool:
+    """Present-tense identity sentence for a location
+    question: a topic form bound near a named place /
+    direction word (not the topic itself) with a present
+    copula («مراد از قبله، جهت کعبه است», «قبله اهل ایران
+    جنوب غربی است», «مسجدالحرام در مکه واقع است»). A
+    generic definition naming no place («قبله مکانی است که
+    مسلمانان به‌سوی آن رو کرده…») is not identity."""
+    if not _location_intent(query) or \
+            _historical_location_narrative(query, s):
+        return False
+    t = re.sub(r"\[[0-9۰-۹٠-٩]+\]", " ", s or "")
+    words = content_tokens(t)
+    # content_tokens drops the copula است as a stopword;
+    # present tense is read from the raw sentence
+    if not re.search(r"(?:^|\s)(?:است|می‌باشد|میباشد|"
+                     r"واقع|قرار)(?:\s|[،.؛]|$)", t):
+        return False
+    forms = _topic_forms_of(query)
+    anchors_at = [i for i, w in enumerate(words)
+                  if w in forms]
+    places_at = [i for i, w in enumerate(words)
+                 if w in _PLACE_WORDS and w not in forms]
+    return bool(anchors_at and places_at and any(
+        abs(i - j) <= 7
+        for i in anchors_at for j in places_at))
+
+
+def _region_scoped_location(query: str, s: str) -> bool:
+    """Direction stated only for one region's people
+    («قبلۀ اهل/مردم عراق…») under a location question that
+    never named that region: narrower than asked, so it
+    follows the general identity sentence; asking that
+    region («قبله اهل عراق کجاست») keeps it direct."""
+    if not _location_intent(query):
+        return False
+    m = re.search(r"(?:اهل|مردم|ساکنان)\s+"
+                  r"([\u0600-\u06FF]+)", s or "")
+    return bool(m and m.group(1) not in (query or ""))
+
+
 _DIRECT_CACHE: dict[tuple, float] = {}
 
 
@@ -5483,6 +5682,22 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                 "از نظر او", "از نظر وی", "به نظر او",
                 "به نظر وی", "معتقد است", "اعتقاد دارد")):
         sc -= 8.0
+    # v203 definition head, generally: the positive
+    # definitional sentence bound to the topic («شفاعت
+    # یعنی/عبارت است از/… ثابت شده است… اجماع… واسطه…»,
+    # «مراد از رجعت…») is the head of a definition
+    # question; a commentator-attribution opening («بعضی
+    # از مفسران… تأویل می‌نمایند», headed شفاعت یعنی چه
+    # locally) never heads one, even when a prune-collapse
+    # guard kept it in the body
+    if _definition_intent(q):
+        if _positive_definition_sentence(q, s):
+            sc += 12.0
+        if _commentator_attribution_opening(s) and not any(
+                w in q for w in ("مفسران", "مفسرین", "علما",
+                                 "فقها", "نظر", "دیدگاه",
+                                 "قول")):
+            sc -= 12.0
     # plain definitional copula of the topic («رجعت، روزی
     # دیگر و جهانی مستقل است», «غیبت حرام است و منظور…»)
     if has_rare and any(w in q for w in (
@@ -5596,6 +5811,17 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         elif toks & anchors and toks & {
                 "نوافل", "نافله", "تخلی", "میت", "محتضر",
                 "پشت"}:
+            sc -= 6.0
+        # present identity over historical narrative and
+        # over a region-scoped direction (see helpers):
+        # «مراد از قبله، جهت کعبه است» must outrank both
+        # «آن زمان… بیت المقدس بود» (22) and «قبلۀ اهل
+        # عراق بین جنوب و غرب…» (tied 19), local v202
+        if _location_identity_sentence(q, s):
+            sc += 12.0
+        if _historical_location_narrative(q, s):
+            sc -= 16.0
+        if _region_scoped_location(q, s):
             sc -= 6.0
     # enumeration / opinion-survey fragment opening is
     # mid-list furniture, not a head, unless the question
@@ -14436,7 +14662,7 @@ def _enforce_passage_gates(out: dict, ch: Chunk) -> dict:
                         continue
                     # display sentences of the chunk directly
                     cands = [(x, oi, g0, False)
-                             for x, g0 in _display_sentences(pc.text)]
+                             for x, g0 in _display_sentences_cached(pc.text)]
                     if oi == h[1]:
                         hk = _sent_key(h[0])
                         cut = len(cands)
@@ -16381,7 +16607,7 @@ def _sentence_excerpt(text: str, cap: int = 300) -> str:
     from the same cleaned/repaired sentences as passages (the raw
     chunk text once opened related excerpts mid-word and carried
     scrambled sentences verbatim)."""
-    sents = [s for s, _ in _display_sentences(text, drop_leading_fragment=True)]
+    sents = [s for s, _ in _display_sentences_cached(text, drop_leading_fragment=True)]
     out = []
     total = 0
     for s in sents:
@@ -16855,7 +17081,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 261  # v202: other-food/page-splice body, definition-negation secondary
+_ANSWER_LOGIC_VERSION = 262  # v203: definition head positive/commentator secondary, garble-tail prune
 
 _CACHE_PURGED = [False]
 
@@ -19071,7 +19297,7 @@ def _prune_secondary(query: str, ans: str) -> str:
         # sharply in directness, keep only the direct ones;
         # the citation rides with the kept clause.
         _refined = []
-        for _p in pieces:
+        for _pi, _p in enumerate(pieces):
             _clauses = [c.strip() for c in re.split(
                 r"[؛;]|،\s*(?=زیرا\s)", _p) if c.strip()]
             if len(_clauses) < 2:
@@ -19079,6 +19305,32 @@ def _prune_secondary(query: str, ans: str) -> str:
                 continue
             _scores = [_direct_head_score(query, c)
                        for c in _clauses]
+            # v203 definition head clause: the head piece
+            # splices a meta/indirect clause («در این آیه،
+            # عبارت شفاعت بعد از عبارت آسمان‌ها و زمین آمده
+            # است، یعنی پس از عبارت دنیا و آخرت») before the
+            # positive definitional clause («شفاعتشان در
+            # روز قیامت به اثبات رسیده است… اجماع نظر
+            # دارند»); a definition answer opens with the
+            # definitional clause itself, generally
+            if _definition_intent(query):
+                _pos_i = [i for i, c in enumerate(_clauses)
+                          if _positive_definition_sentence(
+                              query, c)]
+                if _pos_i and _pos_i[0] > 0:
+                    _cite_d = re.findall(
+                        r"\[[0-9۰-۹٠-٩]+\]", _p)
+                    _keep_d = _clauses[_pos_i[0]:]
+                    _joined_d = "؛ ".join(_keep_d)
+                    # leading و of the kept clause («و
+                    # شفاعتشان…») is splice glue, not prose
+                    _joined_d = re.sub(r"^\s*و\s+", "",
+                                       _joined_d)
+                    if _cite_d and _cite_d[-1] not in _joined_d:
+                        _joined_d = _joined_d.rstrip(
+                            ".") + " " + _cite_d[-1] + "."
+                    _refined.append(_joined_d)
+                    continue
             if len(_clauses) >= 2 and re.match(
                     r"\s*(اول|دوم|سوم|چهارم|پنجم) اینکه\b",
                     _clauses[0]) and any(
@@ -19497,7 +19749,14 @@ def _thin_supplement(query: str, result: dict, final: str,
         # no حکم/شرایط/تفسیر word) are supplement-eligible
         quantity_q = any(w in q for w in (
             "چقدر", "مقدار", "نصاب", "چه مقدار"))
-        if not (cond_q or ruling_q or interp_q or quantity_q):
+        # present-location question (قبله مسلمانان کجاست):
+        # the direct identity sentence («مراد از قبله، جهت
+        # کعبه است») may never enter the hits while the
+        # historical narrative heads the body; supplement
+        # searches the identity phrasings, generally
+        location_q = _location_intent(q)
+        if not (cond_q or ruling_q or interp_q or quantity_q
+                or location_q):
             return None
         # topic in every form the sources use: synonyms and
         # fused/stem forms (غیبتش، مصافحه‌اش) and the دست دادن
@@ -19546,6 +19805,13 @@ def _thin_supplement(query: str, result: dict, final: str,
                 # for the missing subtype
                 specs.append(
                     (f"{_o} {prim} واجب نمی‌شود مگر", 12))
+        elif location_q and not ruling_q:
+            specs = [(f"مراد از {prim} جهت", 12),
+                     (f"{prim} جهت است", 12),
+                     (f"منظور از {prim} جهت", 12),
+                     (f"{prim} سمت سوی است", 12)]
+            specs += [(e, 12) for e in
+                      _synonym_expansions(query)[:2]]
         elif cond_q:
             specs = [(f"شرایط صحت {prim}", 12),
                      (f"شرایط {prim}", 12),
@@ -19809,6 +20075,15 @@ def _thin_supplement(query: str, result: dict, final: str,
                     if "مثال" in toks and "نصاب" not in toks \
                             and "حدنصاب" not in toks:
                         continue  # worked example, v200
+                elif location_q and not ruling_q:
+                    # only the present identity sentence
+                    # supplements a location answer; region
+                    # directions and generic definitions do
+                    # not pad it (قبله مسلمانان کجاست)
+                    if not _location_identity_sentence(
+                            query, s) or \
+                            _region_scoped_location(query, s):
+                        continue
                 elif not (toks & _ruling_vocab) \
                         and not _exc:
                     continue
@@ -20035,6 +20310,23 @@ def _head_direct_first(query: str, ans: str) -> str:
                   if p.strip()]
         if len(pieces) < 2:
             return ans
+        # v203 definition head, generally: a definition
+        # question opens with its positive definitional
+        # sentence («شفاعتشان در روز قیامت به اثبات رسیده
+        # است… اجماع…») whenever one is in the body, ahead
+        # of meta/commentator clauses — no anchor/semantic
+        # arithmetic may keep the indirect clause first
+        if _definition_intent(query) and not \
+                _positive_definition_sentence(query, pieces[0]):
+            for _i_d in range(1, len(pieces)):
+                if _positive_definition_sentence(
+                        query, pieces[_i_d]) and not \
+                        _secondary_sentence(query, pieces[_i_d]):
+                    _head_d = re.sub(
+                        r"^\s*و\s+", "",
+                        pieces.pop(_i_d))
+                    pieces.insert(0, _head_d)
+                    return _prefix + " ".join(pieces)
         anchors = {t for t in _anchor_tokens(query)
                    if 20 <= _token_df(t) <= _specific_df_cap()}
         if not anchors:
@@ -20187,6 +20479,20 @@ def _head_direct_first(query: str, ans: str) -> str:
                      and _sims.get(best, 0.0)
                      > _sims.get(0, 0.0) + 0.12
                      and _score(pieces[best]) >= 0)
+        # v203: a positive definitional head («شفاعتشان در
+        # روز قیامت به اثبات رسیده است… اجماع نظر دارند»,
+        # direct 23) is never semantically vetoed by a
+        # meta clause about where the word occurs («عبارت
+        # شفاعت بعد از عبارت آسمان‌ها… آمده است», direct
+        # 11, sim higher only because it echoes یعنی چه);
+        # definition questions open with the definition
+        if _definition_intent(query) and \
+                _positive_definition_sentence(
+                    query, pieces[0]) and not \
+                _positive_definition_sentence(
+                    query, pieces[best]):
+            pieces[0] = re.sub(r"^\s*و\s+", "", pieces[0])
+            return _prefix + " ".join(pieces)
         if not _sem_veto and not _broken(pieces[0]) \
                 and _score(pieces[0]) >= 2 \
                 and _direct_head_score(query, pieces[0]) >= 0 \
