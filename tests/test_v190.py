@@ -65,4 +65,4 @@ def test_pool_has_direct_ruling():
         "حکم قمار چیست؟", {"hits": [(ch, 0.0)], "related": []})
 
 def test_logic_version_bumped():
-    assert A._ANSWER_LOGIC_VERSION == 247
+    assert A._ANSWER_LOGIC_VERSION == 248

@@ -4382,14 +4382,74 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                           "ترک", "بازگشت", "بازگردند"}):
             return True
     # surah-name homonym in its common-noun sense (عصر =
-    # age: «عصر مدرن», «عصر سلیمان» filled تفسیر سوره عصر
-    # body, fresh v190) with no surah/verse binding
-    if "سوره" in (query or "") and any(
-            x in (s or "") for x in (
-                "عصر مدرن", "عصر سلیمان", "عصر حاضر",
-                "در این عصر")) and not any(
-            x in (s or "") for x in ("سوره", "آیه", "تفسیر")):
-        return True
+    # age / afternoon prayer: «عصر حاضر», «نماز عصر»,
+    # «ظهر یا عصر» filled and headed تفسیر سوره عصر,
+    # v190/v191): the name occurs only in a non-surah
+    # collocation and «سوره X» is never named — a stray
+    # تفسیر (book title «التفسیر الکاشف») or آیه (another
+    # verse, اکمال‌الدین) does not bind it to this surah
+    _sm_hom = re.search(r"سوره\s+([\u0600-\u06FF]+)",
+                        query or "")
+    if _sm_hom and _interpretation_intent(query):
+        _sn_hom = _sm_hom.group(1)
+        if not re.search(r"سوره[\s\u200cی]*"
+                         + re.escape(_sn_hom), s or "") \
+                and any(x in (s or "") for x in (
+                    "نماز " + _sn_hom, _sn_hom + " حاضر",
+                    _sn_hom + " مدرن", _sn_hom + " سلیمان",
+                    "در این " + _sn_hom,
+                    "ظهر یا " + _sn_hom,
+                    "ظهر، یا " + _sn_hom,
+                    _sn_hom + " یا ظهر",
+                    _sn_hom + "، یا ظهر",
+                    "صلاه ال" + _sn_hom,
+                    "صلاة ال" + _sn_hom,
+                    "همان " + _sn_hom + "ی")):
+            return True
+    # khums subtype neighbour (v191): خمس معدن is not
+    # answered by the گنج subtype («سوم: گنج شامل هر مالی
+    # می‌شود…», «دوم: خمس گنج بعد از کنار گذاشتن هزینه‌ها…
+    # همانند آنچه در بخش معادن ذکر شد») — another subtype
+    # as subject, the asked subtype absent or named only
+    # in a comparison tail, is neighbouring fiqh. A mixed
+    # sentence ruling on the asked subtype in its main
+    # clause («بیرون آوردن گنج و استخراج معدن… خمس واجب»)
+    # stands.
+    if "خمس" in (query or ""):
+        _khums_subs = {
+            "معدن": {"معدن", "معادن"},
+            "گنج": {"گنج"},
+            "غنیمت": {"غنیمت", "غنایم", "غنائم"},
+            "مکاسب": {"مکاسب", "ارباح"},
+        }
+        _asked_sub = [k for k, forms in _khums_subs.items()
+                      if forms & set(content_tokens(
+                          query or ""))]
+        if len(_asked_sub) == 1:
+            _asked_forms = _khums_subs[_asked_sub[0]]
+            _head_words = " ".join(
+                (s or "").split()[:8])
+            for _sub, _forms in _khums_subs.items():
+                if _sub == _asked_sub[0]:
+                    continue
+                _other_subj = any(
+                    f in _head_words for f in _forms) or \
+                    any(("خمس " + f) in (s or "")
+                        for f in _forms)
+                if not _other_subj:
+                    continue
+                _asked_at = [m.start() for f in _asked_forms
+                             for m in re.finditer(
+                                 re.escape(f), s or "")]
+                if not _asked_at:
+                    return True
+                _comp_at = [m.start() for w in (
+                    "همانند", "مانند آنچه", "در بخش",
+                    "ذکر شد") for m in re.finditer(
+                        re.escape(w), s or "")]
+                if _comp_at and min(_asked_at) > \
+                        min(_comp_at):
+                    return True
     # contents-list furniture is never evidence (تفسیر سوره
     # عصر body carried «سر فصل ها فهرست موضوعات کتاب پرسش
     # ۱۵۹…», fresh v190)
@@ -4990,6 +5050,64 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         if has_rare and toks & (_MEANING_VOCAB
                                 | {"اصحاب", "لشکر"}):
             sc += 6.0
+    _s = s or ""
+    # quantity head (v191): a چقدر/مقدار question is headed
+    # by the amount/nisab sentence bound to the topic
+    # («مقدار خمس پس از کم کردن هزینه‌ها محاسبه می‌شود»,
+    # «نصاب و مقدار معینی وجود ندارد…»), not by an
+    # enumeration fragment («چهارم: بعد از اینکه هزینه‌ها…
+    # گنج و استخراج معدن…») that merely restates a condition
+    if any(w in q for w in ("چقدر", "مقدار", "نصاب",
+                            "میزان", "چه مقدار")):
+        if has_rare and toks & {"مقدار", "نصاب", "محاسبه",
+                                "میزان"}:
+            sc += 8.0
+            if toks & {"محاسبه"} or "کم کردن" in _s \
+                    or "کسر" in toks:
+                sc += 4.0
+    # enumeration / opinion-survey fragment opening is
+    # mid-list furniture, not a head, unless the question
+    # asks for the enumeration or the opinions themselves
+    # («چهارم: …» headed خمس معدن, «و قول دوم: اینکه منظور
+    # از آن…» headed تفسیر سوره عصر, v191)
+    if re.match(r"\s*(و\s+)?(اول|دوم|سوم|چهارم|پنجم|ششم|"
+                r"هفتم|هشتم|نهم|دهم)\s*[:：]", _s) and not \
+            any(w in q for w in ("شرایط", "شرط", "ارکان")) \
+            and not _conditions_enumeration(query, s):
+        sc -= 6.0
+    if re.match(r"\s*(و\s+)?(قول|نظر|دیدگاه)\s+"
+                r"(اول|دوم|سوم|چهارم|پنجم)\b", _s) and not \
+            any(w in q for w in ("قول", "نظر", "دیدگاه",
+                                 "اختلاف")):
+        sc -= 6.0
+    # bare answer-particle opening («خیر [۲] نصاب…») is a
+    # Q&A fragment whose question was cut, not a head
+    if re.match(r"\s*(خیر|بله|نه)(\s|\[|$)", _s):
+        sc -= 6.0
+    # surah-tafsir binding (v191): the sentence naming
+    # «سوره X» with tafsir/meaning vocabulary is the head;
+    # X only in a homonym collocation (نماز عصر, عصر حاضر)
+    # with no «سوره X» phrase is another topic entirely,
+    # however many meaning words (منظور/آیه/تفسیر book
+    # title) the sentence also carries
+    _sm_h = re.search(r"سوره\s+([\u0600-\u06FF]+)", q)
+    if _sm_h and _interpretation_intent(q):
+        _sn_h = _sm_h.group(1)
+        if re.search(r"سوره[\s\u200cی]*" + re.escape(_sn_h),
+                     _s) and toks & {
+                "تفسیر", "یعنی", "مراد", "مقصود", "معنا",
+                "معنی", "فرموده", "آیه"}:
+            sc += 10.0
+        elif not re.search(
+                r"سوره[\s\u200cی]*" + re.escape(_sn_h),
+                _s) and any(x in _s for x in (
+                    "نماز " + _sn_h, _sn_h + " حاضر",
+                    _sn_h + " مدرن", "در این " + _sn_h,
+                    "ظهر یا " + _sn_h, "ظهر، یا " + _sn_h,
+                    _sn_h + " یا ظهر",
+                    "صلاه ال" + _sn_h,
+                    "همان " + _sn_h + "ی")):
+            sc -= 12.0
     if any(w in q for w in ("شهادت", "وفات", "قتل", "کشته")):
         if has_rare and toks & {"مسموم", "سم", "شهید", "قتل",
                                 "کشته", "ضربت", "در", "پهلو",
@@ -5536,6 +5654,33 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
             and not _homonym_only(query, s,
             shared & rare or {_prim_q}):
                 # v188 prim-bound ruling qualifies despite homonym-inflated df (غیبت)
+        return True
+    # definition shape qualifies outright (v191): a چیست/
+    # یعنی‌چه question whose every anchor is covered by one
+    # readable, non-secondary sentence stating what the topic
+    # is (copula or definitional vocabulary) IS the answer,
+    # even when every anchor is library-frequent (وصیت df
+    # 11286, پیامبر df 20961: no rare/specific token, so the
+    # sim floor refused every sentence and «وصیت پیامبر
+    # چیست؟» — the library's core topic — false-refused with
+    # 12 hits; locally sim is 0 with no embedding model, live
+    # question-form vs statement-form sim sits under the
+    # floor). Who-is (کیست) keeps its identity gate above;
+    # compound topics (بیت‌کوین) already lost their parts
+    # from shared, so بیت المال never covers the anchors.
+    if any(w in (query or "") for w in (
+            "چیست", "چی هست", "یعنی چه", "یعنی چی",
+            "معنای", "معنی", "تعریف")) and not \
+            _WHOIS_RE.search(query or "") and \
+            _anchor_tokens(query) and \
+            _anchor_tokens(query) <= shared and \
+            len(s or "") >= 40 and (
+            toks & {"یعنی", "عبارت", "مراد", "مقصود",
+                    "دلالت", "تعریف", "شناخته", "معرفی"}
+            or any(x in (s or "") for x in (
+                " است", " بود", "می‌باشد", "میباشد",
+                " هست"))) and not _secondary_sentence(
+                query, s):
         return True
     try:
         from .embeddings import sentence_scores
@@ -15804,7 +15949,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 247  # v190: first-cited citation order, thin supplement forms/quantity/QA-clause, near-dup dedupe, rescue waste cuts
+_ANSWER_LOGIC_VERSION = 248  # v191: definition qualifies, quantity/surah heads, khums/homonym neighbours, final-gate waste cuts
 
 _CACHE_PURGED = [False]
 
@@ -17954,6 +18099,26 @@ def _ensure_related(query: str, result: dict) -> dict:
         return result
 
 
+def _near_dup_of(p: str, others) -> bool:
+    """Same sentence again in another wording/OCR garble:
+    >=65% of the smaller piece's tokens shared with an
+    earlier piece (عصر clean/garbled twin, v191)."""
+    try:
+        _pt = set(content_tokens(re.sub(
+            r"\[[0-9۰-۹٠-٩]+\]", " ", p or "")))
+        if not _pt:
+            return False
+        for _o in others or []:
+            _qt = set(content_tokens(re.sub(
+                r"\[[0-9۰-۹٠-٩]+\]", " ", _o or "")))
+            if _qt and len(_pt & _qt) / max(
+                    1, min(len(_pt), len(_qt))) >= 0.65:
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def _prune_secondary(query: str, ans: str) -> str:
     """Drop secondary sentences from the composed answer body
     (quoted book questions, homonym traps, other subtypes'
@@ -18194,6 +18359,20 @@ def _prune_secondary(query: str, ans: str) -> str:
             if not _dup:
                 _ddc.append(_p)
         kept = _ddc
+        # near-duplicate twin in another wording/OCR garble
+        # («پرسووش: در کتاب متشابهات در تفسیر سورهی عصر شما
+        # فرمود هی: (انسان، علی بن ابیطالب…)» shipped right
+        # under its clean twin, v191 عصر): a piece sharing
+        # >=65% of the smaller piece's tokens with an earlier
+        # kept piece is the same sentence again; enumeration
+        # items share far less and stand
+        _ddn = []
+        for _p in kept:
+            if _near_dup_of(_p, _ddn):
+                continue
+            _ddn.append(_p)
+        if _ddn:
+            kept = _ddn
         _seen0, _dd0 = set(), []
         for _p in kept:
             _k0 = re.sub(r"\[[0-9۰-۹٠-٩]+\]", "", _p).strip()
@@ -18223,6 +18402,7 @@ def _prune_secondary(query: str, ans: str) -> str:
                 r"\[[0-9۰-۹٠-٩]+\]", "", " ".join(kept)))
             _dropped = [p for p in pieces if p not in kept
                         and not _secondary_sentence(query, p)
+                        and not _near_dup_of(p, kept)
                         and _direct_head_score(query, p) >= 8
                         and re.sub(r"\s+", " ", re.sub(
                             r"\[[0-9۰-۹٠-٩]+\]", "",
@@ -18346,11 +18526,15 @@ def _thin_supplement(query: str, result: dict, final: str,
             # tafsir thin body (کوثر pruned to the نهر sentence
             # alone): search the meaning phrasings themselves;
             # candidates must bind prim to meaning vocabulary
+            # v191 speed: 7 supplement searches cost ~1s of
+            # final_gate even when nothing supplements (عصر);
+            # the meaning phrasings overlap heavily, two
+            # synonym expansions + two meaning specs retrieve
+            # the same candidate pool
             specs = [(e, 12) for e in
-                     _synonym_expansions(query)[:4]]
+                     _synonym_expansions(query)[:2]]
             specs += [(f"تفسیر سوره {prim} یعنی", 12),
-                      (f"{prim} یعنی مراد مقصود", 12),
-                      (f"{prim} آیه نازل شد یعنی", 12)]
+                      (f"{prim} یعنی مراد مقصود", 12)]
         elif quantity_q and not ruling_q:
             _others_q = [t for t in _anchor_tokens(q)
                          if t != prim][:2]
@@ -18439,8 +18623,20 @@ def _thin_supplement(query: str, result: dict, final: str,
         cands = []
         _seen_sent = set()  # v184 scan dedupe (speed)
         for ch, _sc in pool:
+            # v191 speed: candidates must bind the topic form
+            # (or the kafara remedy / chunk-title exception);
+            # display-cleaning and splitting every pool chunk
+            # (72) to reject most on binding cost ~1s of
+            # final_gate on thin tafsir (عصر supplement added
+            # nothing). Raw-text pre-filter, same gates after.
+            _raw_ch = ch.text or ""
+            if not any(f in _raw_ch for f in _prim_forms) \
+                    and prim not in _raw_ch \
+                    and prim not in (ch.title or "") \
+                    and "کفاره" not in q:
+                continue
             for raw in split_sentences(
-                    display_clean(ch.text or "")):
+                    display_clean(_raw_ch)):
                 s = _strip_imprint_prefix(
                     str(raw).strip())
                 s = re.sub(r"^\s*(پاسخ|جواب)\s*[:：]\s*",
@@ -19110,6 +19306,25 @@ def _missing_facet_terms(query: str, fail: list,
 
 
 
+def _final_head_direct(query: str, final: str) -> bool:
+    """Final body already opens with a direct, non-secondary
+    sentence: the head-only supplement scan (خمس معدن
+    final_gate 0.9s, v191) cannot improve that head, so it
+    is skipped generally; a secondary or indirect head
+    still gets the supplement."""
+    try:
+        _pm = re.match(r"\s*بر اساس منابع\s*[:：]\s*",
+                       final or "")
+        _body = final[_pm.end():] if _pm else (final or "")
+        _pieces = [x.strip() for x in split_sentences(_body)
+                   if x.strip()]
+        return bool(_pieces) and not _secondary_sentence(
+            query, _pieces[0]) and _direct_head_score(
+                query, _pieces[0]) >= 8
+    except Exception:
+        return False
+
+
 def _final_topic_guard(query: str, pre_final: str,
                        final: str) -> str:
     """Reader-view topic guard (v170): prune/head/clean can
@@ -19135,9 +19350,20 @@ def _final_topic_guard(query: str, pre_final: str,
                         "هلاکت", "ابابیل", "پناه", "شر", "یتیم",
                         "مسکین", "فتح", "پیروزی", "زلزله",
                         "زمین", "قبر", "تکاثر", "ثروت"}
+            # explicit «در تفسیر سوره‌ی عصر فرموده‌ای: (انسان،
+            # علی بن ابی‌طالب است و در زیان و خسران…)» binds
+            # the surah to its tafsir without a listed meaning
+            # token; refusing it rebuilt the whole answer
+            # from homonym filler (v191 عصر final_gate 1.2s)
             _bound = any(
-                (_sn_g in _x or ("ال" + _sn_g) in _x)
-                and (set(content_tokens(_x)) & _meaning)
+                ((_sn_g in _x or ("ال" + _sn_g) in _x)
+                 and (set(content_tokens(_x)) & _meaning))
+                or (re.search(r"سوره[\s\u200cی]*"
+                              + re.escape(_sn_g), _x)
+                    and set(content_tokens(_x)) & {
+                        "تفسیر", "معنا", "معنی", "فرموده",
+                        "یعنی", "مراد", "مقصود", "خسران",
+                        "زیان"})
                 for _x in split_sentences(final or ""))
             _facet_g = {t for grp in _FACET_TERMS.get(_sn_g, [])
                         for t in grp}
@@ -19329,7 +19555,18 @@ def answer_question(query: str, mode: str = "fast",
         # build + dummy searches) instead of paying those costs inside
         # its own search stage; later questions pass straight through.
         from .retrieval import wait_warm
+        _twarm0 = _time.perf_counter()
         wait_warm()
+        _warm_s = _time.perf_counter() - _twarm0
+        if _warm_s >= 0.5:
+            # boot warm-up is not this question's pipeline
+            # cost (وصیت local total 13.3s = 8.4s warm wait
+            # + 4.9s pipeline, v191); the web layer warms at
+            # boot, and the deadline clock already restarts
+            # after the wait — report it as its own stage
+            print(f"timing warm_wait={_warm_s:.2f}s",
+                  flush=True)
+            t0 = _time.perf_counter()
         # One fresh build at a time (memory cap); the deadline clock
         # restarts when the build actually starts so queue waiting
         # never degrades the answer.
@@ -19877,6 +20114,8 @@ def answer_question(query: str, mode: str = "fast",
                             if x.strip() and _sent_key(x)
                             not in _have
                             and not _secondary_sentence(query, x)
+                            and not _near_dup_of(
+                                x, split_sentences(_final))
                             and _direct_head_score(query, x) >= 8
                             and not re.match(
                                 r"\s*(بر اساس منابع\s*[:：]\s*)?"
@@ -19899,13 +20138,30 @@ def answer_question(query: str, mode: str = "fast",
             # alone) is supplemented from the library with
             # topic-bound direct sentences, never by
             # restoring secondary/other-kafara filler
-            if len(_final) < 650:
+            if len(_final) < 650 and not (
+                    _interpretation_intent(query)
+                    and len(_final) >= 280
+                    and _final_head_direct(query, _final)
+                    and not any(
+                        not any(x in _final for x in grp)
+                        for grp in _FACET_TERMS.get(
+                            _primary_topic_anchor(query)
+                            or "", []))):
+                # v191: a thin tafsir already headed by the
+                # direct «در تفسیر سوره‌ی عصر…» sentence
+                # (304 chars) paid a 1.0s supplement scan
+                # that appended homonym filler (نماز عصر /
+                # عصر ظلم) to reach 811; with no missing
+                # facet, the short direct tafsir stands.
+                # Facet-missing thin answers (کوثر فاطمه)
+                # still supplement.
                 _thin = _thin_supplement(query, result,
                                          _final)
                 if _thin is not None:
                     _final, result["hits"] = _thin
             elif "head_missing" in (
-                    result.get("_substance_fail") or []):
+                    result.get("_substance_fail") or []) \
+                    and not _final_head_direct(query, _final):
                 # v189: substantial body, indirect head —
                 # one direct cited sentence from the library
                 # opens the answer (حکم غیبت)

@@ -26,4 +26,4 @@ def test_remedy_shape_recognised():
     assert not A._remedy_principle_sentence("حکم غیبت چیست؟", s)
 
 def test_logic_version_bumped():
-    assert A._ANSWER_LOGIC_VERSION == 247
+    assert A._ANSWER_LOGIC_VERSION == 248
