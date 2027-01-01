@@ -3767,6 +3767,8 @@ def _secondary_sentence(query: str, s: str) -> bool:
     _chapters = {"خمس", "زکات", "اعتکاف", "طلاق", "رضاع",
                  "ربا", "وام", "بانک", "نیابت", "قربانی",
                  "ظهار", "عدّه", "عده", "ارث", "وصیت‌نامه"}
+    if "قرض" in (query or ""):
+        _chapters -= {"ربا"}  # ربا IS the قرض ruling (v180)
     _qtoks_s = set(content_tokens(query or ""))
     _rare_s = _rarest_anchor(query)
     # literal rare topic only: a synonym (مسکن for خانه) in a
@@ -3932,12 +3934,82 @@ def _secondary_sentence(query: str, s: str) -> bool:
     if "نماز" in (query or "") and any(
             w in (query or "") for w in (
                 "هواپیما", "قطار", "وسیله نقلیه", "اتوبوس",
-                "کشتی")) and not (
+                "کشتی", "ماشین")) and not (
             _stoks & {"هواپیما", "قطار", "مرکب", "نقلیه",
-                      "حرکت", "مسافر", "سفر", "قبله",
-                      "استقرار"}) and (
-            _stoks & {"قضا", "قضای", "میت", "میّت", "آیات",
-                      "عید", "جمعه", "جنازه"}):
+                      "کشتی", "اتوبوس", "ماشین", "استقرار"}) and (
+            "نماز" in _stoks or _stoks & {
+                "قضا", "قضای", "میت", "میّت", "آیات",
+                "عید", "جمعه", "جنازه", "ابریشم", "غصبی",
+                "کعبه", "شکسته"}):
+        # v180: any نماز ruling without vehicle vocabulary is a
+        # neighbouring chapter (ابریشم/کعبه/غصبی/شکسته سفر
+        # headed هواپیما/قطار locally, score 19 vs مرکب -28);
+        # مسافر/سفر/قبله alone do not bind it to the vehicle
+        return True
+    if "نماز" in (query or "") and any(
+            w in (query or "") for w in (
+                "هواپیما", "قطار", "وسیله نقلیه", "اتوبوس",
+                "کشتی", "ماشین")) and not (
+            _stoks & {"هواپیما", "قطار", "مرکب", "نقلیه",
+                      "کشتی", "اتوبوس", "ماشین", "استقرار",
+                      "قبله"}) and (
+            _stoks & {"خواندن", "حائض", "سوره", "رکعت",
+                      "سجود", "رکوع"}):
+        # حائض/قرآن-reading material filled the vehicle answer
+        # once نماز rulings were pruned (local v180)
+        return True
+    # عطر الکلی: perfume-before-namahram ruling never names
+    # الکل, the asked facet (headed عطر locally v180)
+    if any(w in (query or "") for w in ("عطر", "ادکلن")) \
+            and "الکل" in (query or "") and \
+            "الکل" not in _stoks and (
+                _stoks & {"عطر", "ادکلن", "نامحرم"}):
+        return True
+    # body binding for facet questions (v180): letter
+    # fragments / مرغ / گردن‌بند sentences carry neither the
+    # vehicle nor the perfume facet and filled both bodies
+    if "نماز" in (query or "") and any(
+            w in (query or "") for w in (
+                "هواپیما", "قطار", "وسیله نقلیه", "اتوبوس",
+                "کشتی", "ماشین")) and not (
+            _stoks & {"هواپیما", "قطار", "مرکب", "نقلیه",
+                      "کشتی", "اتوبوس", "ماشین", "قبله",
+                      "نماز", "فرایض", "تکبیرة", "تکبیره",
+                      "استقرار", "اضطرار", "ضرورت"}):
+        return True
+    if any(w in (query or "") for w in ("عطر", "ادکلن")) \
+            and "الکل" in (query or "") and not (
+                _stoks & {"عطر", "ادکلن", "الکل", "پاک",
+                          "نجس", "مست"}):
+        return True
+    # قرض با سود: the non-Muslim-bank exception is not the
+    # general ruling («گرفتن قرض ربوی از مال غیرمسلمانان…
+    # جایز است» headed it, local v180)
+    if "قرض" in (query or "") and "غیرمسلمان" not in (
+            query or "") and any(
+                x in (s or "") for x in (
+                    "غیر‌مسلمان", "غیرمسلمان", "غیر مسلمان")):
+        return True
+    # شرایط توبه body binding (v180): دعای خطادار/غسل حیض/
+    # شهود زنا sentences carry no توبه vocabulary; the
+    # «توبه سودی نبخشد» eschatology sentence states no
+    # condition either
+    if "توبه" in (query or "") and (
+            "شرایط" in (query or "") or "شرط" in (query or "")):
+        if any(x in (s or "") for x in (
+                "سودی نبخشد", "سودی نخواهد", "فرمان ما به طور")):
+            return True
+        if not (_stoks & {"توبه", "پشیمانی", "پشيمانى",
+                          "ندامت", "استغفار", "گناه", "عزم",
+                          "ترک", "بازگشت", "بازگردند"}):
+            return True
+    # دست دادن: a namahram ruling that never names the act
+    # (مصافحه/لمس/دست دادن) is a neighbouring ruling, however
+    # direct its جایز/حرام sounds (کف دست/صورت headed it)
+    if "دست دادن" in (query or "") and not (
+            _stoks & {"مصافحه", "لمس"}) and \
+            "دست دادن" not in (s or "") and \
+            "دست‌دادن" not in (s or ""):
         return True
     # neighbouring ruling: looking vs shaking hands. A
     # sentence binding لمس (touching) to نامحرم+حرام is the
@@ -4431,6 +4503,14 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     _neighbour_subj = {"رضاع", "شیر", "بانک", "وام", "ربا",
                        "طلاق", "عدّه", "عده", "نیابت", "قربانی",
                        "سفر", "مسافر", "ظهار", "مصیبت"}
+    # v180: سفر/مسافر inside the مرکب ruling and ربا inside
+    # the قرض ruling are the asked subject, not neighbours
+    if any(w in q for w in ("هواپیما", "قطار", "وسیله نقلیه",
+                            "کشتی", "اتوبوس")) and (
+            toks & {"مرکب", "نقلیه", "هواپیما", "قطار"}):
+        _neighbour_subj -= {"سفر", "مسافر"}
+    if "قرض" in q and any(w in q for w in ("سود", "بهره", "ربا")):
+        _neighbour_subj -= {"ربا"}
     _head_toks = set(content_tokens(
         " ".join((s or "").split()[:14])))
     if (_head_toks & _neighbour_subj) - set(
@@ -4606,7 +4686,76 @@ def _direct_head_score_raw(query: str, s: str) -> float:
             and not ({"جمعه", "ظهر", "عصر", "مغرب", "عشا"}
                      & set(content_tokens(q))):
         sc -= 10.0
+    # v180 direct-principle heads: the citable principle binds
+    # the asked act to its ruling even when every anchor is
+    # common (مرکب/لمس/ربا sentences scored negative from
+    # neighbour-subject penalties while ابریشم/تعارض scored
+    # +16..19 and headed the answer, local v179)
+    if "نماز" in q and any(w in q for w in (
+            "هواپیما", "قطار", "وسیله نقلیه", "اتوبوس",
+            "کشتی", "ماشین")):
+        if toks & {"مرکب", "هواپیما", "قطار", "نقلیه",
+                   "کشتی"} and toks & (
+                _RULING_WORDS | {"قبله", "ضرورت"}):
+            sc += 16.0
+        elif "نماز" in toks:
+            sc -= 10.0
+    if "دست دادن" in q or "مصافحه" in q:
+        if toks & {"مصافحه", "لمس"} and toks & {
+                "نامحرم", "حرام", "جایز"}:
+            sc += 16.0
+        elif not (toks & {"مصافحه", "لمس"}):
+            sc -= 10.0
+    if "قرض" in q and any(w in q for w in (
+            "سود", "بهره", "ربا")):
+        if toks & {"قرض", "بهره", "سود"} and toks & {
+                "ربا", "ربوی"} and toks & _RULING_WORDS:
+            sc += 16.0
+        if toks & {"تعارض", "روایت", "روایات"} and not (
+                toks & {"ربا", "ربوی"} and toks & _RULING_WORDS):
+            sc -= 12.0  # hadith-conflict discussion ≠ ruling
+    if any(w in q for w in ("عطر", "ادکلن")):
+        if toks & {"عطر", "ادکلن", "الکل"} and toks & {
+                "پاک", "نجس", "حرام", "جایز", "مست"}:
+            sc += 14.0
+    if "توبه" in q and ("شرایط" in q or "شرط" in q):
+        if toks & {"پشیمانی", "ندامت"} and toks & {
+                "عزم", "ترک", "بازگشت", "گناه", "شرط",
+                "شرایط"}:
+            sc += 14.0
+        elif "شرایط" in toks and not (
+                toks & {"پشیمانی", "ندامت", "عزم", "ترک",
+                        "گناه", "استغفار"}):
+            sc -= 10.0  # «با شرایط پذیرش» states no condition
     return sc
+
+
+def _facet_principle(query: str, toks: set) -> bool:
+    """Facet-principle sentence (v180): the ruling sits in
+    facet vocabulary, topic named only in the chunk's
+    question («پاک است مگر اینکه الکل… مست کننده» for عطر
+    الکلی; «لمس… بر نامحرم حرام» for دست دادن; «پشیمانی و
+    عزم بر ترک گناه» for شرایط توبه; مرکب+قبله for نماز
+    وسیله) — facet + ruling/condition shape is evidence."""
+    q = query or ""
+    return bool(
+        (any(w in q for w in ("عطر", "ادکلن"))
+         and "الکل" in toks and toks & {
+             "پاک", "نجس", "مست", "حرام", "جایز"})
+        or ("دست دادن" in q
+            and toks & {"لمس", "مصافحه"}
+            and toks & {"نامحرم", "حرام", "جایز"})
+        or ("توبه" in q
+            and toks & {"پشیمانی", "ندامت"}
+            and toks & {"عزم", "ترک", "گناه", "بازگشت"})
+        or ("قرض" in q and any(w in q for w in (
+                "سود", "بهره", "ربا"))
+            and toks & {"قرض", "بهره", "سود"}
+            and toks & {"ربا", "ربوی", "حرام"})
+        or ("نماز" in q and any(
+            w in q for w in ("هواپیما", "قطار", "وسیله نقلیه"))
+            and toks & {"مرکب", "نقلیه"}
+            and toks & {"قبله", "جایز", "ضرورت"}))
 
 
 def _sentence_qualifies(query: str, s: str) -> bool:
@@ -4703,6 +4852,11 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
         or (shared & rare and len(q) <= 2) \
         or (len(q) == 1 and len(shared) >= 1) \
         or specific_covered
+    # facet-principle shape qualifies outright (v180, see
+    # below): token_ok may pass yet the sim floor refuse it
+    if _facet_principle(query, toks) and not \
+            _secondary_sentence(query, s):
+        return True
     if not token_ok:
         # conditions enumeration bound to the topic («حجةالاسلام
         # با وجود پنج شرط واجب می‌شود: اول: بلوغ…» for شرایط
@@ -4743,6 +4897,9 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
                     "حلال", "حرام", "مکروه", "مستحب", "واجب",
                     "جایز", "مباح", "حرام‌گوشت"}) \
                 and not _homonym_only(query, s, shared & rare):
+            return True
+        if _facet_principle(query, toks) and not \
+                _secondary_sentence(query, s):
             return True
         else:
             return False
@@ -14847,7 +15004,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 236  # v179 لمس principle not secondary, neighbouring namahram rulings, general conditions vocab
+_ANSWER_LOGIC_VERSION = 237  # v180 direct-principle heads vehicle/lams/riba/perfume/tawba
 
 _CACHE_PURGED = [False]
 
