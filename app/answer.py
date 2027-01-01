@@ -5494,6 +5494,35 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         # آب itself, so the guard never fired
         if "چگالی" in toks:
             sc -= 20.0
+        # v200: nisab sentence bound to the tax topic states
+        # the amount even when it does not name the subtype
+        # («شرایط وجوب زکات: رسیدن به حدنصاب (850 کیلوگرم)»
+        # scored -6.5 under زکات گندم چقدر: binding coverage
+        # penalised the missing گندم and the quantity bonus
+        # required the rare anchor; recipient sentences
+        # headed the answer instead)
+        if toks & {"زکات", "خمس", "فطریه"} and toks & {
+                "نصاب", "حدنصاب"} and (
+                toks & {"کیلوگرم", "لیتر", "عشر", "درصد"}
+                or _has_quantity_numeral(_s)):
+            sc += 16.0
+        # v200: conditional purification case («و اگر تغییر
+        # به‌وجود‌آمده از بین نرفت، باید یک حجم آب کر دیگر
+        # افزود») is a ruling about the amount, not the
+        # amount; it scored 14 and headed آب کر چقدر
+        if re.match(r"\s*(اما\s+|ولی\s+)?(و\s+)?اگر\b",
+                    _s) and toks & {
+                "افزود", "اضافه", "نجس", "نجاست", "تغییر",
+                "تطهیر", "پاک", "کفایت"} \
+                and not toks & {"معادل", "وجب", "نصاب",
+                                "حدنصاب"}:
+            sc -= 16.0
+        # v200: worked example («یعنی مثال اگر گندم به او
+        # قرض بدهد… مقدار سود») is not amount substance,
+        # however many amount words it carries
+        if re.match(r"\s*(یعنی\s+)?مثال\b", _s) or \
+                "یعنی مثال" in _s or "یعنی ًمثال" in _s:
+            sc -= 20.0
         if toks & {"نجس", "نجاست", "پاک"} and not toks & {
                 "معادل", "وجب", "نصاب", "حدنصاب"}:
             sc -= 12.0
@@ -5524,7 +5553,15 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         # شرایط وجوب خمس) is mid-list even when the passage
         # enumerates; the enumeration intro itself does not
         # open with a bare ordinal
-        sc -= 14.0
+        # v200: taxable-kinds enumeration binding tax +
+        # asked subtype («اول: … زکات واجب نمی‌شود مگر در
+        # جنس‌های چهارگانه: گندم…») is the substance that
+        # binds the subtype; penalising it left زکات گندم
+        # with only generic nisab sentences and the final
+        # gate refused for the missing subtype
+        if not (has_rare and toks & {"زکات", "خمس"}
+                and toks & {"واجب", "نصاب", "حدنصاب"}):
+            sc -= 14.0
     if re.match(r"\s*(و\s+)?(قول|نظر|دیدگاه)\s+"
                 r"(اول|دوم|سوم|چهارم|پنجم)\b", _s) and not \
             any(w in q for w in ("قول", "نظر", "دیدگاه",
@@ -5901,9 +5938,18 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                                   "شر حاسد"))
         if _verse_v and not _arabic_dominant(_s):
             sc += 16.0
+        # v200: meaning sentence naming the surah's subject
+        # synonym («معنی لغوی خسران… ابولهب» under مسد) is
+        # tafsir substance, not a concept definition
+        _syn_v = {x for x in _SYNONYMS.get(_sn_v, [])
+                  if " " not in x}
+        if _syn_v & toks and toks & {
+                "معنی", "معنای", "یعنی", "مراد", "مقصود",
+                "نزول", "علت", "سبب"}:
+            sc += 14.0
         if not re.search(r"سوره[\s\u200cی]*"
                          + re.escape(_sn_v), _s) \
-                and not _verse_v and (
+                and not _verse_v and not (_syn_v & toks) and (
                 toks & {"یعنی", "مراد", "حقیقی", "مقصود"}):
             # definition/meaning bonuses stack to ~25 on
             # concept sentences; decisive demotion (v194)
@@ -5951,7 +5997,9 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                 r"هفتم|هشتم|نهم|دهم)\s*[:：]", _s) and not \
             _conditions_enumeration(query, s) and not (
             toks & {"مقدار", "نصاب"} and toks & {
-                "محاسبه", "کم کردن", "کسر"}):
+                "محاسبه", "کم کردن", "کسر"}) and not (
+            has_rare and toks & {"زکات", "خمس"}
+            and toks & {"واجب", "نصاب", "حدنصاب"}):
         sc -= 16.0
     # شرایط وجوب ≠ شرایط استحقاق: who may receive is not
     # when it becomes obligatory
@@ -7202,6 +7250,9 @@ def _synonym_expansions(query: str) -> list[str]:
             out.insert(0, f"{_sn} {_pair2[0]}")
         for _syn in _SYNONYMS.get(_sn, []):
             out.append(f"تفسیر {_syn}")
+        # v200 note: علت نزول phrasing is searched by the
+        # thin supplement explicitly; adding it here
+        # displaced فلق دفع حسد from the expansion cap
         if _sn in ("همزه", "الهمزه", "الهمزة"):
             out = ["ويل لكل همزة لمزة الذي جمع مالا وعدده",
                    "همزه لمزه عیب‌جو طعنه‌زن حطمه",
@@ -16744,7 +16795,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 258  # v199: nisab-tax + surah sabab expansions front, density-footnote head
+_ANSWER_LOGIC_VERSION = 259  # v200: quantity supplement amount-shape gate, nisab-tax head, conditional purification head, علت نزول expansion
 
 _CACHE_PURGED = [False]
 
@@ -19411,9 +19462,12 @@ def _thin_supplement(query: str, result: dict, final: str,
             # the meaning phrasings overlap heavily, two
             # synonym expansions + two meaning specs retrieve
             # the same candidate pool
+            # v200: علت نزول سوره X spec explicitly — مسد
+            # material lives under that phrasing and never
+            # reached the supplement pool
             specs = [(e, 12) for e in
                      _synonym_expansions(query)[:2]]
-            specs += [(f"تفسیر سوره {prim} یعنی", 12),
+            specs += [(f"علت نزول سوره {prim}", 12),
                       (f"{prim} یعنی مراد مقصود", 12)]
         elif quantity_q and not ruling_q:
             _others_q = [t for t in _anchor_tokens(q)
@@ -19424,6 +19478,14 @@ def _thin_supplement(query: str, result: dict, final: str,
                      (f"{prim} نصاب معین ندارد", 12)]
             for _o in _others_q:
                 specs.append((f"{_o} {prim} مقدار واجب", 12))
+                # v200: taxable-kinds sentence binding tax +
+                # subtype («زکات واجب نمی‌شود مگر در
+                # جنس‌های چهارگانه: گندم…») — without it the
+                # supplement carried only generic nisab
+                # sentences and the gate refused زکات گندم
+                # for the missing subtype
+                specs.append(
+                    (f"{_o} {prim} واجب نمی‌شود مگر", 12))
         elif cond_q:
             specs = [(f"شرایط صحت {prim}", 12),
                      (f"شرایط {prim}", 12),
@@ -19572,6 +19634,7 @@ def _thin_supplement(query: str, result: dict, final: str,
                 # variant folding is display cleaning, not
                 # rewriting (same fold FTS already applies)
                 s = (s.replace("\u200f", "").replace("ى", "ی")
+                     .replace("ي", "ی")
                      .replace("ك", "ک").replace("ة", "ه"))
                 # v190 Q&A composite: the ruling clause can
                 # precede the quoted question («بازی شطرنج
@@ -19623,7 +19686,13 @@ def _thin_supplement(query: str, result: dict, final: str,
                 # hardship bound to the topic is substance a
                 # ruling answer must carry, even when the
                 # head score is low (it is body, not head).
-                _exc = (not cond_q and "اگر" in toks
+                # v200: exception boost never fills a
+                # quantity supplement — «اگر… جایز نیست»
+                # recipient/riba sentences scored 8 by boost
+                # and headed زکات گندم چقدر, while the nisab
+                # sentence was never chosen
+                _exc = (not cond_q and not quantity_q
+                        and "اگر" in toks
                         and bool(re.search(
                             r"(جایز|می‌توان|میتوان|مشقت|"
                             r"اضطرار|ضرورت|مگر|دستکش|نباشد)",
@@ -19663,8 +19732,23 @@ def _thin_supplement(query: str, result: dict, final: str,
                     if not (toks & _MEANING_VOCAB):
                         continue
                 elif quantity_q and not ruling_q:
-                    if not (toks & _qty_vocab):
+                    # v200: amount shape, not the topic word
+                    # itself — _qty_vocab contains زکات/خمس,
+                    # so any tax sentence passed the gate
+                    if not (toks & {"مقدار", "نصاب",
+                                    "حدنصاب", "عشر",
+                                    "درصد", "محاسبه",
+                                    "معادل", "کیلوگرم",
+                                    "لیتر", "وجب", "ذراع",
+                                    "اندازه", "کیل",
+                                    "نیم"} or (
+                            _stem_forms(toks) & {
+                                "جنس", "غلات", "حبوب"}
+                            and "واجب" in toks)):
                         continue
+                    if "مثال" in toks and "نصاب" not in toks \
+                            and "حدنصاب" not in toks:
+                        continue  # worked example, v200
                 elif not (toks & _ruling_vocab) \
                         and not _exc:
                     continue
@@ -19986,7 +20070,16 @@ def _head_direct_first(query: str, ans: str) -> str:
             # » و شروع کرد به نزد از مأمون و 1 عباسیان…»,
             # شهادت امام رضا 2026-12-28): broken quote, Latin
             # digit, or unbalanced guillemets
-            return bool(re.search(r"«\s*[.،؛:]|[0-9]", p)
+            # v200: a quantity equivalence carrying its
+            # numeral («آب کر: معادل 457 لیتر… سه وجب») is
+            # the direct head, not Latin-digit garble; the
+            # digit rule excluded it from head candidates
+            _qty_num = any(w in _q for w in (
+                "چقدر", "مقدار", "نصاب", "میزان")) and \
+                _has_quantity_numeral(p)
+            return bool(re.search(r"«\s*[.،؛:]", p)
+                        or (re.search(r"[0-9]", p)
+                            and not _qty_num)
                         or p.count("«") != p.count("»")
                         or "بهسبب" in p
                         or re.search(r"\sی\s", p))
