@@ -3543,7 +3543,7 @@ _MEANING_VOCAB = {"یعنی", "مراد", "مقصود", "تفسیر", "آیه",
                   "حطمه", "عیب", "طعن", "مال", "ثروت",
                   "تکاثر", "قبر", "همان", "محافظت", "حفظ",
                   "حسادت", "معوذتین", "اعوذ", "وسواس", "نزول",
-                  "سبب", "علت"}
+                  "سبب", "علت", "ابولهب", "تبت", "مسد"}
 
 
 def _interpretation_intent(query: str) -> bool:
@@ -5395,10 +5395,18 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # for a چیست/حکم question; an ordinal fragment opening
     # («دوم اینکه اساسا داخل در موضوع…») is mid-argument
     # furniture, not a head (غیبت local v176)
-    if has_rare and any(x in (s or "") for x in (
+    if any(x in (s or "") for x in (
             "عبارت است از", "عبارتست از", "تعریف آن",
             "در تعریف")):
-        sc += 8.0
+        # v198: definition must define the asked topic;
+        # «مبارات عبارت است از…» (even truncated «رات
+        # عبارت است») does not head «طلاق خلع چیست؟»
+        sc += 8.0 if has_rare else -8.0
+    # comparison sentence («در مبارات… ولی در خلع اینگونه
+    # نیست») contrasts a neighbour, never defines head
+    if "اینگونه نیست" in (s or "") or \
+            "این گونه نیست" in (s or ""):
+        sc -= 8.0
     if re.match(r"\s*(اول|دوم|سوم|چهارم|پنجم) اینکه\b",
                 s or ""):
         sc -= 6.0
@@ -5440,11 +5448,43 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     if any(w in q for w in ("چقدر", "مقدار", "نصاب",
                             "میزان", "چه مقدار")):
         if has_rare and toks & {"مقدار", "نصاب", "محاسبه",
-                                "میزان"}:
+                                "میزان", "عشر", "درصد",
+                                "حدنصاب", "وجب", "ذراع",
+                                "لیتر", "کیلوگرم"}:
             sc += 8.0
-            if toks & {"محاسبه"} or "کم کردن" in _s \
+            if toks & {"محاسبه", "نصاب", "حدنصاب",
+                       "عشر"} or "کم کردن" in _s \
                     or "کسر" in toks:
                 sc += 4.0
+        # v198: measure-definition («آب کر به دو صورت مشخص
+        # می‌شود: وزن و حجم…») heads a چقدر question; a
+        # recipient/payment sentence («اگر امام زکات را
+        # درخواست کند… به امام بپردازند») and an emergency
+        # unit case («در حال اضطرار با کیلوگرم») do not
+        if has_rare and ("به دو صورت" in _s or
+                         "مشخص می‌شود" in _s or
+                         "مشخص می شود" in _s):
+            sc += 8.0
+        if toks & {"بپردازند", "بپردازد", "مستحق",
+                   "درخواست"} and not toks & {
+                "نصاب", "حدنصاب", "عشر", "مقدار"}:
+            sc -= 16.0
+        if "اضطرار" in toks and not toks & {
+                "وجب", "ذراع", "نصاب"}:
+            sc -= 8.0
+        # equivalence statement («آب کر: معادل 457 لیتر است
+        # یا … سه وجب») is the amount itself
+        if has_rare and "معادل" in toks and toks & {
+                "لیتر", "وجب", "ذراع", "کیلوگرم"}:
+            sc += 16.0
+        # impurity case («اگر مقدار آب نجس شده را به حد کر
+        # برسانیم پاک نمی‌شود») states a ruling about the
+        # amount, not the amount
+        if "چگالی" in toks and not has_rare:
+            sc -= 12.0
+        if toks & {"نجس", "نجاست", "پاک"} and not toks & {
+                "معادل", "وجب", "نصاب", "حدنصاب"}:
+            sc -= 12.0
     # location head (v192): a کجا/کجاست question is headed
     # by the sentence stating where/what direction the topic
     # is («مراد از قبله، جهت کعبه است…», «قبلۀ اهل عراق بین
@@ -5467,10 +5507,12 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # («چهارم: …» headed خمس معدن, «و قول دوم: اینکه منظور
     # از آن…» headed تفسیر سوره عصر, v191)
     if re.match(r"\s*(و\s+)?(اول|دوم|سوم|چهارم|پنجم|ششم|"
-                r"هفتم|هشتم|نهم|دهم)\s*[:：]", _s) and not \
-            any(w in q for w in ("شرایط", "شرط", "ارکان")) \
-            and not _conditions_enumeration(query, s):
-        sc -= 6.0
+                r"هفتم|هشتم|نهم|دهم)\s*[:：]", _s):
+        # v198: bare ordinal item («دوم: …شرط نیست» headed
+        # شرایط وجوب خمس) is mid-list even when the passage
+        # enumerates; the enumeration intro itself does not
+        # open with a bare ordinal
+        sc -= 14.0
     if re.match(r"\s*(و\s+)?(قول|نظر|دیدگاه)\s+"
                 r"(اول|دوم|سوم|چهارم|پنجم)\b", _s) and not \
             any(w in q for w in ("قول", "نظر", "دیدگاه",
@@ -16661,7 +16703,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 256  # v197: fresh12 heads — recipient/other-subtype/person-qada/historical/specific-case/measure/slaughter, سیاه=مشکی + مسد synonyms
+_ANSWER_LOGIC_VERSION = 257  # v198: quantity nisab/unit head, definition-anchor, comparison head, ordinal conditions head, surah verse-subject
 
 _CACHE_PURGED = [False]
 
