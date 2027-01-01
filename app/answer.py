@@ -4752,7 +4752,7 @@ _FACET_TERMS = {
     "قضا": [("فوت", "ترک")],
     "نصر": [("فتح", "پیروزی", "یاری")],
     "جعفر": [("تسبیحات", "سبحان"), ("ثواب", "آمرزش", "گناه")],
-    "عرش": [("خلق", "بناء", "دین")],
+    "عرش": [("خلق", "خلقت", "بناء", "بنا", "بناست", "دین", "الخلق", "البناء")],  # natural fa answer says بنا/خلقت, facet looped rescue (v166)
     "اخلاص": [("صمد",)],
     "ماعون": [("یتیم", "مسکین")],
     "توبه": [("پشیمانی", "ندامت")],
@@ -14135,7 +14135,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 222  # v166 semantic body/head veto, facet exception tightened, other-kafara general
+_ANSWER_LOGIC_VERSION = 223  # v166 semantic body/head veto + عرش facet forms
 
 _CACHE_PURGED = [False]
 
