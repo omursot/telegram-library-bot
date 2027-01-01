@@ -3470,8 +3470,11 @@ def _other_kafara_sentence(query: str, s: str) -> bool:
         # قتل عمد, fresh2 v164)
         _present0 = {k for k, forms in _KAFARA_SUBTYPES.items()
                      if forms & toks}
-        _topic0 = (_anchor_tokens(query)
-                   - {"کفاره", "كفارة", "حکم", "چیست"})
+        _prim_k0 = _primary_topic_anchor(query)
+        _topic0 = {_prim_k0} if _prim_k0 else (
+            _anchor_tokens(query)
+            - {"کفاره", "كفارة", "حکم", "چیست", "کردن",
+               "کند", "شود", "است"})
         if _present0 and _topic0 and not (_topic0 & toks) \
                 and not any(t in (s or "") for t in _topic0):
             return True
@@ -3876,6 +3879,52 @@ def _secondary_sentence(query: str, s: str) -> bool:
             _stoks & {"یعنی", "مراد", "هلاکت", "ابابیل",
                       "نهر", "فاطمه", "خیر", "عطا", "پناه"}):
         return True
+    # example-specific named prayer («در این مثال صحت نماز
+    # ظهر متوقف بر نماز عشا نیست» headed شرایط صحت نماز,
+    # live v169): an example about ظهر/عشا is not the general
+    # conditions enumeration
+    if "شرایط" in (query or "") and "نماز" in (query or "") \
+            and any(x in (s or "") for x in (
+                "در این مثال", "در مثال")) and (
+            _stoks & {"ظهر", "عشا", "عصر", "مغرب", "صبح"}) \
+            and not (_stoks & {"طهارت", "قبله", "ستر", "نیت",
+                               "وقت", "ارکان", "شروط"}):
+        return True
+    # asker request preamble («خواهش می‌کنم برای ما حدود سخن
+    # گفتن… را مشخص نمایید» headed دست دادن, live v169) and
+    # article intro («ابتدا پاسخ‌های… را بررسی می‌نماییم»)
+    if any(x in (s or "") for x in (
+            "خواهش می‌کنم برای ما", "خواهش میکنم برای ما",
+            "را مشخص نمایید", "بررسی می‌نماییم",
+            "بررسی می نماییم", "ابتدا پاسخ‌های",
+            "ابتدا پاسخ های")):
+        return True
+    # همزه grammar/recitation markers beyond v169 list
+    if "همزه" in (query or "") and "سوره" in (query or "") \
+            and any(x in (s or "") for x in (
+                "مخفف کردن همزه", "همزة القطع", "همزه القطع",
+                "أسقطت همزة", "اسقطت همزة", "قراءة خطأ",
+                "وقف و مخفف", "همزه بخواند")) and not (
+            _stoks & {"لمزه", "عیب", "طعن", "حطمه", "مال"}):
+        return True
+    # doubled-vowel OCR garble («بازگشاات سااومین… ویران
+    # شااد» in همزه body, live v169)
+    if len(re.findall(r"[\u0600-\u06FF]*اا[\u0600-\u06FF]*",
+                      s or "")) >= 2:
+        return True
+    # other chapter's conditions in a conditions answer
+    # («شرط دوم: آزاد بودن… قضای حج» / نذر کودک in شرایط
+    # توبه, live v169): شرط bound to نذر/حج/طلاق… absent
+    # from the question, primary topic absent
+    if "شرایط" in (query or ""):
+        _prim_s = _primary_topic_anchor(query)
+        _other_cond = {"نذر", "حج", "طلاق", "زکات", "خمس",
+                       "اعتکاف", "احرام", "عمره", "ذبح",
+                       "قربانی", "نیابت"}
+        if ((_other_cond & _stoks)
+                - set(content_tokens(query or ""))) and not (
+                _prim_s and _prim_s in (s or "")):
+            return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
 
@@ -4273,6 +4322,11 @@ def _direct_head_score_raw(query: str, s: str) -> float:
             sc += 8.0
         elif _sm_d.group(1) not in toks and "قدر" not in toks:
             sc -= 10.0
+    if "شرایط" in q and any(x in _s for x in (
+            "در شرایطی که", "سودی نبخشد", "سودی نخواهد")):
+        sc -= 10.0  # conditional narrative, not conditions
+    if "شرایط" in q and "در این مثال" in _s:
+        sc -= 10.0  # example ruling, not general conditions
     if (_st_v := toks & {"فضیلت", "ثواب"}) and (
             {"جمعه", "ظهر", "عصر", "مغرب", "عشا"} & toks) \
             and not ({"جمعه", "ظهر", "عصر", "مغرب", "عشا"}
@@ -5010,6 +5064,12 @@ def _synonym_expansions(query: str) -> list[str]:
         out = ["مصافحه نامحرم حرام",
                "دست دادن با زن نامحرم جایز نیست",
                "لمس بدن نامحرم حرام"] + out
+    if "حکم" in (query or "") and "شرایط" in (query or ""):
+        _prim_e = _primary_topic_anchor(query)
+        if _prim_e:
+            out = [f"احکام {_prim_e}",
+                   f"شرایط صحت {_prim_e}",
+                   f"{_prim_e} مالک قبض"] + out
     if "وقف" in (query or "") and any(
             w in (query or "") for w in ("حکم", "شرایط")):
         out = ["وقف مالک قبض صیغه وقف",
@@ -5255,6 +5315,14 @@ def _synonym_expansions(query: str) -> list[str]:
             # two-word phrasings (v111 روزه/اخلاص)
             out.append(syn)
             out.append(f"{tok} {syn}")
+    if "حکم" in (query or "") and "شرایط" in (query or ""):
+        _prim_f = _primary_topic_anchor(query)
+        if _prim_f:
+            _front_f = [f"احکام {_prim_f}",
+                        f"شرایط صحت {_prim_f}",
+                        f"{_prim_f} مالک قبض"]
+            out = _front_f + [e for e in out
+                              if e not in _front_f]
     seen, uniq = set(), []
     for e in out:
         if e not in seen:
@@ -14400,7 +14468,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 226  # v169 primary-topic anchor, topic-first supplement, homonym/garble secondary, poll stability
+_ANSWER_LOGIC_VERSION = 227  # v170 final topic guard, head force, example/asker/other-conditions secondary
 
 _CACHE_PURGED = [False]
 
@@ -15356,6 +15424,19 @@ def _substance_score(query: str, result: dict,
                          "عطا", "بخشید", "پناه", "شر"})
                      for _s in _ans_sents):
             failures.append("surah_tafsir_missing")
+    # surah meaning bound: «همزه و لمزه یعنی چه» answered by
+    # grammar همزه + a garbled یعنی sentence never binding
+    # meaning to the surah (live v169)
+    if _surah_m2 and "تفسیر" in _q and any(
+            w in _q for w in ("یعنی", "معنای", "معنی")):
+        _sn3 = _surah_m2.group(1)
+        if not any(_sn3 in _s and (set(content_tokens(_s)) & {
+                "یعنی", "مراد", "مقصود", "عیب", "طعن",
+                "مال", "حطمه", "نهر", "فاطمه", "خیر",
+                "هلاکت", "ابابیل", "پناه", "شر"})
+                for _s in _ans_sents):
+            failures.append("interpretation_thin")
+            failures.append("head_missing")
     # kafara facet: «کفاره شکستن قسم» listed کفاره قتل/صید/عهد
     # and never stated the قسم کفاره (2026-12-28): one sentence
     # must bind کفاره to the question's rarest other anchor
@@ -16797,7 +16878,12 @@ def _head_direct_first(query: str, ans: str) -> str:
         # from the question yields to a clearly closer direct
         # piece even when rule scores tie (neighbouring-topic
         # heads share the question's words by construction)
-        _sem_veto = (_sims.get(0, 0.0) < 0.40
+        _direct_force = (
+            _direct_head_score(query, pieces[0]) < 0
+            and _direct_head_score(query, pieces[best]) >= 8
+            and _direct_head_score(query, pieces[best])
+            >= _direct_head_score(query, pieces[0]) + 8)
+        _sem_veto = _direct_force or (_sims.get(0, 0.0) < 0.40
                      and _sims.get(best, 0.0)
                      > _sims.get(0, 0.0) + 0.12
                      and _score(pieces[best]) >= 0)
@@ -16999,6 +17085,51 @@ def _missing_facet_terms(query: str, fail: list,
     return out[:4]
 
 
+
+def _final_topic_guard(query: str, pre_final: str,
+                       final: str) -> str:
+    """Reader-view topic guard (v170): prune/head/clean can
+    drop the only topic sentence, or rescue can ship a long
+    answer never naming the asked topic (وقف answer: 3,154
+    chars, zero وقف, ازدواج موقت/ذبح body, live v169).
+    Restore the most direct topic sentence from the pre-final
+    body when one exists; otherwise an honest refusal beats
+    an irrelevant long answer. Principle/synonym/named-book
+    answers that legitimately lack the literal topic stand.
+    """
+    try:
+        prim = _primary_topic_anchor(query)
+        if not prim or _token_df(prim) > 10000:
+            return final
+        forms = {prim} | {x for x in _SYNONYMS.get(prim, [])
+                          if " " not in x}
+        if prim == "مصافحه":
+            forms |= {"دست"}
+            if "دست دادن" in final or "مصافحه" in final:
+                return final
+        elif any(t in final for t in forms):
+            return final
+        if _scope_intent(query):
+            return final
+        _ft = set(content_tokens(final))
+        if _ft & {"یاری", "معاونت"} and _ft & {"ظالم", "گناه"} \
+                and _ft & {"جایز", "عدم", "نباید", "حرام"}:
+            return final  # citable principle head (اجاره)
+        _cands = [x.strip() for x in split_sentences(pre_final)
+                  if x.strip() and any(t in x for t in forms)
+                  and not _secondary_sentence(query, x)]
+        if _cands:
+            _cands.sort(key=lambda x: -_direct_head_score(
+                query, x))
+            _body = re.sub(r"^\s*بر اساس منابع\s*[:：]\s*",
+                           "", final, count=1).strip()
+            return ("بر اساس منابع: " + _cands[0] +
+                    (" " + _body if _body else ""))
+        return NOT_FOUND
+    except Exception:
+        return final
+
+
 def answer_question(query: str, mode: str = "fast",
                     deadline_s: float | None = None) -> dict:
     """Returns {"answer", "hits", "related", "found"}.
@@ -17050,8 +17181,10 @@ def answer_question(query: str, mode: str = "fast",
                 if cached.get("found") and cached.get("answer"):
                     cached = dict(cached)
                     _pre_c = _clean_answer_text(cached["answer"])
-                    _fin_c = _head_direct_first(
-                        query, _prune_secondary(query, _pre_c))
+                    _fin_c = _final_topic_guard(
+                        query, _pre_c, _head_direct_first(
+                            query, _prune_secondary(
+                                query, _pre_c)))
                     # never restore the unpruned body: it
                     # re-ships secondary filler (v164)
                     cached["answer"] = _fin_c
@@ -17433,6 +17566,11 @@ def answer_question(query: str, mode: str = "fast",
                     if len(_final) >= 700:
                         break
                     _final = (_final.rstrip() + " " + _x).strip()
+            _final = _final_topic_guard(
+                query, _pre_final, _final)
+            if _final == NOT_FOUND:
+                result["found"] = False
+                result["hits"] = []
             result["answer"] = _final
         _trel0 = _time.perf_counter()
         result = _ensure_related(query, result)
