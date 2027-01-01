@@ -3494,6 +3494,22 @@ def _identity_named(query: str, s: str) -> bool:
                             and not _is_verbish(x)]
                 if _between:
                     return True
+                # v220 reverse identity: «امریکا آن مسیح
+                # دجال است» — the name stands BEFORE the
+                # topic+copula, between is empty, so دجال
+                # headed with «شکارچی شکار است» instead; a
+                # specific token shortly before topic+copula
+                # names who the topic is
+                if _j == _ti + 1:
+                    _before = [x for x in _ct[max(0, _ti - 4):_ti]
+                               if x not in q and len(x) >= 3
+                               and x not in (
+                                   "آن", "این", "همان", "مسیح",
+                                   "حضرت", "امام")
+                               and _token_df(x) <= 20000
+                               and not _is_verbish(x)]
+                    if _before:
+                        return True
                 break
     return False
 
@@ -3683,6 +3699,16 @@ def _is_interrogative_sentence(s: str) -> bool:
             return True
         if len(t.split()) <= 25:
             return True
+        # v220 narrated question tail: «…فرمود آنگاه که این
+        # فسادها آشکار شود: • یا أمیرالمومنین متی یخرج
+        # الدجال؟» shipped in دجال body — a short question
+        # segment after the last colon is a quoted
+        # question, reporting verb or not
+        _tail = re.split(r"[:：]", t)[-1].strip()
+        if _tail and len(_tail.split()) <= 12 and re.search(
+                r"متی|متى|آیا|چیست|چگونه|چرا|کدام|چه کسی",
+                _tail):
+            return True
         # quoted ruling question with declarative prefix
         # («پرسش بانک: … اجاره ماهانه … حلال است یا حرام؟»)
         # headed اجاره supplement ranking (v123)
@@ -3765,6 +3791,19 @@ def _conditions_enumeration(query: str, s: str) -> bool:
             "لباس", "مکان", "عورت"}) >= 2:
         forms = _topic_forms_of(query, drop=_COND_Q_WORDS)
         if toks & forms:
+            return True
+    # v220 موارد enumeration: fiqh books state obligation
+    # conditions as «آنچه خمسش واجب است، که هفت مورد است:
+    # اول غنایم…» — no شرط token, so شرایط وجوب خمس
+    # false-refused while the seven-item list sat in the
+    # library; numeral+مورد bound to topic+واجب/وجوب is
+    # the conditions enumeration for every such topic
+    if re.search(r"(?:یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|"
+                 r"[0-9۰-۹٠-٩]+)\s*(?:مورد|چیز|قسم)", s or "") \
+            and toks & {"واجب", "وجوب", "واجبات"}:
+        forms = _topic_forms_of(query, drop=_COND_Q_WORDS)
+        if toks & forms or any(f in (s or "") for f in forms
+                               if len(f) >= 3):
             return True
     if not (toks & {"شرط", "شرایط", "شروط", "ارکان", "رکن",
                     "مبطلات", "واجبات"}):
@@ -6104,6 +6143,29 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                 "انسان", "خسران", "خسر", "فاطمه", "نهر",
                 "خیر", "زیان"}:
         sc += 35.0
+    # v220 surah head binds the surah itself: «مرتبه‌ی
+    # اخلاص در توحید یعنی…» (virtue of sincerity, no surah)
+    # headed تفسیر سوره اخلاص over the صمد gloss; a sentence
+    # naming سوره+name/alt-name or carrying verse words is
+    # the tafsir head, a virtue sentence without سوره is not
+    if _interpretation_intent(query) and "سوره" in (query or ""):
+        _sm_h = re.search(r"سوره\s+([\u0600-\u06FF]+)",
+                          query or "")
+        _alt_h = {"اخلاص": "توحید", "توحید": "اخلاص",
+                  "حمد": "فاتحه", "فاتحه": "حمد",
+                  "دهر": "انسان", "انسان": "دهر"}
+        _names_h = {_sm_h.group(1)} if _sm_h else set()
+        if _sm_h and _alt_h.get(_sm_h.group(1)):
+            _names_h.add(_alt_h[_sm_h.group(1)])
+        if "سوره" in toks and toks & _names_h:
+            sc += 34.0
+        elif toks & {"صمد", "قل", "احد", "خسران", "کوثر",
+                     "فلق", "ناس"} and "یعنی" in toks:
+            sc += 12.0
+        elif "سوره" not in toks and not (
+                "یعنی" in toks and toks & {
+                    "خسران", "نهر", "خیر", "فاطمه"}):
+            sc -= 12.0
     anchors = _anchor_tokens(query)
     forms = _topic_forms_of(query)
     sc += 2.0 * len(toks & anchors) + 1.0 * len(toks & forms)
@@ -8149,6 +8211,32 @@ def _synonym_expansions(query: str) -> list[str]:
         out = [f"تفسیر سوره {_sn_e} متشابهات",
                f"معنای سوره {_sn_e}",
                f"سورة {_sn_e} تفسير الإنسان"] + out
+        # v220 alternate surah names: the tafsir chapter is
+        # «تفسیر سوره‌ی توحید», the question says اخلاص —
+        # recall must name the book's own title
+        _alt_e = {"اخلاص": "توحید", "توحید": "اخلاص",
+                  "حمد": "فاتحه", "فاتحه": "حمد",
+                  "بنی‌اسرائیل": "اسراء", "اسراء": "بنی‌اسرائیل",
+                  "دهر": "انسان", "انسان": "دهر"}.get(_sn_e)
+        if _alt_e:
+            out = [f"تفسیر سوره {_alt_e}",
+                   f"سوره {_alt_e} قل هو الله احد صمد"] + out
+    # v220 conditions-of-obligation recall: the list sits
+    # under «آنچه خمسش واجب است، هفت مورد» wording, never
+    # «شرایط وجوب» — name the موارد phrasing generally
+    if "شرایط" in (query or "") and "وجوب" in (query or ""):
+        _prim_c = _primary_topic_anchor(query)
+        if _prim_c:
+            out = [f"آنچه {_prim_c}ش واجب است موارد",
+                   f"موارد {_prim_c} واجب است",
+                   f"در چه چیز {_prim_c} واجب است"] + out
+    # v220 who-is recall: identity sits in «X همان Y است» /
+    # «Y آن X است» wording; literal search surfaced garble
+    if _WHOIS_RE.search(query or ""):
+        _prim_w = _primary_topic_anchor(query)
+        if _prim_w:
+            out = [f"{_prim_w} همان است",
+                   f"آن {_prim_w} است"] + out
     # v209 marriage-contract conditions recall: the list
     # sits scattered (ایجاب و قبول، شاهد، صیغه عربی، تمایز
     # زن) in شرح شرایع کتاب نکاح; name those facets
@@ -17997,7 +18085,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 287  # v219: future-discourse/article-meta body prune
+_ANSWER_LOGIC_VERSION = 288  # v220: موارد conditions, reverse identity, narrated-question tail, surah alt-name
 
 _CACHE_PURGED = [False]
 
