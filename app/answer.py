@@ -3622,8 +3622,17 @@ def _identity_referent_named(query: str, s: str) -> bool:
                          # دجال هستند» referent=True, headed
                          # دجال کیست over امریکا equation)
                          "نیروهای", "نیروهاي", "دشمن", "اصلی", "جنبش",
-                         "طبق", "احادیث", "جبهه", "لشکر") \
-                        or x.endswith(("های", "هاي")):
+                         "طبق", "احادیث", "جبهه", "لشکر",
+                         # v226 event/time noun before
+                         # topic+copula is timing, not a name
+                         # («پیش از ظهور سفیانی است» headed
+                         # سفیانی as referent equation)
+                         "ظهور", "قیام", "جنگ", "حادثه",
+                         "زمان", "روز", "ماه", "سال", "پیش",
+                         "قبل", "بعد", "هنگام", "وقت", "را",
+                         "که", "خود") \
+                        or x.endswith(("های", "هاي",
+                                       "هایی", "هايي")):
                     break
                 if len(x) >= 3 and _token_df(x) <= 20000 \
                         and not _is_verbish(x):
@@ -3795,6 +3804,60 @@ def _whois_body_filler(query: str, s: str) -> bool:
             re.search(r"(دوازده ها|مقرب ان|مؤمن ان|ها این"
                       r"|ان تسلیم|ها و زمان)", t):
         return True
+    # v226 question-echo before ref exemption: a sentence
+    # carrying ؟ is a question, not an identity statement,
+    # even spliced to a referent equation («آیا این فرد…
+    # همان سفیانی مذکور در احادیث است؟» ref=True shipped)
+    if "؟" in t and ("شما" in t or re.search(
+            r"(بگویی|مطالبه کنی|می‌پرسی|میپرسی)", t)
+            or re.match(r"\s*آیا\b", t)
+            or re.search(r"(کجا است|کجاست|کیست)\s*؟", t)):
+        return True
+    # v226 event narrative: who-is body narrated the
+    # figure's future deeds (شکست/خروج/آتش‌بس/عقب‌نشینی)
+    # at saturated mention score; identity gates check
+    # existence, not body composition (سفیانی head نسب +
+    # all-event body). Strong predicates only; weak
+    # markers (ظهور/قیام/لشکر/جنگ bare) never trigger.
+    # Identity main clause (copula before first event
+    # marker, or sign-noun predicate) exempt; event
+    # before copula is argumentative, not exempt.
+    if not any(w in q for w in (
+            "خروج", "ظهور", "جنگ", "شکست", "نشانه", "علائم",
+            "علامات", "زمان", "کجا", "چه می‌کند", "سرنوشت",
+            "عاقبت", "حادثه", "وقایع", "قبل از", "بعد از")):
+        _ev = re.search(
+            r"(خروج\s+(می‌کند|می‌کنند|میکند|کرد|کرده|نکرده"
+            r"|نکرده‌اند|خواهد|می‌شود|میشود)"
+            r"|(قبل|بعد)\s+از\s+خروج"
+            r"|شکست\s+(داد|داده|می‌دهد|خورد|خورده|می‌خورد"
+            r"|می خورند|می‌خورند|نهائی|نهایی)"
+            r"|(قبل|بعد|با)\s+شکست"
+            r"|جنگید|جنگیده|به جنگ[^.]{0,40}خواهد رفت"
+            r"|عقب\s*(میراند|می‌راند|نشینی|نشسته)"
+            r"|پس\s*(میراند|می‌راند)"
+            r"|(تصرف|اشغال|فتح)\s+(می‌کند|کرد|میکند)"
+            r"|کشته\s+(می‌شود|خواهد شد)|به قتل می‌رسد"
+            r"|آتش[‌ ]بس\s+(می بندد|می‌بندد|بسته|امضا)"
+            r"|قرارداد آتش[‌ ]بس"
+            r"|(ماه|سال)\s+بعد از ظهور"
+            r"|پس اگر[^.]{0,80}(خروج|شکست|جنگ))", t)
+        if _ev:
+            _prim_ev = _primary_topic_anchor(query)
+            if _prim_ev and _prim_ev in t:
+                _cop_ev = re.search(
+                    r"(است|بود|هستند|می‌باشد|میباشد|خواهد بود)"
+                    r"(\s|[.؛،]|$)", t)
+                _sign_ev = re.search(
+                    r"(علائم|علامت|نشانه)[^.]{0,30}ظهور"
+                    r"|زمینه‌ساز ظهور|زمینهساز ظهور", t)
+                _ident_ev = ref or _identity_description(
+                    query, s)
+                if not (_ident_ev and (
+                        (_cop_ev and _cop_ev.start()
+                         < _ev.start())
+                        or _sign_ev)):
+                    return True
     if ref:
         return False
     # C numerology / abjad computation
@@ -10728,6 +10791,25 @@ def _seam_hard_count_raw(s: str, cheap: bool = False) -> int:
                 (".", "؟", "!", "…")) \
                 or i in _alpha_bounds:
             continue  # a and b sit in different sentences: no seam
+        # v226 boundary-shift splice («به ظهورو صل می شود» =
+        # ظهور وصل, و glued to previous word): rare a=Xو
+        # (common X) + short fragment b joining with و into
+        # a common word. Measured library-wide 75 Persian
+        # hits, 40/40 sampled garble, 0 clean; conditions
+        # are essential (unrefined shape hits colloquial)
+        if not arabic and not cheap and len(a) >= 4 \
+                and a.endswith("و") and "\u200c" not in a \
+                and 2 <= len(b) <= 3 \
+                and b not in _SHORT_OK and b not in (
+                    "و", "که", "را", "از", "به", "در", "با",
+                    "بر", "تا", "یا", "است", "بود", "شد",
+                    "می", "نمی", "ها", "ان", "ای", "آن",
+                    "این", "او", "ما", "تو", "من", "چه",
+                    "نه", "هم", "پس", "اگر", "ولی", "اما") \
+                and _token_df(a) <= 20 \
+                and _token_df(a[:-1]) >= 500 \
+                and _token_df("و" + b) >= 500:
+            sig += 2
         if a == "که" and b == "را":
             sig += 2  # را needs a noun phrase before it, never که
         if a == "که" and b.replace("\u200c", "") in (
@@ -18594,7 +18676,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 293  # v225 phrase lane, ref-over-desc head upgrade, clause salvage, filler twins (was 292 v224)
+_ANSWER_LOGIC_VERSION = 294  # v226 whois event narrative, question-echo before ref, boundary-shift seam (was 293 v225)
 
 _CACHE_PURGED = [False]
 
@@ -21746,7 +21828,12 @@ def _thin_supplement(query: str, result: dict, final: str,
                       (f"پرچم {prim} هدایت", 12),
                       (f"{prim} یکی از شخصیتهای دوران ظهور",
                        12),
-                      (f"همان {prim} مذکور در احادیث", 12)]
+                      (f"همان {prim} مذکور در احادیث", 12),
+                      # v226 sign/chapter shapes (سفیانی
+                      # علامت‌های واضح / و اما سفیانی،
+                      # پس او مردی منحرف…)
+                      (f"{prim} یکی از علامت", 12),
+                      (f"و اما {prim}", 12)]
         elif interp_q and not cond_q and not ruling_q:
             # tafsir thin body (کوثر pruned to the نهر sentence
             # alone): search the meaning phrasings themselves;
@@ -21911,7 +21998,9 @@ def _thin_supplement(query: str, result: dict, final: str,
                             f"{prim} یکی از شخصیتهای",
                             f"{prim} حجتی است",
                             f"پرچم {prim} هدایت",
-                            f"همان {prim} مذکور"):
+                            f"همان {prim} مذکور",
+                            f"{prim} یکی از علامت",
+                            f"و اما {prim}"):
                         for ch, sc in phrase_chunks(_ph, 6):
                             # v225 phrase chunk may already
                             # sit deep in search pool past
@@ -22472,6 +22561,11 @@ def _thin_supplement(query: str, result: dict, final: str,
                             any(w in s for w in (
                                 "فرزندان", "فرزند", "نسب")):
                         rank += 4
+                    # v226 garble-seam candidate must not
+                    # outrank clean identity («ظهور مهدی با
+                    # ساختگی… هایی دجال است» headed دجال)
+                    rank -= 8 * min(
+                        2, _seam_hard_count(s))
                 cands.append((rank, s, ch, toks, score))
         if not cands:
             return None
