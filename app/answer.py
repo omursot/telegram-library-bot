@@ -4420,6 +4420,10 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                       query or "")
     if _sm_q and _interpretation_intent(query) and not (
             _stoks & {"سوره", "سورة", "آیه", "یعنی", "مراد",
+                      # v211 «منظور از انسان، جنس انسان
+                      # می‌باشد» was secondary: منظور/مقصود
+                      # are meaning vocabulary like مراد
+                      "منظور", "مقصود",
                       "تفسیر", "نازل", "نزلت", "صمد",
                       "اعوذ", "أعوذ",
                       # v209 verse-content words are tafsir
@@ -5263,7 +5267,10 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                         # verse's own words, not the surah name
                         "خسران", "خسر", "زیان", "تواصوا",
                         "آمنوا", "صالحات", "بالحق", "بالصبر",
-                        "یعنی", "فاطمه"}):
+                        # v211 منظور/مقصود/مراد meaning
+                        # clause («منظور از انسان…»)
+                        "یعنی", "فاطمه", "منظور", "مقصود",
+                        "مراد"}):
                 return True
         else:
             _prim_b = _primary_topic_anchor(query)
@@ -5743,6 +5750,35 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     sc = 0.0
     if _secondary_sentence(query, s):
         sc -= 8.0
+    # v211 bibliographic/title furniture never heads: an
+    # Arabic book-title sentence («التفسیر والمفسرون (بحث
+    # تفصيلي عن نشأة التفسیر… من عصر النبي», direct 18)
+    # headed تفسیر سوره عصر, and a citation opening
+    # («(وسائل‌الشیعه: ج۷، ص۳۰۱ –ابواب نماز جمعه…) جمعه
+    # فریضۀ واجب است», direct 25) headed شرایط امام جمعه
+    # over the شروط enumeration itself
+    if _sent_lang(s) == "ar" and not re.search(
+            r"سورة\s|سوره\s", s or ""):
+        sc -= 25.0
+    if re.match(r"\s*\([^)]{0,80}(?:ج\s*[0-9۰-۹]|ص\s*[0-9۰-۹]"
+                r"|ابواب|باب\s)", s or ""):
+        sc -= 20.0
+    # v211 definition question headed by praise of a person
+    # («احمدالحسن… در درون خودش متواضع است… معذرت
+    # می‌خواهم», direct 17; «ایشان قلۀ تواضع بود») states
+    # no meaning; a synonym gloss bound to the topic
+    # («فروتنی و تواضع پیشه کنید») is closer substance
+    if _definition_intent(query):
+        if any(x in (s or "") for x in (
+                "معذرت می‌خواهم", "معذرت می خواهم",
+                "در درون خودش", "قلۀ", "قلهٔ")) or re.search(
+                r"(?:ایشان|او)\s+[^.؛]{0,30}بود\s*$",
+                (s or "").strip()):
+            sc -= 16.0
+        if any(f in (s or "") for f in _topic_forms_of(query)
+               if len(f) >= 3) and toks & {
+                "فروتنی", "خضوع", "خشوع", "افتادگی"}:
+            sc += 6.0
     # v209 asker-voice quote names سوره+تفسیر so it outscored
     # the book's own answer 41 to negative (عصر); it is the
     # question, never the head
@@ -6301,7 +6337,12 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         # with only generic nisab sentences and the final
         # gate refused for the missing subtype
         if not (has_rare and toks & {"زکات", "خمس"}
-                and toks & {"واجب", "نصاب", "حدنصاب"}):
+                and toks & {"واجب", "نصاب", "حدنصاب"}) and not \
+                _conditions_enumeration(query, s):
+            # v211 «پنجم: شروط امام‌جمعه: ۱- عقل ۲- ایمان
+            # ۳- عدالت…» IS the conditions enumeration; the
+            # ordinal penalty cancelled its enumeration bonus
+            # and a citation-furniture sentence headed instead
             sc -= 14.0
     if re.match(r"\s*(و\s+)?(قول|نظر|دیدگاه)\s+"
                 r"(اول|دوم|سوم|چهارم|پنجم)\b", _s) and not \
@@ -17590,7 +17631,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 273  # v210: narrator-questioner/polemic/imam-jome secondary, surname ruling guard, thin-surah wide skip
+_ANSWER_LOGIC_VERSION = 275  # v211: منظور tafsir exempt, bibliographic/citation head, enumeration ordinal+supplement, definition praise head
 
 _CACHE_PURGED = [False]
 
@@ -19049,6 +19090,13 @@ def _facet_supplement(query: str, result: dict,
                             {"شب", "یازده", "رکعت"} <= _st:
                         _rank += 8
                     _rank += _direct_head_score(query, sent)
+                    if _conditions_enumeration(query, sent):
+                        # v211 شروط enumeration must outrank a
+                        # duty detail («خطیب… باید ایستاده
+                        # باشد» supplement-headed شرایط امام
+                        # جمعه over «شروط امام‌جمعه: عقل،
+                        # ایمان، عدالت…»)
+                        _rank += 20
                     if _is_continuation_head(sent) \
                             or _is_fragment_head(sent):
                         _rank -= 12  # cleaner drops such a head
