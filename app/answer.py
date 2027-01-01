@@ -4461,7 +4461,11 @@ def _conditions_enumeration(query: str, s: str) -> bool:
         # (early in the sentence), not a passing mention
         _head_toks = set(content_tokens(
             " ".join((s or "").split()[:6])))
-        if _head_toks & _NEIGHBOUR_ACTS:
+        # v234: subtract query tokens here too — the asked
+        # act in the first six tokens (نیابت سه شرط دارد…
+        # و در احرام نیز) is the subject, not a neighbour
+        if (_head_toks & _NEIGHBOUR_ACTS) - set(
+                content_tokens(query or "")):
             return False
         if _enum_subject_unasked(query, s):
             return False
@@ -4933,6 +4937,17 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
     ruling. Sources/related keep their full Q&A text; only
     the composed answer body is pruned."""
     if _is_interrogative_sentence(s):
+        return True
+    # v234 homonym: نیابت عامه/خاصه فقها is ولایت فقیه
+    # material, not deputyship conditions, when the query
+    # binds نیابت to a fiqh act the sentence never names
+    if "نیابت" in (query or "") and any(
+            w in (query or "") for w in (
+                "حج", "روزه", "نماز", "زکات", "قربانی")) and (
+            "نیابت عامه" in (s or "")
+            or "نیابت خاصه" in (s or "")) and not any(
+            w in (s or "") for w in (
+                "حج", "روزه", "نماز", "زکات", "قربانی")):
         return True
     # v209 asker-voice quoted question: «در کتاب متشابهات در
     # تفسیر سوره‌ی عصر شما فرموده‌ای: (انسان، علی… است)»
@@ -6852,6 +6867,29 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     sc = 0.0
     if _secondary_sentence(query, s):
         sc -= 8.0
+    # v234 nested-facet head demotion (diag v193-aqd):
+    # «برای ولایت داشتن ایمان و عدالت شرط است» headed
+    # شرایط صحت عقد ازدواج (25 vs شاهد 14) — the شرط
+    # predicates over an unasked intermediate facet, the
+    # asked topic is only a locative frame. Head-only;
+    # body completeness keeps the sentence.
+    if set(content_tokens(query or "")) & {
+            "شرایط", "شروط", "شرط"}:
+        _mn234 = re.search(
+            r"برای\s+([\u0600-\u06FF]+)\s+"
+            r"(?:داشتن|بودن)\b[^.؛]{0,80}شرط", s or "")
+        if _mn234 and _mn234.group(1) not in set(
+                content_tokens(query or "")):
+            sc -= 16.0
+        # v234 scattered ordinal item (چهارم: خیار… پنجم:
+        # تصدیق…) headed عقد; a mid-list item is not the
+        # general conditions head (شرط اول may head)
+        _mo234 = re.match(
+            r"\s*(?:شرط\s+|رکن\s+)?"
+            r"(دوم|سوم|چهارم|پنجم|ششم|هفتم|هشتم|نهم|دهم)"
+            r"\s*[:：]", s or "")
+        if _mo234 and not _is_enum_unit(s):
+            sc -= 18.0
     # v230 verbless list-item fragment never heads however
     # many anchors+ruling words it binds («روزۀ واجب در حین
     # سفر به جز آن چه استثنا شده است» direct 20 headed حکم
@@ -9038,6 +9076,14 @@ def _facet_carrying(query: str, s: str) -> bool:
         if _recognition_sign_sentence(query, s):
             return True
         anchors = _anchor_tokens(query)
+        # v234: facet of a modifier chapter word must not
+        # shield/manufacture a head when the primary topic
+        # is a neighbouring act (نیابت حج: حج facet استطاعت
+        # headed the answer with a مستطیع case, diag v193)
+        _prim_fc = _primary_topic_anchor(query)
+        if _prim_fc in _NEIGHBOUR_ACTS:
+            anchors = {a for a in anchors
+                       if a == _prim_fc}
         return any(_syn_match(s, {t})
                    for a in anchors
                    for grp in _FACET_TERMS.get(a, [])
@@ -9291,9 +9337,14 @@ def _synonym_expansions(query: str) -> list[str]:
                         f"{_t} واجب می‌شود شرط",
                         f"شرایط {_t}"]
             else:
-                out += [f"شرایط {_t}", f"ارکان {_t}",
-                        f"مبطلات {_t}", f"شرایط صحت {_t}",
-                        f"{_t} صحیح است", f"شروط {_t}"]
+                # v234: source phrasings «X صحیح است /
+                # X شرط دارد» front — ارکان/مبطلات spent
+                # the capped slots and نیابت opener
+                # (rank 0 under صحیح است) never ran
+                out += [f"شرایط {_t}", f"{_t} صحیح است",
+                        f"{_t} شرط دارد", f"شروط {_t}",
+                        f"شرایط صحت {_t}", f"ارکان {_t}",
+                        f"مبطلات {_t}"]
         if "نماز" in (query or "") and "شرایط" in (query or ""):
             # a named prayer subtype (جمعه/عید/جماعت/…) has
             # its own conditions chapter; the generic
@@ -19028,7 +19079,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 301  # v233 scattered stated-count enum gather + complete-enum body binding, heading-anchored enum block fallback (facet/division/order guards, seen-seed fix), block heads + complete-run head guards (was 300 v232)
+_ANSWER_LOGIC_VERSION = 302  # v234 neighbour-guard query subtraction, modifier-facet suppression, conditions source-phrasing expansions, nested-facet head demotion, separated عبارت‌اند از opener, short nominal enum items, +-8 heading reachable, prune complete-set coherence, stated-count completeness trigger (was 301 v233)
 
 _CACHE_PURGED = [False]
 
@@ -19705,7 +19756,12 @@ def _substance_score(query: str, result: dict,
     # مثقال/استطاعت/آل محمد/وصیت/اموال); the supplement's
     # wide search finds it and adoption gates protect
     # against a neighbouring-topic sentence.
+    _prim_sub = _primary_topic_anchor(query)
     for _a in sorted(_anchors):
+        # v234: modifier facet (حج->استطاعت under نیابت حج)
+        # is not required completeness; prim facet is
+        if _prim_sub in _NEIGHBOUR_ACTS and _a != _prim_sub:
+            continue
         for _grp in _FACET_TERMS.get(_a, []):
             if not any(_syn_match(ans, {t}) for t in _grp):
                 failures.append(
@@ -21362,8 +21418,11 @@ _ENUM_NUMERAL_V = {"یک": 1, "دو": 2, "سه": 3, "چهار": 4,
 _ENUM_OPENER_RE = re.compile(
     r"(دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|[0-9۰-۹٠-٩]+)\s*"
     r"(?:شرط|مورد|چیز|قسم|رکن)\s*"
-    r"(?:دارد|است|هستند|می‌باشد|میباشد|واجب می‌شود|می‌شود)?\s*"
-    r"(?:\[[0-9۰-۹٠-٩]+\]\s*)?[:：]")
+    r"(?:(?:دارد|است|هستند|می‌باشد|میباشد|واجب می‌شود|می‌شود)?\s*"
+    r"(?:\[[0-9۰-۹٠-٩]+\]\s*)?[:：]"
+    # v234 separated opener: «باید هفت شرط در او محقق شود
+    # … عبارت اند از:» (وجوب روزه) — count and colon apart
+    r"|[^.؛]{0,60}?عبارت\s*(?:اند|است)\s*از\s*[:：])")
 _ENUM_ITEM_START_RE = re.compile(
     r"\s*(?:شرط\s+|رکن\s+)?"
     r"(اول|اوّل|دوم|دوّم|سوم|سوّم|چهارم|پنجم|ششم|هفتم|"
@@ -21887,8 +21946,18 @@ def _prune_secondary(query: str, ans: str) -> str:
                     _oc = _enum_opener_count(p)
                     if _oc:
                         _op_counts.add(_oc)
-                if any(set(range(1, _oc + 1)) <= _embedded
-                       for _oc in _op_counts):
+                # v234 coherence: pooled ordinals from
+                # foreign lists (کفاره شش مورد + polar
+                # چهارم/پنجم/ششم under وجوب روزه) must not
+                # disable the scattered drop; the opener
+                # piece itself must be topic-bound
+                _op_bound = any(
+                    _enum_opener_count(p)
+                    and _conditions_enumeration(query, p)
+                    for p in kept)
+                if _op_bound and any(
+                        set(range(1, _oc + 1)) <= _embedded
+                        for _oc in _op_counts):
                     _consecutive = True
             _has_direct = any(
                 _ord_num(p) is None
@@ -22462,6 +22531,46 @@ _NUMERAL_WORDS = {"دو": 2, "سه": 3, "چهار": 4, "پنج": 5,
                   "ده": 10}
 
 
+def _enum_incomplete_stated(query: str, final: str) -> bool:
+    """v234: conditions answer whose head states a count
+    («هفت شرط…») but whose body lacks the complete
+    1..count ordinal run (or a complete inline list)."""
+    try:
+        _body = re.sub(r"^\s*بر اساس منابع\s*[:：]\s*", "",
+                       final or "")
+        _pieces = _atomic_enum_pieces(
+            [p.strip() for p in split_sentences(_body)
+             if p.strip()])
+        if any(_complete_inline_enumeration(query, p)
+               for p in _pieces):
+            return False
+        _ords = {_ENUM_ORDINAL_V[g] for p in _pieces
+                 for g in _ENUM_ITEM_ANY_RE.findall(p)}
+        _prim234 = _primary_topic_anchor(query)
+        for p in _pieces:
+            # opener piece must bind the asked topic: a
+            # foreign «شامل شش مورد» (کفاره) pooled ordinals
+            # 1..6 and masked the incomplete هفت شرط run;
+            # pre-reorder the opener may sit past piece 3
+            if _prim234 and _prim234 not in (p or ""):
+                continue
+            _count = _enum_opener_count(p)
+            if not _count:
+                # head cut before «عبارت اند از:» («باید
+                # هفت شرط در او محقق شود و اگر…»)
+                _mm = re.search(
+                    r"(دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده)"
+                    r"\s+(?:شرط|مورد)\b", p or "")
+                if _mm:
+                    _count = _ENUM_NUMERAL_V[_mm.group(1)]
+            if _count:
+                return not set(
+                    range(1, _count + 1)) <= _ords
+        return False
+    except Exception:
+        return False
+
+
 def _enumeration_block(query: str, chunks):
     """v222 complete enumeration block assembly.
 
@@ -22501,7 +22610,11 @@ def _enumeration_block(query: str, chunks):
             r"به شرح زیر است)?\s*"
             r"(دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده)\s*"
             # v227 «دو شرط دارد: شرط اول…» opener (نذر)
-            r"(?:مورد|چیز|قسم|شرط)\s*(?:است|دارد)\s*[:：])")
+            # v234 separated «هفت شرط در او محقق شود …
+            # عبارت اند از:» (وجوب روزه)
+            r"(?:مورد|چیز|قسم|شرط)\s*"
+            r"(?:(?:است|دارد)\s*[:：]"
+            r"|[^.؛]{0,60}?عبارت\s*(?:اند|است)\s*از\s*[:：]))")
         def _cut_footer(_raw_f):
             # v230: site TOC footer rides on prose chunks
             # («… سر فصل ها فهرست موضوعات کتاب اصل اول:
@@ -22634,6 +22747,20 @@ def _enumeration_block(query: str, chunks):
             _heading = None
             if not _bound:
                 _heading = _heading_in(_win)
+                if not _heading:
+                    # v234: +-8 heading search was
+                    # unreachable when unbound (seeds near
+                    # items 4-5 never saw the heading)
+                    try:
+                        _win8b = get_chunks_range(
+                            ch.source_id, _idx - 8, _idx + 8)
+                        _win8b = [c for c in _win8b
+                                  if not _is_nav_chunk(
+                                      c.text or "")
+                                  and not _is_title_toc_chunk(c)]
+                        _heading = _heading_in(_win8b)
+                    except Exception:
+                        _heading = None
                 if not _heading:
                     continue
             _opener = None
@@ -22815,7 +22942,11 @@ def _enumeration_block(query: str, chunks):
                             "", _txt)
                         _txt = re.sub(r"\s+", " ",
                                       _txt).strip()
-                        if 15 <= len(_txt) <= 700:
+                        # v234 short nominal items are real
+                        # («شرط اول: بلوغ» 13ch, وجوب روزه)
+                        # inside a heading-anchored sequence
+                        _floor234 = 10 if _fallback else 15
+                        if _floor234 <= len(_txt) <= 700:
                             _items[_n] = (_txt, c)
             if _fallback:
                 # items must appear in ascending order in the
@@ -22977,8 +23108,12 @@ def _thin_supplement(query: str, result: dict, final: str,
         if head_only and cond_q:
             _ords_t = {_ENUM_ORDINAL_V[g] for g in
                        _ENUM_ITEM_ANY_RE.findall(final or "")}
+            # v234: pooled 1..6 under a هفت شرط head is
+            # NOT a complete run (وجوب روزه صحت/foreign
+            # ordinals); stated-count incompleteness wins
             if len(_ords_t) >= 3 and _ords_t == set(
-                    range(1, max(_ords_t) + 1)):
+                    range(1, max(_ords_t) + 1)) and not \
+                    _enum_incomplete_stated(query, final):
                 return None
         ruling_q = any(w in q for w in ("حکم", "کفاره"))
         interp_q = _interpretation_intent(q)
@@ -23172,9 +23307,13 @@ def _thin_supplement(query: str, result: dict, final: str,
             specs = ([(f"{prim} {_f}", 12)
                       for _grp in _FACET_TERMS.get(prim, [])
                       for _f in _grp[:3]]
-                     + [(f"شامل مورد است اول {prim}", 12),
+                     + [(f"شرایط وجوب {prim}", 12),
+                        (f"شرایط لازم برای وجوب {prim}", 12),
+                        (f"شامل مورد است اول {prim}", 12),
                         (f"آنچه {prim}ش واجب است موارد", 12)]
                      if "وجوب" in q else []) + [
+                     (f"{prim} صحیح است", 12),
+                     (f"{prim} شرط دارد", 12),
                      (f"شرایط صحت {prim}", 12),
                      (f"شرایط {prim}", 12),
                      (f"مقدمات {prim}", 12),
@@ -23394,7 +23533,11 @@ def _thin_supplement(query: str, result: dict, final: str,
                     1 for _t_b, _ in _seq_b
                     if _norm_have(_t_b)[:40] in _final_norm_b
                     or _content_have(_t_b))
-                if _have_b >= len(_seq_b) // 2:
+                # v234: half-present loosely (اقامت/مقیم
+                # mentions) blocked وجوب روزه block adoption
+                # while the run was صحت items; stands only
+                # when essentially the whole list ships
+                if _have_b >= len(_seq_b) - 1:
                     # v229 complete enumeration already ships:
                     # the length floor must not pad it with
                     # case/anecdote filler (نذر 296->790, three
@@ -23426,9 +23569,13 @@ def _thin_supplement(query: str, result: dict, final: str,
                           "enumeration stands, no pad",
                           flush=True)
                     return None
-                if head_only and _head_enum_b:
+                if head_only and _head_enum_b and not \
+                        _enum_incomplete_stated(query, final):
                     pass  # existing enum head never displaced
-                elif _have_b < len(_seq_b) // 2:
+                    # (v234: a stated-count head with an
+                    # incomplete/scrambled run is displaced
+                    # by the complete block, وجوب روزه)
+                elif _have_b < len(_seq_b) - 1:
                     _hits_b = list(result.get("hits") or [])
                     _ids_b = {c.id for c, _ in _hits_b}
 
@@ -26046,6 +26193,15 @@ def answer_question(query: str, mode: str = "fast",
                     # fail=[] and length>=650 starve every
                     # supplement (خمس broken run); head_only
                     # thin adopts the block or changes nothing
+                    # v234 completeness trigger: stated-
+                    # count opener heads but ordinal run
+                    # incomplete/scrambled (وجوب روزه
+                    # 2049ch, هفت شرط head, صحت items) —
+                    # length/direct head starved the block
+                    or (("شرایط" in (query or "")
+                         or "شروط" in (query or ""))
+                        and _enum_incomplete_stated(
+                            query, _final))
                     or (("شرایط" in (query or "")
                          or "شروط" in (query or ""))
                         and not _final_head_direct(
