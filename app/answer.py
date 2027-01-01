@@ -3996,8 +3996,23 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                 "مهدی", "ظهور", "امام زمان", "قائم")) and any(
             x in (s or "") for x in (
                 "عصر غیبت", "زمان غیبت", "غیبت امام",
-                "غیبت مهدی", "دوران غیبت")) and not (
+                "غیبت مهدی", "دوران غیبت", "وضعیت غیبت")) and not (
             _stoks & {"استغفار", "حلالیت", "عیب", "پنهان"}):
+        return True
+    # occultation continuation (v189): the next sentence of
+    # the ولایت فقیه chunk carries no غیبت token at all
+    # («پس داوریها باید به نزد او برده شوند و سر سپردن به
+    # حکم او واجب است») and leaked into حکم غیبت body.
+    # Judgement/authority-of-the-jurist shape with none of
+    # the backbiting vocabulary is neighbouring material
+    # for a backbiting-ruling question, generally.
+    if "غیبت" in (query or "") and any(
+            w in (query or "") for w in ("کفاره", "حکم", "حرام")) \
+            and not any(w in (query or "") for w in (
+                "مهدی", "ظهور", "امام زمان", "قائم", "ولایت")) \
+            and (_stoks & {"داوریها", "داوری", "ولایت"}) \
+            and not (_stoks & {"عیب", "پنهان", "مؤمن",
+                               "استغفار", "حلالیت"}):
         return True
     # numbered مسئلة ruling of another chapter («مسئلة دوم:
     # مدت انتظار در زن آزاد…» in کفاره غیبت body, v187): a
@@ -15735,7 +15750,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 245  # v188: prim-bound ruling qualifies, other-kafara medium, supplement seam exemption
+_ANSWER_LOGIC_VERSION = 246  # v189: head supplement, remedy principle, occultation leak, wide waste
 
 _CACHE_PURGED = [False]
 
@@ -18159,7 +18174,27 @@ def _prune_secondary(query: str, ans: str) -> str:
         return ans
 
 
-def _thin_supplement(query: str, result: dict, final: str):
+def _remedy_principle_sentence(query: str, s: str) -> bool:
+    """People's-rights remedy principle for a kafara question
+    (v189): the library has no کفاره غیبت medium; the citable
+    remedy is «برای بخشش گناه مربوط به بندگان، چاره‌ای جز
+    به دست آوردن برائت ذمه و اعاده‌ی حقوق به صاحبان آنها
+    نیست» (متشابهات جلد ۴) — it names no topic token, so the
+    prim-bound supplement dropped it and کفاره غیبت shipped
+    thin with definition only. Shape: kafara question +
+    برائت ذمه/حقوق بندگان/اعاده حقوق/حلالیت + چاره/جز/نیست.
+    A generic استغفار medium is other-kafara, not this."""
+    if "کفاره" not in (query or ""):
+        return False
+    t = (s or "").replace("ك", "ک").replace("ي", "ی")
+    return bool(re.search(
+        r"(برائت ذمه|حقوق بندگان|حقوق بندگانت|اعاده‌ی حقوق|"
+        r"اعاده حقوق|طلب حلالیت|حلالیت طلبیدن)", t)) and bool(
+        re.search(r"(چاره|جز|نیست|باید|لازم)", t))
+
+
+def _thin_supplement(query: str, result: dict, final: str,
+                     head_only: bool = False):
     """Substance floor for a thin honest answer (v177).
 
     Pruning secondary filler can leave a correct but thin
@@ -18181,7 +18216,7 @@ def _thin_supplement(query: str, result: dict, final: str):
     (new_final, new_hits) or None."""
     try:
         if not final or final == NOT_FOUND \
-                or len(final) >= 650:
+                or (len(final) >= 650 and not head_only):
             return None
         prim = _primary_topic_anchor(query)
         if not prim:
@@ -18222,6 +18257,10 @@ def _thin_supplement(query: str, result: dict, final: str):
             specs = [(f"{prim} حرام است", 12),
                      (f"حکم {prim} حرام", 12),
                      (f"{prim} توبه استغفار حلالیت", 12),
+                     # v189 remedy principle search (کفاره
+                     # غیبت: برائت ذمه sentence names no topic)
+                     ("گناه مربوط به بندگان برائت ذمه حقوق", 12),
+                     (f"{prim} حلالیت طلبیدن برائت ذمه", 12),
                      (f"تعریف {prim} عبارت است از", 12),
                      (f"{prim} اگر مشقت جایز", 12),
                      (f"{prim} اگر اضطرار ضرورت مگر", 12)]
@@ -18298,7 +18337,9 @@ def _thin_supplement(query: str, result: dict, final: str):
                         or "؟" in s:
                     continue  # quoted Q&A composite
                 toks = set(content_tokens(s))
-                if prim not in toks and prim not in s:
+                _remedy = _remedy_principle_sentence(query, s)
+                if prim not in toks and prim not in s \
+                        and not _remedy:
                     continue
                 # v184 exception shape: اگر + permission/
                 # hardship bound to the topic is substance a
@@ -18374,6 +18415,11 @@ def _thin_supplement(query: str, result: dict, final: str):
                 score = _direct_head_score(query, s)
                 if _exc:
                     score = max(score, 8)
+                if _remedy:
+                    # remedy principle is body substance for
+                    # a kafara question even though its head
+                    # score is negative (no topic token)
+                    score = max(score, 9)
                 if score < 5:
                     continue
                 # near-duplicate of the body or of an
@@ -18396,16 +18442,41 @@ def _thin_supplement(query: str, result: dict, final: str):
                              r"شرط نمی‌باشد)", s):
                     rank -= 8  # negation for another act
                     # («لفظ خاصی در نیّت شرط نیست» اهدای ثواب)
-                cands.append((rank, s, ch, toks))
+                if _remedy:
+                    # v189: remedy principle outranks generic
+                    # ruling sentences in a kafara supplement
+                    # (it was 5th, past the 4-sentence cap)
+                    rank += 18
+                cands.append((rank, s, ch, toks, score))
         if not cands:
             return None
         cands.sort(key=lambda x: -x[0])
+        if head_only:
+            # v189 head supplement: a substantial ruling
+            # answer whose head is mid-argument («یعنی موضوع
+            # غیبت عبارت است از…», head_missing) while the
+            # library carries the direct ruling sentence
+            # («غیبت حرام است و منظور…», score 17) that never
+            # entered the hits. Prepend that one cited
+            # sentence only when clearly more direct.
+            _pm_h = re.match(r"\s*بر اساس منابع\s*[:：]\s*",
+                             final or "")
+            _body_h = final[_pm_h.end():] if _pm_h else final
+            _pieces_h = [x.strip() for x in
+                         split_sentences(_body_h) if x.strip()]
+            _head_sc_h = _direct_head_score(
+                query, _pieces_h[0]) if _pieces_h else -99
+            _best_h = max(cands, key=lambda x: x[4])
+            if _best_h[4] < 15 or _best_h[4] < _head_sc_h + 3:
+                return None
+            cands = [_best_h]
         hits = list(result.get("hits") or [])
         hit_ids = {ch.id for ch, _ in hits}
         out, added = final.rstrip(), 0
         _added_sents = []
-        for rank, s, ch, toks in cands:
-            if len(out) >= 650 or added >= 4:
+        for rank, s, ch, toks, _score_c in cands:
+            if (len(out) >= 650 and not head_only) \
+                    or added >= (1 if head_only else 4):
                 break
             if any(toks and ht and len(toks & ht) /
                    max(1, min(len(toks), len(ht))) >= 0.55
@@ -18441,11 +18512,20 @@ def _thin_supplement(query: str, result: dict, final: str):
         _body_t = final[_pm_t.end():] if _pm_t else final
         _pieces_t = [x.strip() for x in
                      split_sentences(_body_t) if x.strip()]
-        if _pieces_t and (_secondary_sentence(
-                query, _pieces_t[0])
-                or _direct_head_score(query, _pieces_t[0]) < 8):
+        if head_only or any(
+                _remedy_principle_sentence(query, x)
+                for x in _added_sents) or (
+                _pieces_t and (_secondary_sentence(
+                    query, _pieces_t[0])
+                    or _direct_head_score(
+                        query, _pieces_t[0]) < 8)):
             _keep_t = [x for x in _pieces_t
                        if not _secondary_sentence(query, x)]
+            # v189: remedy principle is body, never head —
+            # definition/ruling opens, برائت ذمه follows
+            _added_sents.sort(
+                key=lambda x: _remedy_principle_sentence(
+                    query, x))
             out = ("بر اساس منابع: "
                    + " ".join(_added_sents + _keep_t))
         print(f"thin supplement: +{added} sentences "
@@ -19229,8 +19309,18 @@ def answer_question(query: str, mode: str = "fast",
                             "clause_missing", "head_missing",
                             "head_offtopic", "unclean_head",
                             "specific_coverage", "evidence_coverage"} \
-                            and len(_clean_answer_text(
-                                result.get("answer") or "")) >= 1800:
+                            and (len(_clean_answer_text(
+                                result.get("answer") or "")) >= 1800
+                            or (set(_fail) <= {
+                                "head_missing", "head_offtopic",
+                                "unclean_head"}
+                                and len(_clean_answer_text(
+                                    result.get("answer") or ""))
+                                >= 700)):
+                        # v189: head-only fail on a substantial
+                        # body — wide re-extract (2.5s local
+                        # حکم غیبت) was not adopted; the head
+                        # supplement fixes the head cheaper
                         print("substance: wide skipped soft-fail "
                               "substantial", flush=True)
                         _wide = None
@@ -19262,6 +19352,17 @@ def answer_question(query: str, mode: str = "fast",
                             _wide = None
                     if _skip_wide:
                         pass
+                    elif {"kafara_missing", "topic_missing"} \
+                            <= set(_fail) and len(
+                            _clean_answer_text(
+                                result.get("answer") or "")) >= 700:
+                        # v189: junk body naming neither topic
+                        # nor kafara medium (کفاره غیبت wide
+                        # 3.8s local, candidate same fails,
+                        # prune+supplement rebuilt it anyway)
+                        print("substance: wide skipped junk "
+                              "kafara body", flush=True)
+                        _wide = None
                     elif _deadline_past(0.18) and not (
                             set(_fail) & _hard) and len(
                             _clean_answer_text(
@@ -19481,6 +19582,15 @@ def answer_question(query: str, mode: str = "fast",
                                          _final)
                 if _thin is not None:
                     _final, result["hits"] = _thin
+            elif "head_missing" in (
+                    result.get("_substance_fail") or []):
+                # v189: substantial body, indirect head —
+                # one direct cited sentence from the library
+                # opens the answer (حکم غیبت)
+                _head_supp = _thin_supplement(
+                    query, result, _final, head_only=True)
+                if _head_supp is not None:
+                    _final, result["hits"] = _head_supp
             _final = _final_topic_guard(
                 query, _pre_final, _final)
             if _final == NOT_FOUND and len(_pre_final) >= 300:
