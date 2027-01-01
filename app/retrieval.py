@@ -458,26 +458,35 @@ def _load_phrase_asset():
                   flush=True)
             return None
         import numpy as _np
-        bi_off = _np.array(_np.memmap(
-            path, dtype="<u4", mode="r", offset=off, shape=(ntok + 1,)))
-        tri_off = _np.array(_np.memmap(
-            path, dtype="<u4", mode="r",
-            offset=off + (ntok + 1) * 4, shape=(ntok + 1,)))
+        from array import array as _array
+        # array('I'/'Q') + bisect instead of numpy searchsorted:
+        # a lookup is one binary search over ~30-300 entries and
+        # numpy's per-call overhead dominated it (9.2us -> 3.4us
+        # per phrase, profile 2027-01-01); same bytes, same values
+        def _u32(off_, n_):
+            a_ = _array("I")
+            a_.frombytes(_np.memmap(
+                path, dtype="<u4", mode="r", offset=off_,
+                shape=(n_,)).tobytes())
+            return a_
+        def _u64(off_, n_):
+            a_ = _array("Q")
+            a_.frombytes(_np.memmap(
+                path, dtype="<u8", mode="r", offset=off_,
+                shape=(n_,)).tobytes())
+            return a_
+        bi_off = _u32(off, ntok + 1)
+        tri_off = _u32(off + (ntok + 1) * 4, ntok + 1)
         # RAM: mmap page faults on the live disk made fresh
         # questions minutes-slow (2026-12-27 live رجعت 378s)
-        bi_entries = _np.array(_np.memmap(
-            path, dtype="<u4", mode="r",
-            offset=off + dir_bytes, shape=(nbi,)))
-        tri_entries = _np.memmap(
+        bi_entries = _u32(off + dir_bytes, nbi)
+        tri_entries = memoryview(_np.memmap(
             path, dtype="<u8", mode="r",
-            offset=off + dir_bytes + nbi * 4, shape=(ntri,))
+            offset=off + dir_bytes + nbi * 4,
+            shape=(ntri,))).cast("B").cast("Q")
         _tokdf_base = off + dir_bytes + nbi * 4 + ntri * 8
-        tokdf_off = _np.array(_np.memmap(
-            path, dtype="<u4", mode="r", offset=_tokdf_base,
-            shape=(65537,)))
-        tokdf_entries = _np.array(_np.memmap(
-            path, dtype="<u8", mode="r",
-            offset=_tokdf_base + 65537 * 4, shape=(ntokdf,)))
+        tokdf_off = _u32(_tokdf_base, 65537)
+        tokdf_entries = _u64(_tokdf_base + 65537 * 4, ntokdf)
         _phrase_asset = {"tokens": tokens, "bi_off": bi_off,
                          "tri_off": tri_off, "bi": bi_entries,
                          "tri": tri_entries, "tokdf_off": tokdf_off,
@@ -504,25 +513,25 @@ def _asset_phrase_df(asset, phrase_norm: str) -> int | None:
         a = tokens.get(toks[0]); b = tokens.get(toks[1])
         if a is None or b is None:
             return None
-        import numpy as _np
-        lo = int(asset["bi_off"][a]); hi = int(asset["bi_off"][a + 1])
-        bucket = asset["bi"][lo:hi]
-        pos = int(_np.searchsorted(bucket, _np.uint32(b << 16)))
-        if pos < len(bucket) and int(bucket[pos]) >> 16 == b:
-            return int(bucket[pos]) & 0xFFFF
+        from bisect import bisect_left as _bisect
+        lo = asset["bi_off"][a]; hi = asset["bi_off"][a + 1]
+        bi = asset["bi"]
+        pos = _bisect(bi, b << 16, lo, hi)
+        if pos < hi and bi[pos] >> 16 == b:
+            return bi[pos] & 0xFFFF
         return 0
     if len(toks) == 3:
         ids = [tokens.get(t) for t in toks]
         if any(i is None for i in ids):
             return None
-        import numpy as _np
+        from bisect import bisect_left as _bisect
         a, b, c = ids
-        lo = int(asset["tri_off"][a]); hi = int(asset["tri_off"][a + 1])
-        bucket = asset["tri"][lo:hi]
+        lo = asset["tri_off"][a]; hi = asset["tri_off"][a + 1]
+        tri = asset["tri"]
         key = ((b << 16) | c) << 16
-        pos = int(_np.searchsorted(bucket, _np.uint64(key)))
-        if pos < len(bucket) and int(bucket[pos]) >> 16 == (b << 16) | c:
-            return int(bucket[pos]) & 0xFFFF
+        pos = _bisect(tri, key, lo, hi)
+        if pos < hi and tri[pos] >> 16 == (b << 16) | c:
+            return tri[pos] & 0xFFFF
         return 0
     return None
 
@@ -534,17 +543,17 @@ def token_df_lookup(term_norm: str) -> int | None:
     if asset is None or not len(asset.get("tokdf", [])):
         return None
     import hashlib
-    import numpy as _np
+    from bisect import bisect_left as _bisect
     h = int.from_bytes(
         hashlib.blake2b(term_norm.encode("utf-8"),
                         digest_size=8).digest(), "little") >> 20
     bucket_id = h >> 28
-    lo = int(asset["tokdf_off"][bucket_id])
-    hi = int(asset["tokdf_off"][bucket_id + 1])
-    bucket = asset["tokdf"][lo:hi]
-    pos = int(_np.searchsorted(bucket, _np.uint64(h << 20)))
-    if pos < len(bucket) and int(bucket[pos]) >> 20 == h:
-        return int(bucket[pos]) & 0xFFFFF
+    lo = asset["tokdf_off"][bucket_id]
+    hi = asset["tokdf_off"][bucket_id + 1]
+    tokdf = asset["tokdf"]
+    pos = _bisect(tokdf, h << 20, lo, hi)
+    if pos < hi and tokdf[pos] >> 20 == h:
+        return tokdf[pos] & 0xFFFFF
     return 0
 
 def _sqlite_phrase_table_ok(conn) -> bool:
@@ -593,9 +602,18 @@ def phrase_df_lookup(phrase_norm: str) -> int | None:
         # vocabulary occurs nowhere: definitive 0 without an FTS
         # count scan (garble/repair-variant phrases, 2026-12-27)
         toks = phrase_norm.split()
-        if 2 <= len(toks) <= 3 and any(
+        if len(toks) >= 2 and any(
                 _token_absent_exact(t) for t in toks):
             return 0
+        if len(toks) > 3:
+            # a longer phrase occurs only where every constituent
+            # trigram occurs: a definitive-0 trigram settles the
+            # whole phrase exactly, without a multi-common-token
+            # FTS count scan («رسول الله به شکل» 5.3ms, 2027-01-01)
+            for _i in range(len(toks) - 2):
+                if _asset_phrase_df(
+                        asset, " ".join(toks[_i:_i + 3])) == 0:
+                    return 0
     conn = fts_conn_ready()
     if conn is None or not _sqlite_phrase_table_ok(conn):
         return None

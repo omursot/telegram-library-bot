@@ -9,17 +9,22 @@ _MAP = {
     "ﷲ": "الله",
 }
 _DIACRITICS = re.compile(r"[\u064B-\u0652\u0670\u0640]")
+# one translate pass instead of 13 replace passes, precompiled
+# regexes instead of re-module cache lookups (604k calls per 3
+# heavy questions, profile 2027-01-01); no _MAP value is itself
+# a _MAP key, so the single pass equals the sequential replaces
+_TRANS = {ord(k): v for k, v in _MAP.items()}
+_NON_WORD = re.compile(r"[^\w\s\u0600-\u06FF]", flags=re.UNICODE)
+_WS = re.compile(r"\s+")
 
 def normalize(text: str) -> str:
     if not text:
         return ""
-    text = unicodedata.normalize("NFKC", text)
-    for k, v in _MAP.items():
-        text = text.replace(k, v)
+    text = unicodedata.normalize("NFKC", text).translate(_TRANS)
     text = _DIACRITICS.sub("", text)
     text = text.lower()
-    text = re.sub(r"[^\w\s\u0600-\u06FF]", " ", text, flags=re.UNICODE)
-    text = re.sub(r"\s+", " ", text).strip()
+    text = _NON_WORD.sub(" ", text)
+    text = _WS.sub(" ", text).strip()
     return text
 
 _EDGE_PUNCT = "؟?،؛.:«»()[]{}\"'«»…ـ"

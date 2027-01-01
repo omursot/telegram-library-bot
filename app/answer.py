@@ -9005,19 +9005,23 @@ def _unknown_share(alpha_toks: list[str]) -> float:
     except Exception:
         return 0.0
 
-@lru_cache(maxsize=8192)
-@lru_cache(maxsize=8192)
+_CLEAN_TOK_TRANS = str.maketrans(
+    {"(": " ", ")": " ", "«": " ", "»": " ", "ـ": ""})
+_HARAKAT_RE = re.compile(r"[ً-ٰٟ]")
+
+
+@lru_cache(maxsize=32768)
 def _clean_tok(t: str) -> str:
     import unicodedata as _ud
-    t = _ud.normalize("NFKC", t).replace("ـ", "")
     # parenthesized honorifics («باقر(ع)») must not hide the word:
-    # split at brackets and keep the word itself
-    t = t.replace("(", " ").replace(")", " ").replace("«", " ") \
-        .replace("»", " ")
+    # split at brackets and keep the word itself; one translate
+    # pass + precompiled harakat regex (3.6us -> 2.0us per unique
+    # token, profile 2027-01-01)
+    t = _ud.normalize("NFKC", t).translate(_CLEAN_TOK_TRANS)
     parts = t.split()
     t = parts[0] if parts else ""
     t = t.strip("،.:؛؟!…•|\"")
-    return re.sub(r"[ً-ٰٟ]", "", t)  # harakat: «اِفراد» compares as «افراد»
+    return _HARAKAT_RE.sub("", t)  # harakat: «اِفراد» compares as «افراد»
 
 # --- site-metadata sanitation -------------------------------------
 # Web-article chunks glue WordPress furniture into prose sentences
@@ -10212,8 +10216,8 @@ def _repair_broken_tokens(s: str) -> str | None:
                 variants.update(_swaps(v))
         # one batched vocab lookup for all variants (each variant's
         # DF is the min over its normalized parts, as in _token_df)
-        from .normalize import normalize as _norm
-        _parts = {v: (_norm(v).split() or [_norm(v)]) for v in variants}
+        _parts = {v: (_norm_cached(v).split()
+                      or [_norm_cached(v)]) for v in variants}
         _dfs = _vocab_df_many(
             sorted({p for ps in _parts.values() for p in ps}))
         best, best_df = None, 0
