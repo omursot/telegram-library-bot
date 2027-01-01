@@ -4224,6 +4224,32 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                       "وسیله"} or (s or "").rstrip().endswith(
                           ("؟", "!", "?"))):
         return True
+    # v202 fresh food-ruling body (پنیر): a ruling about a
+    # different food/animal («برای تذکیه شدن ماهی باید زنده
+    # از آب گرفته شود…» in حکم خوردن پنیر) and a page-number
+    # splice («مو و پنیر و 589 11- از سلمان محمدی نقل شده»)
+    # are not this food's ruling
+    if "خوردن" in (query or "") and not (
+            _stoks & _topic_forms_of(query)) and not (
+            _stoks & {"خوردن"}) and (_stoks & {
+                "ماهی", "مرغ", "گاو", "گوسفند", "شتر", "خرگوش",
+                "میگو", "تخم", "عسل", "زیتون", "خرما"} - set(
+                    content_tokens(query or ""))):
+        return True
+    if re.search(r"\d{2,}\s+\d+\s*[-–]|\d+\s*[-–]\s*از\s+\S+(?:\s+\S+)?\s+نقل|دربار[ۀه]\s+\S+\s+شد(?:\.|\s|$)", s or ""):
+        return True
+    # v202 fresh definition head (شفاعت یعنی چه؟): a sentence
+    # only negating the topic («آیه، شفاعت را در هنگام معینی
+    # نفی می‌کند») does not define it; positive/meaning
+    # sentences («شفاعت در روز قیامت ثابت شده است», «اجماع
+    # دارند رسول خدا شفاعت‌کننده است») must head instead
+    if any(x in (query or "") for x in (
+            "یعنی چه", "معنای", "معنی", "چیست")) and any(
+            x in (s or "") for x in (
+                "نفی می‌کند", "نفی می کند", "منتفی", "نفی کند",
+                "نفی کرده")) and not (_stoks & {
+                    "یعنی", "مراد", "ثابت", "اجماع", "عبارت است"}):
+        return True
     # v201 fresh conditions body: narrative/practice
     # sentences («دو رکعت را خواند و در تشهد… سلام گفت و
     # فرمود: ای حماد این‌گونه نماز بگزار», «شخصی که کافر
@@ -16829,7 +16855,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 260  # v201: همزه synonyms, food-ruling riding/narrative secondary, conditions narrative secondary
+_ANSWER_LOGIC_VERSION = 261  # v202: other-food/page-splice body, definition-negation secondary
 
 _CACHE_PURGED = [False]
 
@@ -19842,6 +19868,13 @@ def _thin_supplement(query: str, result: dict, final: str,
                     else:
                         s = _rep
                         toks = set(content_tokens(s))
+                # v202: thin supplement must not re-add a
+                # secondary/garbled sentence prune dropped
+                # («مو و پنیر و گفت: از رسول خدا دربارۀ چربی
+                # شد» returned via supplement, پنیر fresh)
+                if _secondary_sentence(query, s) and not _exc \
+                        and not _remedy:
+                    continue
                 score = _direct_head_score(query, s)
                 if _exc:
                     score = max(score, 8)
