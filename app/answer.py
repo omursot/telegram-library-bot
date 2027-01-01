@@ -4531,12 +4531,19 @@ def _conditions_bound_sentence(query: str, s: str) -> bool:
     # شرایط صحت اجاره (حج provision, اجاره incidental)
     _strong = {"شرط", "شرایط", "شروط", "مقدمات", "صفات",
                "ارکان", "مبطلات", "منعقد", "متوقف", "منوط"}
+    # v236 قصد collocation (diag v195-imam): bare قصد is
+    # joining intent («قصد ملحق شدن به جماعت» bound شرایط
+    # امام جماعت); it is a condition item only as قصد
+    # قربت/اقامت/سفر/انشا/ادا/قضا (نذر/عقد/سفر keep binding)
+    _items = set(toks & _COND_ITEMS)
+    if "قصد" in _items and not re.search(
+            r"قصد\s*(?:قربت|اقامت|سفر|انشا|ادا|قضا)"
+            r"|قربت|اقامت", s or ""):
+        _items.discard("قصد")
     if matched & _literal or any(
             _token_df(f) <= 300 for f in matched):
-        return bool(toks & _strong) \
-            or bool(toks & _COND_ITEMS)
-    return bool(toks & _strong) \
-        or len(toks & _COND_ITEMS) >= 2
+        return bool(toks & _strong) or bool(_items)
+    return bool(toks & _strong) or len(_items) >= 2
 
 
 # kafara subtypes: a sentence binding کفاره to a different
@@ -4930,9 +4937,58 @@ def _garble_fragment_sentence(s: str) -> bool:
     # fused-word garble variant of the same passage
     # («خوردن خرچنگ یاهمان یونا یح کهابو الجنبی هدی نام
     # یم شود حراماست» headed خرچنگ after cache purge)
-    return bool(re.search(
-        r"(?:حرام|حلال|جایز|مکروه|واجب)است\b|یم\s+شود|"
-        r"یاهمان|کهابو", s or ""))
+    if re.search(
+            r"(?:حرام|حلال|جایز|مکروه|واجب)است\b|یم\s+شود|"
+            r"یاهمان|کهابو", s or ""):
+        return True
+    # v236 DF-inflated garble tail (diag v195-rish):
+    # «…سبب دوری از خدا و سلب توفیق ود شمی» — می‌شود
+    # glyph-permuted, predicate amputated. ود df4485
+    # (Arabic homograph) and شمی df321 defeat every
+    # fragment/unknown/phrase gate. Body-only via
+    # secondary; sources keep the sentence. Shape first,
+    # DF only when shape passes; transient DF (10**9)
+    # disables the rule.
+    _raw236 = re.sub(r"\[[0-9۰-۹٠-٩]+\]", " ", s or "")
+    if "؟" in _raw236 or "?" in _raw236:
+        return False
+    _alpha236 = [t for t in toks
+                 if t.replace("\u200c", "").isalpha()]
+    if len(_alpha236) < 10:
+        return False
+    _t1, _t2 = _alpha236[-2], _alpha236[-1]
+    _z1 = _t1.replace("\u200c", "")
+    _z2 = _t2.replace("\u200c", "")
+    if not (2 <= len(_z1) <= 3 and 2 <= len(_z2) <= 3):
+        return False
+    if _t1 in _SHORT_OK or _t2 in _SHORT_OK \
+            or _t1 in _COMMON_WORDS or _t2 in _COMMON_WORDS:
+        return False
+    if any(_is_verbish(t) or t in _COPULA_WORDS
+           for t in _alpha236[-6:]):
+        return False
+    _tail_raw = _raw236.split()[-6:]
+    if any(any(c in t for c in "،؛:«»()")
+           for t in _tail_raw):
+        return False
+    if any(x in _raw236 for x in (
+            "عبارت‌اند از", "عبارت اند از", "عبارت است از",
+            "از این قرار", "به شرح زیر")):
+        return False
+    if any(t in ("اول", "دوم", "سوم", "چهارم", "پنجم",
+                 "ششم", "هفتم", "هشتم", "نهم", "دهم")
+           for t in _alpha236[-8:]):
+        return False
+    if any(t in ("علیه", "السلام", "عنه", "عنها", "رضی",
+                 "صلی") for t in _alpha236[-4:]):
+        return False
+    if _alpha236[-3] in ("از", "به", "قلم", "نوشته",
+                         "تألیف", "تالیف"):
+        return False
+    if _arabic_dominant(s or ""):
+        return False
+    return min(_token_df(_t1), _token_df(_t2)) < 500 \
+        and _token_df(_z1 + _z2) < 10
 
 
 def _secondary_sentence_raw(query: str, s: str) -> bool:
@@ -4995,6 +5051,37 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
             r"نماز جمعه[^.؛]{0,60}(?:واجب نمی‌شود|واجب می‌شود"
             r"|شرط نماز جمعه)", s or ""):
         return True
+    # v236 امام جماعت/جمعه subject mismatch (diag
+    # v195-imam): conditions of the imam were padded with
+    # conditions of the congregation («یازده: اگر زنان در
+    # صف آخر… زن‌ها عقب‌تر بروند», «حائل بین امام و مأموم،
+    # نمازجماعت صحیح نخواهد بود» — fused نمازجماعت defeats
+    # the v230 governed-prim \s+ pattern). Arrangement /
+    # act-validity predicates are secondary when the imam's
+    # own conditions were asked; any imam-attribute vocab
+    # («زن نمی‌تواند امام جماعت شود» is a genuine
+    # condition) keeps the sentence whole.
+    if any(w in (query or "") for w in ("شرایط", "شروط")) \
+            and any(w in (query or "") for w in (
+                "امام جماعت", "امام جمعه")) and not any(
+            w in (query or "") for w in (
+                "صحت", "صف", "حائل", "مأموم", "ماموم",
+                "زن", "وجوب")):
+        _arr236 = re.search(
+            r"صف|حائل|مأموم|ماموم|عقب‌تر|عقب تر|جلوتر"
+            r"|فاصله|اتصال صفوف"
+            r"|نماز\s*(?:جماعت|جمعه)[^.؛]{0,40}"
+            r"(?:صحیح|باطل|منعقد)", s or "")
+        if _arr236 and not any(x in (s or "") for x in (
+                "ایمان", "عدالت", "عادل", "عقل", "عاقل",
+                "بلوغ", "بالغ", "حلال‌زاده", "حلال زاده",
+                "نیت امامت", "مسلمان", "شیعه", "مجتهد",
+                "فقاهت", "شرایط باشد", "شرط است")) \
+                and not re.search(
+                    r"امام[^.؛]{0,30}(?:باید|نباید|نمی‌تواند"
+                    r"|نمیتواند|لازم|می‌تواند|میتواند)",
+                    s or ""):
+            return True
     # v213 conditions body cleanup (local fresh): attendance
     # obligation («حضور پیدا کردن واجب است», «شروط نماز جمعه…
     # حضور یافتن واجب می‌گردد») is about attendees, not the
@@ -19120,7 +19207,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 303  # v234 neighbour-guard query subtraction, modifier-facet suppression, conditions source-phrasing expansions, nested-facet head demotion, separated عبارت‌اند از opener, short nominal enum items, +-8 heading reachable, prune complete-set coherence, stated-count completeness trigger (was 301 v233)
+_ANSWER_LOGIC_VERSION = 308  # v236 imam arrangement secondary, قصد collocation, garble tail, facet-parent enum scope + gather repair, foreign ordinal demotion, incomplete block adoption (was 303 v235)
 
 _CACHE_PURGED = [False]
 
@@ -21590,9 +21677,24 @@ def _atomic_enum_pieces(pieces: list, query: str = "") -> list:
                 if not _unasked:
                     _forms_g = _topic_forms_of(
                         query, drop=_COND_Q_WORDS)
+                    # v236 gather repair (diag
+                    # v195-estetaat): seen was polluted by
+                    # the failed consecutive attempt (items
+                    # absorbed without merging shrank _need),
+                    # and only pieces after the opener were
+                    # scanned (سوم sat before it). Reset to
+                    # opener-embedded ordinals; scan the
+                    # whole list (already-emitted out pieces
+                    # carry origin "o", future pieces "f").
+                    _seen_g0 = {_ENUM_ORDINAL_V[g] for g in
+                                _ENUM_ITEM_ANY_RE.findall(p)}
                     _cand = {}
-                    for _idx_g in range(i + 1, len(pieces)):
-                        _q_g = pieces[_idx_g] or ""
+                    _scan_g = [("o", _k, _v) for _k, _v
+                               in enumerate(out)] + [
+                        ("f", _k, pieces[_k])
+                        for _k in range(i + 1, len(pieces))]
+                    for _org_g, _idx_g, _q0_g in _scan_g:
+                        _q_g = _q0_g or ""
                         _marks_g = list(
                             _ENUM_ITEM_ANY_RE.finditer(_q_g))
                         if not _marks_g:
@@ -21601,7 +21703,7 @@ def _atomic_enum_pieces(pieces: list, query: str = "") -> list:
                                  for _m_g in _marks_g]
                         _ns_g = [n for n in _ns_g
                                  if 1 <= n <= count
-                                 and n not in seen]
+                                 and n not in _seen_g0]
                         if not _ns_g:
                             continue
                         _m0_g = _marks_g[0]
@@ -21616,13 +21718,43 @@ def _atomic_enum_pieces(pieces: list, query: str = "") -> list:
                             - 5 * len((set(content_tokens(_txt_g))
                                        & _NEIGHBOUR_ACTS)
                                       - set(content_tokens(query))))
+                        # v236 foreign ordinal cases (وجوب حج
+                        # gathered مسئله دوم قضا / سوم نیابت /
+                        # پنجم غذاهای آماده over the real
+                        # آزاد/زاد/مخارج items): a مسئله case
+                        # or a question is not a list item;
+                        # nominal condition shape (بودن/داشتن/
+                        # امکان/سلامت near the marker) is
+                        if "مسئل" in _pre_g[-40:] \
+                                or "مسئل" in _txt_g[:40]:
+                            _score_g -= 15
+                        if "آیا" in _txt_g[:30] \
+                                or "؟" in _txt_g:
+                            continue  # a question is never
+                            # a conditions-list item (پنجم
+                            # غذاهای آماده shipped as حج item)
+                        if re.search(
+                                r"(?:بودن|داشتن|امکان|سلامت|"
+                                r"توانایی|استطاعت|آزاد|زاد|"
+                                r"راحله|مخارج)",
+                                _txt_g[:80]):
+                            _score_g += 6
                         for n in _ns_g:
                             _cand.setdefault(n, []).append(
-                                (_score_g, _idx_g, _txt_g,
-                                 _pre_g, tuple(_ns_g)))
+                                (_score_g, (_org_g, _idx_g),
+                                 _txt_g, _pre_g,
+                                 tuple(_ns_g)))
                     _need_g = [n for n in range(1, count + 1)
-                               if n not in seen]
-                    if all(n in _cand for n in _need_g):
+                               if n not in _seen_g0]
+                    # v236 partial gather: >=2 found items
+                    # ship as one shielded unit even when
+                    # one item is missing; completeness is
+                    # judged by _enum_incomplete_stated ->
+                    # block fetch, not silent item deletion
+                    _found_g = [n for n in _need_g
+                                if n in _cand]
+                    if len(_found_g) >= 2:
+                        _need_g = _found_g
                         _chosen_g = {}
                         _used_g = set()
                         for n in _need_g:
@@ -21640,20 +21772,32 @@ def _atomic_enum_pieces(pieces: list, query: str = "") -> list:
                             {_chosen_g[m][1] for m in _need_g
                              if m < n}]
                         if sum(len(x) for x in _unit_g) <= 2400:
+                            def _pre_of(_key_g):
+                                return next(
+                                    (c[3] for n in _need_g
+                                     for c in [_chosen_g[n]]
+                                     if c[1] == _key_g
+                                     and c[3]), "")
+                            _out_g = []
+                            for _idx_g in range(len(out)):
+                                if ("o", _idx_g) in _used_g:
+                                    _pre_g = _pre_of(
+                                        ("o", _idx_g))
+                                    if len(_pre_g) >= 30:
+                                        _out_g.append(_pre_g)
+                                    continue
+                                _out_g.append(out[_idx_g])
                             _rest_g = []
                             for _idx_g in range(i + 1,
                                                 len(pieces)):
-                                if _idx_g in _used_g:
-                                    _pre_g = next(
-                                        (c[3] for n in _need_g
-                                         for c in [_chosen_g[n]]
-                                         if c[1] == _idx_g
-                                         and c[3]), "")
+                                if ("f", _idx_g) in _used_g:
+                                    _pre_g = _pre_of(
+                                        ("f", _idx_g))
                                     if len(_pre_g) >= 30:
                                         _rest_g.append(_pre_g)
                                     continue
                                 _rest_g.append(pieces[_idx_g])
-                            return out + [" ".join(_unit_g)] \
+                            return _out_g + [" ".join(_unit_g)] \
                                 + _rest_g
         # bare consecutive item sequence from اول (خمس
         # اول: غنایم؛ دوم: …) with no opener piece present
@@ -21952,14 +22096,22 @@ def _prune_secondary(query: str, ans: str) -> str:
         # direct/enumeration piece already answers; sole
         # ordinal evidence and real sequences survive
         if any(w in (query or "") for w in ("شرایط", "شروط")):
+            # v236 local-only extension (diag v195-imam):
+            # chapter-مسائل «یازده:» beside the imam list;
+            # global ordinal tables stay capped at دهم so
+            # enum-unit marker checks are untouched. Colon
+            # required — «یازده رکعت نماز شب» never matches.
             _ord_map = {"اول": 1, "دوم": 2, "سوم": 3, "چهارم": 4,
                         "پنجم": 5, "ششم": 6, "هفتم": 7,
-                        "هشتم": 8, "نهم": 9, "دهم": 10}
+                        "هشتم": 8, "نهم": 9, "دهم": 10,
+                        "یازده": 11, "دوازده": 12,
+                        "یازدهم": 11, "دوازدهم": 12}
             def _ord_num(p):
                 m = re.match(
                     r"\s*(?:شرط\s+|رکن\s+)?"
                     r"(اول|دوم|سوم|چهارم|پنجم|ششم|"
-                    r"هفتم|هشتم|نهم|دهم)\s*[:：]", p)
+                    r"هفتم|هشتم|نهم|دهم|یازدهم|دوازدهم|"
+                    r"یازده|دوازده)\s*[:：]", p)
                 return _ord_map[m.group(1)] if m else None
             # v232 sequence counts every ordinal item: bare
             # «اول: عاقل بودن» (extractive lost «شرط») beside
@@ -22581,6 +22733,30 @@ _NUMERAL_WORDS = {"دو": 2, "سه": 3, "چهار": 4, "پنج": 5,
                   "ده": 10}
 
 
+def _facet_parent_anchor(query: str):
+    """v236 (diag v195-estetaat): the asked noun is a
+    sub-facet of another query anchor's act («شرایط
+    استطاعت حج»: prim استطاعت ∈ synonyms/facet of حج),
+    so the parent act's conditions list IS the asked
+    list's home and prim-only gates must widen to it.
+    A neighbour act prim (نیابت حج) never widens — the
+    حج list must not be adopted under نیابت."""
+    try:
+        prim = _primary_topic_anchor(query)
+        if not prim or prim in _NEIGHBOUR_ACTS:
+            return None
+        for _p in _anchor_tokens(query):
+            if _p == prim or _p in _COND_Q_WORDS:
+                continue
+            if prim in _SYNONYMS.get(_p, []) or any(
+                    prim in _grp
+                    for _grp in _FACET_TERMS.get(_p, [])):
+                return _p
+    except Exception:
+        return None
+    return None
+
+
 def _enum_incomplete_stated(query: str, final: str) -> bool:
     """v234: conditions answer whose head states a count
     («هفت شرط…») but whose body lacks the complete
@@ -22597,12 +22773,23 @@ def _enum_incomplete_stated(query: str, final: str) -> bool:
         _ords = {_ENUM_ORDINAL_V[g] for p in _pieces
                  for g in _ENUM_ITEM_ANY_RE.findall(p)}
         _prim234 = _primary_topic_anchor(query)
+        # v236 facet parent (استطاعت حج): the opener
+        # «حجة الاسلام با وجود پنج شرط» binds the parent
+        # act, never prim; prim-only binding made the
+        # incomplete list invisible (diag v195-estetaat)
+        _bind234 = {_prim234} if _prim234 else set()
+        _par234 = _facet_parent_anchor(query)
+        if _par234:
+            _bind234 |= {_par234} | {
+                x for x in _SYNONYMS.get(_par234, [])
+                if " " not in x}
         for p in _pieces:
             # opener piece must bind the asked topic: a
             # foreign «شامل شش مورد» (کفاره) pooled ordinals
             # 1..6 and masked the incomplete هفت شرط run;
             # pre-reorder the opener may sit past piece 3
-            if _prim234 and _prim234 not in (p or ""):
+            if _bind234 and not any(
+                    f in (p or "") for f in _bind234):
                 continue
             _count = _enum_opener_count(p)
             if not _count:
@@ -22648,6 +22835,14 @@ def _enumeration_block(query: str, chunks):
                            if " " not in x}
         for _grp in _FACET_TERMS.get(prim, []):
             _forms |= set(_grp)
+        # v236 facet parent: استطاعت list lives inside the
+        # حج conditions chapter whose opener/title/section
+        # bind حج/حجة only (diag v195-estetaat)
+        _par236 = _facet_parent_anchor(query)
+        if _par236:
+            _forms |= {_par236} | {
+                x for x in _SYNONYMS.get(_par236, [])
+                if " " not in x}
         _ord_re = re.compile(
             r"(?<![\u0600-\u06FF])"
             # v227 «شرط اول: … شرط دوم: …» item shape (نذر
@@ -22663,7 +22858,9 @@ def _enumeration_block(query: str, chunks):
             # v234 separated «هفت شرط در او محقق شود …
             # عبارت اند از:» (وجوب روزه)
             r"(?:مورد|چیز|قسم|شرط)\s*"
-            r"(?:(?:است|دارد)\s*[:：]"
+            # v236 «با وجود پنج شرط واجب می‌شود:» (حج opener
+            # never matched است/دارد, block always None)
+            r"(?:(?:است|دارد|واجب\s+می‌شود|می‌شود)\s*[:：]"
             r"|[^.؛]{0,60}?عبارت\s*(?:اند|است)\s*از\s*[:：]))")
         def _cut_footer(_raw_f):
             # v230: site TOC footer rides on prose chunks
@@ -22690,9 +22887,17 @@ def _enumeration_block(query: str, chunks):
             if not (_open_re.search(_raw0)
                     or len(_ord_re.findall(_raw0)) >= 2):
                 continue
-            _bind0 = any(f in (ch.title or "")
-                         or f in (getattr(ch, "section", "")
-                                  or "") or f in _raw0
+            # v236 diacritic-insensitive binding: section
+            # «حِجّةُ‌الاسلام» contains neither حج nor حجة
+            # as substrings, so the حج list window never
+            # bound (استطاعت پنجم missing)
+            def _undiac(_x):
+                return re.sub(r"[\u064b-\u0652]", "",
+                              _x or "")
+            _bind0 = any(f in _undiac(ch.title)
+                         or f in _undiac(
+                             getattr(ch, "section", ""))
+                         or f in _undiac(_raw0)
                          for f in _forms)
             if not _bind0:
                 continue
@@ -22713,8 +22918,8 @@ def _enumeration_block(query: str, chunks):
                     and not _is_title_toc_chunk(c)]
             # binding via title/section of the window
             _bound = any(
-                f in (c.title or "")
-                or f in (getattr(c, "section", "") or "")
+                f in _undiac(c.title)
+                or f in _undiac(getattr(c, "section", ""))
                 for c in _win for f in _forms)
             # v233 heading-anchored fallback (diag v192-roze):
             # the only complete صحت روزه list sits in a
@@ -23034,6 +23239,16 @@ def _enumeration_block(query: str, chunks):
                         ("مقدمۀ", "مقدمه", "،", "فصل", "بخش")):
                     _frag230 += 1
             if _frag230 >= 2:
+                continue
+            # v236 neighbour-subject block: facet widening
+            # (حج forms under استطاعت) let the نذر حج list
+            # («حجی که با نذر… دو شرط دارد») return first;
+            # a block whose opener names an unasked
+            # neighbour act is not the asked list
+            if _enum_subject_unasked(query, _opener) or (
+                    (set(content_tokens(_opener))
+                     & _NEIGHBOUR_ACTS)
+                    - set(content_tokens(query))):
                 continue
             # garble guard: a reversed-OCR copy must not ship
             _joined = " ".join(t for t, _ in _seq)
@@ -23587,7 +23802,14 @@ def _thin_supplement(query: str, result: dict, final: str,
                 # mentions) blocked وجوب روزه block adoption
                 # while the run was صحت items; stands only
                 # when essentially the whole list ships
-                if _have_b >= len(_seq_b) - 1:
+                # v236: a stated-count incomplete run
+                # (استطاعت پنجم missing, have 4/5) is not
+                # "essentially whole" — only the full list
+                # stands, otherwise adopt the block
+                _need_have_b = len(_seq_b) if \
+                    _enum_incomplete_stated(query, final) \
+                    else len(_seq_b) - 1
+                if _have_b >= _need_have_b:
                     # v229 complete enumeration already ships:
                     # the length floor must not pad it with
                     # case/anecdote filler (نذر 296->790, three
@@ -23625,7 +23847,7 @@ def _thin_supplement(query: str, result: dict, final: str,
                     # (v234: a stated-count head with an
                     # incomplete/scrambled run is displaced
                     # by the complete block, وجوب روزه)
-                elif _have_b < len(_seq_b) - 1:
+                elif _have_b < _need_have_b:
                     _hits_b = list(result.get("hits") or [])
                     _ids_b = {c.id for c, _ in _hits_b}
 
@@ -24014,9 +24236,20 @@ def _thin_supplement(query: str, result: dict, final: str,
                     # admit without shape word (توبه: پشیمانی+
                     # قصد/بازگرداندن دارایی‌ها; no enumeration
                     # exists in library)
+                    # v236 توانایی collocation (diag
+                    # v195-estetaat): generic توانایی counts
+                    # as a condition item only beside a
+                    # literal anchor/facet term («توانایی
+                    # تشخیص حق از باطل» + عدالت padded
+                    # شرایط استطاعت حج)
                     elif not (toks & _cond_vocab) or not (
                             (toks & _shape)
-                            or len(toks & _cond_vocab) >= 2):
+                            or len((toks & _cond_vocab) - (
+                                {"توانایی"} if not (
+                                    toks & _anchor_tokens(query)
+                                    or _facet_carrying(
+                                        query, s))
+                                else set())) >= 2):
                         continue
                 elif interp_q and not ruling_q:
                     if not (toks & _MEANING_VOCAB):
