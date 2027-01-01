@@ -3418,6 +3418,17 @@ def _other_kafara_sentence(query: str, s: str) -> bool:
     asked = {k for k, forms in _KAFARA_SUBTYPES.items()
              if forms & set(content_tokens(query))}
     if not asked:
+        # «کفاره غیبت» names no known subtype: a sentence binding
+        # کفاره to روزه/قتل/ظهار… while the asked topic never
+        # appears is another kafara (غیبت headed by کفاره روزه/
+        # قتل عمد, fresh2 v164)
+        _present0 = {k for k, forms in _KAFARA_SUBTYPES.items()
+                     if forms & toks}
+        _topic0 = (_anchor_tokens(query)
+                   - {"کفاره", "كفارة", "حکم", "چیست"})
+        if _present0 and _topic0 and not (_topic0 & toks) \
+                and not any(t in (s or "") for t in _topic0):
+            return True
         return False
     if asked & {"قسم", "نذر"}:
         asked |= {"قسم", "نذر"}
@@ -3651,9 +3662,14 @@ def _secondary_sentence(query: str, s: str) -> bool:
     _prayers = {"شب", "جمعه", "جعفر", "میت", "آیات", "غفیله",
                 "شکر", "زیارت", "صبح", "ظهر", "عصر", "مغرب",
                 "عشا", "قضا", "مسافر", "نافله"}
-    _pm_s = re.findall(r"نماز\s+([\u0600-\u06FF]+)", s or "")
-    _pm_q = set(re.findall(r"نماز\s+([\u0600-\u06FF]+)",
-                           query or ""))
+    # only a NAMED prayer counts: «شرایط صحت نماز چیست» made
+    # چیست the asked prayer and every نماز sentence secondary
+    # (v166 local: good conditions sentence pruned to NOT_FOUND)
+    _pm_s = [w for w in re.findall(
+        r"نماز\s+([\u0600-\u06FF]+)", s or "") if w in _prayers]
+    _pm_q = {w for w in re.findall(
+        r"نماز\s+([\u0600-\u06FF]+)", query or "")
+        if w in _prayers}
     if _pm_q and _pm_s and not (set(_pm_s) & _pm_q) and not (
             _stoks & _pm_q):
         return True
@@ -14119,7 +14135,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 221  # v164 prune never restores secondary, garbled-Arabic/duplicate body drop, fresh-topic expansions
+_ANSWER_LOGIC_VERSION = 222  # v166 semantic body/head veto, facet exception tightened, other-kafara general
 
 _CACHE_PURGED = [False]
 
@@ -16177,7 +16193,43 @@ def _prune_secondary(query: str, ans: str) -> str:
         kept = [p for p in pieces
                 if not _secondary_sentence(query, p)
                 or (_facet_carrying(query, p)
-                    and _direct_head_score(query, p) > 0)]
+                    and _direct_head_score(query, p) > 6)]
+        # semantic body veto (v166, general): rule lists kept
+        # neighbouring-topic sentences whose words overlap the
+        # question (شرایط صحت روزه in شرایط نماز sim .25 vs .77,
+        # سهام example in توبه .18 vs .56). A piece semantically
+        # far from the question AND far below the best piece is
+        # filler, unless it carries a facet/enumeration/rare
+        # topic. Never thins below two pieces / 400 chars.
+        try:
+            from .embeddings import sentence_scores as _ss_b
+            _sims_b = _ss_b(query, kept)
+            if _sims_b and max(_sims_b) >= 0.40:
+                _best_b = max(_sims_b)
+                _rare_b2 = _rarest_anchor(query)
+                _kept_b = []
+                for _p_b, _sim_b in zip(kept, _sims_b):
+                    if (_sim_b < 0.30 and _sim_b < _best_b - 0.15
+                            and not _facet_carrying(query, _p_b)
+                            and not re.match(
+                                r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
+                                r"هفتم|هشتم|نهم|دهم)\s*[:：]", _p_b)
+                            and not (_rare_b2 and _rare_b2 in _p_b
+                                     and _direct_head_score(
+                                         query, _p_b) > 6)):
+                        continue
+                    _kept_b.append(_p_b)
+                if len(_kept_b) >= 2 and sum(
+                        len(x) for x in _kept_b) >= 400:
+                    kept = _kept_b
+        except Exception:
+            pass
+        # a secondary sentence must never head the body even
+        # when the facet exception kept it (کوثر مستندات شبکه
+        # head via rescue, targeted v165)
+        while len(kept) > 1 and _secondary_sentence(
+                query, kept[0]):
+            kept.pop(0)
         # body topic-binding (بادمجان live 2026-12-31: correct
         # head, then pork/chicken/hemp/khums filler): when the
         # question has a rare topic anchor and at least two
@@ -16397,7 +16449,16 @@ def _head_direct_first(query: str, ans: str) -> str:
         best = max(cand, key=_score2)
         # keep the head only when it is itself direct: anchor
         # overlap alone let neighbouring rulings open answers
-        if not _broken(pieces[0]) and _score(pieces[0]) >= 2 \
+        # semantic head veto (v166): a head semantically far
+        # from the question yields to a clearly closer direct
+        # piece even when rule scores tie (neighbouring-topic
+        # heads share the question's words by construction)
+        _sem_veto = (_sims.get(0, 0.0) < 0.32
+                     and _sims.get(best, 0.0)
+                     > _sims.get(0, 0.0) + 0.15
+                     and _score(pieces[best]) >= 0)
+        if not _sem_veto and not _broken(pieces[0]) \
+                and _score(pieces[0]) >= 2 \
                 and _score2(best) <= _score2(0) + 1:
             return ans
         if _score2(best) < 3 and not _broken(pieces[0]):
