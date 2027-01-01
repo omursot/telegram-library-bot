@@ -15481,7 +15481,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 240  # v183: shortcode strip, no-judge priority ranking, one-book sentence cap, related fa>=2
+_ANSWER_LOGIC_VERSION = 241  # v184: thin-supplement exception shape + repair-before-drop + scan dedupe
 
 _CACHE_PURGED = [False]
 
@@ -17938,10 +17938,24 @@ def _thin_supplement(query: str, result: dict, final: str):
                      (f"{prim} شرط است صحیح", 12),
                      (f"{prim} پشیمانی ندامت عزم ترک", 12)]
         else:
+            # v184: a ruling answer is incomplete without its
+            # exceptions («اگر دست ندادن باعث سختی و مشقت شود
+            # ... می‌توانی دستت را برای مصافحه دراز کنی» never
+            # supplemented دست دادن: no spec searched the
+            # exception shape and its direct score was 2).
+            # Search exception/condition shapes and bind the
+            # other query anchors (نامحرم) too, generally.
+            _others = [t for t in _anchor_tokens(q)
+                       if t != prim][:2]
             specs = [(f"{prim} حرام است", 12),
                      (f"حکم {prim} حرام", 12),
                      (f"{prim} توبه استغفار حلالیت", 12),
-                     (f"تعریف {prim} عبارت است از", 12)]
+                     (f"تعریف {prim} عبارت است از", 12),
+                     (f"{prim} اگر مشقت جایز", 12),
+                     (f"{prim} اگر اضطرار ضرورت مگر", 12)]
+            for _o in _others:
+                specs.append((f"{prim} {_o} جایز نیست", 12))
+                specs.append((f"{prim} {_o} حرام", 12))
         pool, seen = [], set()
         for ch, sc in list(result.get("hits") or []) + \
                 list(result.get("related") or []):
@@ -17985,6 +17999,7 @@ def _thin_supplement(query: str, result: dict, final: str):
         _have_keys = {_sent_key(p) for p in
                       split_sentences(final)}
         cands = []
+        _seen_sent = set()  # v184 scan dedupe (speed)
         for ch, _sc in pool:
             for raw in split_sentences(
                     display_clean(ch.text or "")):
@@ -17995,19 +18010,30 @@ def _thin_supplement(query: str, result: dict, final: str):
                 s = re.sub(r"^\s*[-–—*•]+\s*", "", s)
                 if not (40 <= len(s) <= 420):
                     continue
-                if _sent_key(s) in _have_keys:
+                _sk = _sent_key(s)
+                if _sk in _have_keys or _sk in _seen_sent:
                     continue
+                _seen_sent.add(_sk)
                 if "پرسش:" in s or "پرسش :" in s \
                         or "؟" in s:
                     continue  # quoted Q&A composite
                 toks = set(content_tokens(s))
                 if prim not in toks and prim not in s:
                     continue
+                # v184 exception shape: اگر + permission/
+                # hardship bound to the topic is substance a
+                # ruling answer must carry, even when the
+                # head score is low (it is body, not head).
+                _exc = (not cond_q and "اگر" in toks
+                        and bool(re.search(
+                            r"(جایز|می‌توان|میتوان|مشقت|"
+                            r"اضطرار|ضرورت|مگر|دستکش)", s)))
                 if cond_q:
                     if not (toks & _shape) or not (
                             toks & _cond_vocab):
                         continue
-                elif not (toks & _ruling_vocab):
+                elif not (toks & _ruling_vocab) \
+                        and not _exc:
                     continue
                 if _secondary_sentence(query, s):
                     continue
@@ -18019,8 +18045,38 @@ def _thin_supplement(query: str, result: dict, final: str):
                     continue
                 if not _sentence_readable(s) \
                         or _seam_drop(s):
-                    continue
+                    # glyph-split copies («به سو ی شما») of a
+                    # clean exception sentence: deterministic
+                    # repair first, drop only if still broken
+                    _rep = None
+                    for _fn in (_repair_split_runs,
+                                _repair_broken_tokens):
+                        try:
+                            _rep = _fn(s)
+                        except Exception:
+                            _rep = None
+                        if _rep and _sentence_readable(_rep) \
+                                and not _seam_drop(_rep):
+                            break
+                        _rep = None
+                    if not _rep:
+                        # v184: a clean exception sentence
+                        # («اگر دست ندادن باعث سختی و مشقت
+                        # شود...») trips hard-seam signals on
+                        # its conditional shape alone (glyph 0,
+                        # impossible bigrams 0). Exempt only
+                        # that verified-clean shape.
+                        if not (_exc
+                                and _glyph_damage_count(s) == 0
+                                and _impossible_bigrams(s)[0]
+                                == 0):
+                            continue
+                    else:
+                        s = _rep
+                        toks = set(content_tokens(s))
                 score = _direct_head_score(query, s)
+                if _exc:
+                    score = max(score, 8)
                 if score < 5:
                     continue
                 # near-duplicate of the body or of an
