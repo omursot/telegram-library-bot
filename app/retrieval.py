@@ -1086,8 +1086,14 @@ def _gate(query: str, candidate_ids: list[str], cand_scores: dict,
     gated_overlap: dict[str, int] = {}
     toc_fallback: list[tuple[Chunk, float]] = []
     for cid in candidate_ids:
-        if len(gated) >= top_k * 4:
-            break
+        # v222: no top_k*4 break — it cut the candidate walk
+        # before the full-overlap sort below, so an AND hit
+        # with no title/bigram boost («شامل مورد است اول خمس»,
+        # FTS rank 0, boosted rank 129, gated_index 76) never
+        # reached the pool at expansion/thin top_k 12-14 and
+        # the seven-item خمس list was unreachable. Fetched
+        # candidates are capped at 250 and chunk_facts is
+        # memoized, so walking all of them is bounded.
         ch = fetched.get(cid)
         if ch is None:
             continue

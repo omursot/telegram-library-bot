@@ -3560,6 +3560,40 @@ def _identity_referent_named(query: str, s: str) -> bool:
     return False
 
 
+def _whois_meta_filler(query: str, s: str) -> bool:
+    """v222 fame/warning filler under a who-is question:
+    «کلمه دجال را کمتر کسی است که نشنیده باشد», «علت اشتهار
+    جهانی دجال… مطرح شدن آن در کتابهای مقدس», «خداوند هیچ
+    پیامبری را مبعوث نفرمود مگر اینکه امتش را از دجال بر
+    حذر داشته است» — about the name's renown or the warning
+    history, not who he is. Both are secondary=False with
+    saturated direct 11-14, so they survived prune and the
+    length-driven thin supplement padded with them (دجال
+    201->592). Referent equations and questions that ask
+    fame/warning are exempt; prune/supplement level only,
+    never _secondary_sentence_raw (v214 عصر precedent)."""
+    if not _WHOIS_RE.search(query or ""):
+        return False
+    q = query or ""
+    if any(w in q for w in ("مشهور", "اشتهار", "معروف",
+                            "هشدار", "انذار", "فتنه",
+                            "بر حذر", "شناخته")):
+        return False
+    t = (s or "").replace("ك", "ک").replace("ي", "ی")
+    _fame = bool(re.search(
+        r"(اشتهار|کمتر کسی[^.]{0,60}(نشنیده|نداند|نمی‌شناسد)"
+        r"|(کلمه|اسم|نام)[^.]{0,40}(نشنیده|مشهور|شناخته)"
+        r"|(مشهور|شناخته شده|مطرح شدن)[^.]{0,60}"
+        r"(عالم|جهانی|شرق و غرب|کتابهای مقدس|کتب مقدس))", t))
+    _warn = bool(re.search(
+        r"(بر حذر داشته|برحذر داشته|انذار داده|انذار می‌داد)",
+        t)) and bool(re.search(
+        r"(پیامبر|امتش|امت‌ها|فتنه)", t))
+    if not (_fame or _warn):
+        return False
+    return not _identity_referent_named(query, s)
+
+
 _QUALIFIES_CACHE: dict[tuple, bool] = {}
 
 
@@ -18204,7 +18238,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 289  # v221: referent identity, ritual-use secondary, facet recall خمس/اخلاص
+_ANSWER_LOGIC_VERSION = 290  # v222 enumeration block, surah supplement, whois filler (was 289 v221)  # v221: referent identity, ritual-use secondary, facet recall خمس/اخلاص
 
 _CACHE_PURGED = [False]
 
@@ -20869,6 +20903,18 @@ def _prune_secondary(query: str, ans: str) -> str:
                     r"هفتم|هشتم|نهم|دهم)\s*[:：]", p)]
             if _kept_c:
                 kept = _kept_c
+        # v222 who-is fame/warning filler (دجال prune
+        # survivors «کلمه دجال را کمتر کسی…» / warning twin):
+        # drop only when a non-filler identity piece remains
+        if _WHOIS_RE.search(query or "") and kept:
+            _kept_w = [p for p in kept
+                       if not _whois_meta_filler(query, p)]
+            # identity may arrive only by thin supplement
+            # after prune (دجال head امریکا…), so requiring
+            # an identity piece here kept the filler; any
+            # non-filler remainder is enough
+            if _kept_w:
+                kept = _kept_w
         # near-duplicate containment (enumeration repeated
         # inside a longer piece with علامات مؤمن glued on,
         # شرایط نماز local v176): a piece whose normalized
@@ -21019,6 +21065,183 @@ def _remedy_principle_sentence(query: str, s: str) -> bool:
         r"(برائت ذمه|حقوق بندگان|حقوق بندگانت|اعاده‌ی حقوق|"
         r"اعاده حقوق|طلب حلالیت|حلالیت طلبیدن)", t)) and bool(
         re.search(r"(چاره|جز|نیست|باید|لازم)", t))
+
+
+_ORDINAL_WORDS = {"اول": 1, "اوّل": 1, "دوم": 2, "دوّم": 2,
+                  "سوم": 3, "سوّم": 3, "چهارم": 4,
+                  "پنجم": 5, "ششم": 6, "هفتم": 7,
+                  "هشتم": 8, "نهم": 9, "دهم": 10}
+_NUMERAL_WORDS = {"دو": 2, "سه": 3, "چهار": 4, "پنج": 5,
+                  "شش": 6, "هفت": 7, "هشت": 8, "نه": 9,
+                  "ده": 10}
+
+
+def _enumeration_block(query: str, chunks):
+    """v222 complete enumeration block assembly.
+
+    Fiqh conditions are often stated as a numbered list
+    whose subject sits in the section heading («فصل اول:
+    آنچه به آن خمس تعلق می‌گیرد» + «که شامل هفت مورد است:
+    اول: غنایم… هفتم: حلال مخلوط…», احکام نورانی ج۲ ص۵۵,
+    split over 3 chunks). Every per-sentence gate killed
+    it: opener fragment-head, دوم unreadable, چهارم
+    secondary/direct -33, پنجم footnote-glued, ششم chunk
+    never retrieved — only هفتم shipped (371ch). The
+    sequence itself, bound to the topic by title/section,
+    is the evidence: assemble opener + all items whole
+    from raw neighbour text split at ordinal boundaries,
+    bypassing per-sentence gates inside a validated
+    complete sequence. Returns (opener_sentence,
+    [(item_sentence, chunk), ...], opener_chunk) or None.
+    Only a COMPLETE 1..N sequence with a numeral+مورد
+    opener ships; partial/scattered ordinals never do."""
+    try:
+        prim = _primary_topic_anchor(query)
+        if not prim:
+            return None
+        _forms = {prim} | {x for x in _SYNONYMS.get(prim, [])
+                           if " " not in x}
+        for _grp in _FACET_TERMS.get(prim, []):
+            _forms |= set(_grp)
+        _ord_re = re.compile(
+            r"(?<![\u0600-\u06FF])"
+            r"(اول|اوّل|دوم|دوّم|سوم|سوّم|چهارم|پنجم|ششم|"
+            r"هفتم|هشتم|نهم|دهم)\s*[:：]")
+        _open_re = re.compile(
+            r"([^.؛]{0,120}?(?:شامل|عبارت است از|"
+            r"به شرح زیر است)?\s*"
+            r"(دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده)\s*"
+            r"(?:مورد|چیز|قسم)\s*است\s*[:：])")
+        _seen_src = set()
+        for ch in chunks or []:
+            if ch is None or _is_nav_chunk(ch.text or ""):
+                continue
+            _raw0 = ch.text or ""
+            if not (_open_re.search(_raw0)
+                    or len(_ord_re.findall(_raw0)) >= 2):
+                continue
+            _bind0 = any(f in (ch.title or "")
+                         or f in (getattr(ch, "section", "")
+                                  or "") or f in _raw0
+                         for f in _forms)
+            if not _bind0:
+                continue
+            if ch.source_id in _seen_src:
+                continue
+            _seen_src.add(ch.source_id)
+            from .store import get_chunks_range
+            _idx = getattr(ch, "chunk_index", 0) or 0
+            _win = get_chunks_range(ch.source_id,
+                                    _idx - 4, _idx + 4)
+            _win = [c for c in _win
+                    if not _is_nav_chunk(c.text or "")]
+            # binding via title/section of the window
+            _bound = any(
+                f in (c.title or "")
+                or f in (getattr(c, "section", "") or "")
+                for c in _win for f in _forms)
+            if not _bound:
+                continue
+            _opener = None
+            _opener_ch = None
+            _count = None
+            for c in _win:
+                _raw = (c.text or "").replace(
+                    "\u200f", "").replace("ى", "ی") \
+                    .replace("ي", "ی").replace("ك", "ک") \
+                    .replace("ة", "ه")
+                _mo = _open_re.search(_raw)
+                if _mo:
+                    _count = _NUMERAL_WORDS[_mo.group(2)]
+                    _op = _mo.group(1).strip()
+                    # subject-in-heading: «که شامل هفت مورد
+                    # است:» + section «فصل اول: آنچه به آن
+                    # خمس تعلق می‌گیرد» -> complete opener
+                    if _op.startswith(("که ", "و ")):
+                        _sec = re.sub(
+                            r"^[^:：]{0,30}[:：]\s*", "",
+                            getattr(c, "section", "") or "")
+                        if _sec and any(f in _sec
+                                        for f in _forms):
+                            _op = _sec.strip() + "، " + _op
+                    _opener = _op
+                    _opener_ch = c
+                    break
+            _items = {}
+            if _opener_ch is not None:
+                # sequence locality (v222 first run): longest-
+                # copy-per-ordinal across the whole window
+                # spliced مستحقین اول / نکات دوم / زکات چهارم
+                # from neighbouring sections into the خمس
+                # seven. Scan forward from the opener chunk
+                # only, same section, first copy per ordinal,
+                # stop when the sequence is complete.
+                _sec_o = getattr(_opener_ch, "section",
+                                 "") or ""
+                _fwd = [c for c in _win
+                        if (getattr(c, "chunk_index", 0) or 0)
+                        >= (getattr(_opener_ch,
+                                    "chunk_index", 0) or 0)]
+                # opener may sit near window end; extend fwd
+                try:
+                    from .store import get_chunks_range as _gcr
+                    _oi = getattr(_opener_ch,
+                                  "chunk_index", 0) or 0
+                    _fwd = _gcr(_opener_ch.source_id,
+                                _oi, _oi + 6)
+                except Exception:
+                    pass
+                for c in _fwd:
+                    if _count and len(_items) >= _count:
+                        break
+                    if _sec_o and (getattr(c, "section", "")
+                                   or "") != _sec_o:
+                        continue
+                    if _is_nav_chunk(c.text or ""):
+                        continue
+                    _raw = (c.text or "").replace(
+                        "\u200f", "").replace("ى", "ی") \
+                        .replace("ي", "ی").replace("ك", "ک") \
+                        .replace("ة", "ه")
+                    _marks = list(_ord_re.finditer(_raw))
+                    for _mi, _m in enumerate(_marks):
+                        _n = _ORDINAL_WORDS[_m.group(1)]
+                        if _n in _items:
+                            continue
+                        if _count and _n > _count:
+                            continue
+                        _end = (_marks[_mi + 1].start()
+                                if _mi + 1 < len(_marks)
+                                else len(_raw))
+                        _txt = _raw[_m.start():_end].strip()
+                        _txt = re.split(
+                            r"\sنکات?\s*[:：]",
+                            _txt)[0].strip()
+                        _txt = re.sub(
+                            r"\(\s*\[[0-9۰-۹٠-٩]+\]\s*\)",
+                            "", _txt)
+                        _txt = re.sub(r"\s+", " ",
+                                      _txt).strip()
+                        if 15 <= len(_txt) <= 700:
+                            _items[_n] = (_txt, c)
+            if not _opener or not _count:
+                continue
+            if any(i not in _items
+                   for i in range(1, _count + 1)):
+                continue
+            _seq = [_items[i] for i in range(1, _count + 1)]
+            # garble guard: a reversed-OCR copy must not ship
+            _joined = " ".join(t for t, _ in _seq)
+            try:
+                from .ingest import garble_score
+                if garble_score(_joined) > 0.08:
+                    continue
+            except Exception:
+                pass
+            return _opener, _seq, _opener_ch
+        return None
+    except Exception:
+        return None
 
 
 def _thin_supplement(query: str, result: dict, final: str,
@@ -21250,6 +21473,67 @@ def _thin_supplement(query: str, result: dict, final: str,
             _head_pool, _tail_pool = pool[:48], pool[48:]
             _step = max(1, len(_tail_pool) // 48)
             pool = _head_pool + _tail_pool[::_step][:48]
+        # v222 complete enumeration block: a conditions
+        # answer missing its numbered list (خمس seven items,
+        # only هفتم shipped) adopts opener+all items whole
+        # as one cited unit, exempt from the 700ch/5 caps;
+        # per-sentence supplement would scatter/reject them
+        if cond_q and not head_only:
+            _block = _enumeration_block(
+                query, [c for c, _ in pool])
+            if _block is not None:
+                _op_b, _seq_b, _op_ch_b = _block
+                _have_b = sum(
+                    1 for _t_b, _ in _seq_b
+                    if _t_b[:40] in final)
+                if _have_b < len(_seq_b) // 2:
+                    _hits_b = list(result.get("hits") or [])
+                    _ids_b = {c.id for c, _ in _hits_b}
+
+                    def _cite_b(_c_b):
+                        if _c_b.id not in _ids_b:
+                            _hits_b.append((_c_b, 0.0))
+                            _ids_b.add(_c_b.id)
+                        return [c.id for c, _ in
+                                _hits_b].index(_c_b.id) + 1
+
+                    _parts_b = [
+                        _op_b.rstrip(" :：")
+                        + f" [{_fa_num(_cite_b(_op_ch_b))}]:"
+                    ]
+                    for _t_b, _c_b in _seq_b:
+                        _t2_b = _t_b.rstrip()
+                        if _t2_b.rstrip("»\"'’)]").endswith(
+                                (".", "؛", "!")):
+                            _t2_b = _t2_b[:-1].rstrip() + \
+                                f" [{_fa_num(_cite_b(_c_b))}]" \
+                                + _t2_b[-1]
+                        else:
+                            _t2_b += \
+                                f" [{_fa_num(_cite_b(_c_b))}]."
+                        _parts_b.append(_t2_b)
+                    # drop scattered ordinal pieces already in
+                    # the body (ششم/هفتم survived prune, then
+                    # the whole block appended -> duplicates)
+                    _pm_b = re.match(
+                        r"\s*بر اساس منابع\s*[:：]\s*",
+                        final or "")
+                    _body_b = final[_pm_b.end():] if _pm_b \
+                        else final
+                    _keep_b = [
+                        _x_b for _x_b in split_sentences(
+                            _body_b)
+                        if _x_b.strip() and not re.match(
+                            r"\s*(اول|دوم|سوم|چهارم|پنجم|"
+                            r"ششم|هفتم|هشتم|نهم|دهم)\s*[:：]",
+                            _x_b)]
+                    _out_b = ("بر اساس منابع: "
+                              + " ".join(_keep_b + _parts_b))
+                    print(f"thin supplement: enumeration "
+                          f"block +{len(_seq_b)} items "
+                          f"{len(final)}->{len(_out_b)} chars",
+                          flush=True)
+                    return _out_b, _hits_b
         _shape = {"شرط", "شروط", "شرایط", "صحت", "مقدمات",
                   "مقدمه", "ارکان", "وجوب", "متوقف",
                   "یعنی", "عبارت", "صفات", "ویژگی", "باید", "واجب",
@@ -21458,7 +21742,8 @@ def _thin_supplement(query: str, result: dict, final: str,
                                     "نیت"}):
                         continue
                 elif whois_q and not cond_q and not ruling_q:
-                    if not _identity_named(query, s):
+                    if not _identity_named(query, s) \
+                            or _whois_meta_filler(query, s):
                         continue
                 elif cond_q:
                     # v221 ordinal enumeration item / facet
@@ -21484,6 +21769,23 @@ def _thin_supplement(query: str, result: dict, final: str,
                         continue
                 elif interp_q and not ruling_q:
                     if not (toks & _MEANING_VOCAB):
+                        continue
+                    # v222 surah identity binding: prim inside
+                    # a homonym compound (نماز عصر / عصر ظلم /
+                    # عصر ظهور) is not سوره عصر tafsir; the
+                    # candidate must also carry سوره/آیه, an
+                    # alt surah name, a facet term, or be
+                    # chunk-bound tafsir. This is what lets
+                    # the thin supplement run for named-surah
+                    # tafsir again (اخلاص) without re-importing
+                    # the v191 عصر homonym filler.
+                    if "سوره" in q and re.search(
+                            r"(?:نماز\s+" + re.escape(prim)
+                            + r"|" + re.escape(prim)
+                            + r"\s+(?:ظلم|ظهور|غیبت|طلایی|حکمرانی))",
+                            s) and not _tafsir_bound \
+                            and not _facet_carrying(query, s) \
+                            and not (toks & {"سوره", "آیه", "آیات"}):
                         continue
                 elif quantity_q and not ruling_q:
                     # v200: amount shape, not the topic word
@@ -23213,8 +23515,17 @@ def answer_question(query: str, mode: str = "fast",
             # alone) is supplemented from the library with
             # topic-bound direct sentences, never by
             # restoring secondary/other-kafara filler
+            # v222: the v191 exemption below must not block
+            # a named-surah tafsir: اخلاص pruned to 285ch with
+            # direct head + صمد facet, supplement never ran,
+            # while forcing it added the real صمد continuation
+            # (285->741). Substance already calls <1000ch
+            # interpretation_thin; عصر homonym filler is kept
+            # out candidate-side (identity binding in thin
+            # supplement), not by starving the supplement.
             if len(_final) < 650 and not (
                     _interpretation_intent(query)
+                    and "سوره" not in (query or "")
                     and len(_final) >= 280
                     and _final_head_direct(query, _final)
                     and not any(
