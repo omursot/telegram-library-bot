@@ -3636,7 +3636,12 @@ _ORDINAL_RE = re.compile(
 # false-refused عصر, whose meaning clause rides the
 # composite until composition).
 _AUTHOR_META_RE = re.compile(
-    r"(?:بیان داشتم|بیان کردم|گفته بودم|ذکر کردم)")
+    r"(?:بیان داشتم|بیان کردم|گفته بودم|ذکر کردم"
+    # v219: future-discourse / article-meta («خواهیم گفت»,
+    # «در این مقاله سعی ما…») shipped in شب قدر body live
+    # probe; it announces the text, it is not the answer
+    r"|خواهیم گفت|خواهیم پرداخت|سخن خواهیم|در ادامه خواهیم"
+    r"|در این مقاله|در این نوشتار|در این فصل خواهیم)")
 
 
 def _drop_author_meta_sentences(text: str) -> str:
@@ -17992,7 +17997,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 286  # v218: synonym-phrase head gates, surah meaning-clause head, conditional-announcement clause front
+_ANSWER_LOGIC_VERSION = 287  # v219: future-discourse/article-meta body prune
 
 _CACHE_PURGED = [False]
 
