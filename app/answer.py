@@ -4171,6 +4171,96 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
     # («مراد از قبله، جهت کعبه است») is the body/head
     if _historical_location_narrative(query, s):
         return True
+    # v207 fresh body cleanup, generally:
+    # lecture meta («سخنرانی امروز ما با عنوان…» in توکل body,
+    # «محاضرة بعنوان: التوكل…» supplement) announces a talk,
+    # it does not answer; asking about the lecture keeps it
+    if "سخنرانی" not in (query or "") and any(
+            x in (s or "") for x in (
+                "سخنرانی امروز", "عنوان سخنرانی",
+                "محاضرة بعنوان", "محاضره بعنوان",
+                "سخنرانی ما با عنوان")):
+        return True
+    # questioner voice («سؤالی دارم: وام‌دهنده…» in وام body)
+    # is the book's quoted question, never answer body
+    if any(x in (s or "") for x in (
+            "سؤالی دارم", "سوالی دارم", "سؤال من این است",
+            "سوال من این است", "پرسش من این است")):
+        return True
+    # chapter furniture («فصل دوم: نماز عیدین 1 شاملنماز، و
+    # سنت های آن…» in نماز عید body) is a heading splice,
+    # not method/conditions prose
+    if re.match(r"\s*(فصل|باب|مبحث)\s+(اول|دوم|سوم|چهارم|"
+                r"پنجم|ششم)\s*[:：]", s or "") and not any(
+            w in (query or "") for w in ("فصل", "باب", "مبحث")):
+        return True
+    # historical/other-scripture food prohibition («حرام
+    # بودن خوردن گوشت شتر» in تورات, «یعقوب خوردن گوشت شتر
+    # را بر خود حرام کرده بود» headed حکم خوردن گوشت شتر)
+    # states no present ruling; urine-drinking polemic and
+    # ritual marking of the animal are not the eating ruling
+    if "خوردن" in (query or "") and not any(
+            w in (query or "") for w in (
+                "تورات", "یعقوب", "ادرار", "تاریخ")) and (
+            any(x in (s or "") for x in (
+                "در تورات", "شرایعی که در تورات",
+                "بر خود حرام کرده", "بر خود حرام نمود",
+                "ادرار", "نوشیدن ناپاکی", "علامت‌گذاری کردن",
+                "کوهان شتر را")) and not any(
+                x in (s or "") for x in (
+                    "حلال است", "جایز است", "حرام است",
+                    "مکروه است"))):
+        return True
+    # word-salad garble («احساس می و نمود حرام خود بر را
+    # شتر گوشت پس کرد» headed حکم خوردن گوشت شتر after the
+    # historical head was pruned): broken verb «می و» and
+    # preposition+را adjacency never occur in clean Persian
+    if re.search(r"(?:^|\s)می و(?:\s|$)|(?:^|\s)(?:بر|به|از|در|با) را(?:\s|$)",
+                 s or ""):
+        return True
+    # historical narrative / wine story under a food-ruling
+    # question («تئوفانس… وقتی یهودی‌ها دیدند او گوشت شتر
+    # می‌خورد…», «تشنۀ شراب… مست خواهید شد» filled شتر body):
+    # past narrative with no present ruling stated
+    if "خوردن" in (query or "") and not any(
+            w in (query or "") for w in ("شراب", "تاریخ")) and (
+            any(x in (s or "") for x in (
+                "تئوفانس", "در ادامۀ کلماتش", "در ادامه کلماتش",
+                "مست خواهید شد", "رودخانۀ شرابی")) and not any(
+                x in (s or "") for x in (
+                    "حلال است", "حرام است", "جایز است",
+                    "مکروه است"))):
+        return True
+    # method edge ruling («خواندن نافله، قبل و بعد از نماز
+    # عید مکروه است» headed نماز عید چگونه خوانده می‌شود;
+    # composition «نماز عید دو رکعت است» sat in body): a
+    # before/after nafila ruling is not how the prayer is
+    # read, generally for method questions
+    if _method_intent(query) and "نافله" in (s or "") and any(
+            x in (s or "") for x in ("قبل", "بعد")) and any(
+            x in (s or "") for x in ("مکروه", "مستحب")) and not re.search(
+            r"(یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|یازده|"
+            r"دوازده|[0-9۰-۹]+)\s*رکعت\s+(است|می‌باشد)", s or ""):
+        return True
+    # conditions recommendation opening («مستحب است که با زن
+    # مؤمن… ازدواج کند… در صحت عقد شرط نیست» headed شرایط
+    # صحت عقد ازدواج): a recommendation that expressly is
+    # not a condition does not state the conditions
+    if any(w in (query or "") for w in ("شرایط", "شرط")) and re.match(
+            r"\s*مستحب است\b", s or "") and any(
+            x in (s or "") for x in (
+                "شرط نیست", "شرط نمی‌باشد", "شرط نمی باشد")):
+        return True
+    # untranslated Arabic quotation piece («قرطبی در تفسیرش
+    # آورده: (وقال الفراء: هذه السورة متصلة…» half the فیل
+    # body): Reza wants Arabic in fluent Persian; a piece
+    # whose prose is Arabic-dominant is not body evidence
+    # when the question is Persian (thin-body guard in
+    # _prune_secondary keeps sole evidence)
+    if not _arabic_dominant(query or "") and any(
+            x in (s or "") for x in ("وقال", "قال الفراء")) \
+            and _arabic_dominant(s):
+        return True
     # table-of-contents listing («مبحث اول: متن وصیت… مبحث
     # دوم: پاسخ به اشکالات…») is never answer body (وصیت head,
     # speed-watch 2026-12-31)
@@ -5800,6 +5890,18 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         if (toks & _occ) and not (toks & _occ & set(
                 content_tokens(q))):
             sc -= 12.0
+        # v207: «چگونگی آن به شرح زیر است: نماز عید دو
+        # رکعت است» states the method outright
+        if any(x in _s205b for x in (
+                "چگونگی آن", "چگونگی اقامه", "به شرح زیر است")):
+            sc += 5.0
+    # v207 fragment opening («زیرا خدای تعالی در سوره فیل…»
+    # headed تفسیر سوره فیل; «همچنین خواندن نافله…» نماز
+    # عید): a conjunction opening is mid-argument, not a
+    # direct head, generally
+    if re.match(r"\s*(زیرا|همچنین|بنابراین|پس|اما|ولی|و)\s",
+                s or ""):
+        sc -= 5.0
     # names-list question («به چه کسانی اشاره دارد و نام چه
     # کسانی آمده»): a sentence naming several of the people
     # is the direct head, a chapter listing is not (وصیت
@@ -17268,7 +17370,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 267  # v206: cache-replay None guard, head supplement after thin + method questions
+_ANSWER_LOGIC_VERSION = 269  # v207: fresh body cleanup (lecture meta, questioner voice, historical food, method nafila edge, chapter furniture)
 
 _CACHE_PURGED = [False]
 
@@ -20263,6 +20365,7 @@ def _thin_supplement(query: str, result: dict, final: str,
                         and not _facet_carrying(query, s) \
                         and not (_exc and prim in (
                             ch.title or "")
+                            and (toks & _ruling_vocab)
                             and any(t in (ch.title or "")
                                     for t in _bind_c)):
                     continue
@@ -20272,7 +20375,8 @@ def _thin_supplement(query: str, result: dict, final: str,
                                  and "دست دادن" in s) \
                         and not _remedy \
                         and not (_exc and prim in (
-                            ch.title or "")):
+                            ch.title or "")
+                            and (toks & _ruling_vocab)):
                     # v190 chunk-bound exception: «اگر حرامی
                     # مانند شرط‌بندی و قمار همراهش نباشد» names
                     # no شطرنج; its chunk title (حکم بازی
@@ -21044,6 +21148,37 @@ def _final_topic_guard(query: str, pre_final: str,
                 return ("بر اساس منابع: " + _cands_r[0] +
                         ((" " + _body_r) if _body_r else ""))
             return NOT_FOUND
+        # v207 no-anchor guard: shipped answer naming none
+        # of the question anchors in any form is about
+        # something else («حکم خوردن گوشت شتر» cache replay
+        # shipped a reversed عقد ازدواج sentence via the
+        # thin-supplement exception bypass; شتر df>300 so
+        # the rare guard above skipped it). Restore the
+        # most direct pre-final anchor sentence, else refuse.
+        _anchors_all = [t for t in _anchor_tokens(query)
+                        if t not in _QUESTION_WORDS]
+        if _anchors_all:
+            _forms_all = set()
+            for _t in _anchors_all:
+                _forms_all.add(_t)
+                _forms_all |= {x for x in
+                               _SYNONYMS.get(_t, [])
+                               if " " not in x}
+                if _t.endswith("ی") and len(_t) >= 4:
+                    _forms_all.add(_t[:-1])
+            if not any(_f in (final or "")
+                       for _f in _forms_all):
+                _cands_a = [x.strip() for x in
+                            split_sentences(pre_final or "")
+                            if x.strip() and any(
+                                _f in x for _f in _forms_all)
+                            and not _secondary_sentence(
+                                query, x)]
+                if _cands_a:
+                    _cands_a.sort(key=lambda x:
+                                  -_direct_head_score(query, x))
+                    return "بر اساس منابع: " + _cands_a[0]
+                return NOT_FOUND
         # surah-tafsir junk guard: no sentence binds the named
         # surah to meaning vocabulary => honest refusal beats
         # grammar/other-surah filler (همزه v172 local shipped
