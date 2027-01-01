@@ -5142,6 +5142,35 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                 r"پنجم|ششم)\s*[:：]", s or "") and not any(
             w in (query or "") for w in ("فصل", "باب", "مبحث")):
         return True
+    # v231 declarative book-structure sentence («کتاب نماز
+    # دارای چند فصل اصلی است: مقدمات نماز، افعال نماز…»
+    # padded شرایط روزه در سفر via thin supplement; the
+    # chapter/TOC rules only knew فصل اول: / فهرست shapes).
+    # Navigation, never body evidence; sources keep it.
+    if not any(w in (query or "") for w in (
+            "فصل", "فهرست", "ساختار", "باب", "بخش")) and (
+            re.search(r"(?:کتاب|این کتاب|این بخش)[^.؛]{0,40}?"
+                      r"(?:دارای|شامل|تشکیل شده از|متشکل از)"
+                      r"[^.؛]{0,40}?(?:چند\s+)?"
+                      r"(?:فصل|باب|بخش)", s or "")
+            and (":" in (s or "") or "：" in (s or "")
+                 or (s or "").count("،") >= 3)):
+        return True
+    # v231 cross-reference pointer heading a piece («ر.ک:
+    # نماز مسافر (مترجم) (۳۶۸) - یعنی خوابیده…» survived
+    # prune; its tail alone binds nothing). Initial only;
+    # mid-sentence (ر.ک: …) and sources are untouched.
+    if re.match(r"\s*(?:ر\.ک|رجوع کنید|مراجعه کنید|بنگرید)"
+                r"\s*(?:به)?\s*[:：]", s or ""):
+        return True
+    # v231 pronoun-colon splice garble («…روزه هم بگیرند،
+    # و که آنان چهببارم: اینها افراد کثیر السفر هستند» —
+    # fused ordinal, attested df so vocab gates pass it;
+    # clean prose never puts و که + pronoun + rare token
+    # before a colon)
+    if re.search(r"(?:^|\s)و که\s+(?:آنان|آنها|او|اینها)"
+                 r"\s+\S{2,20}\s*[:：]", s or ""):
+        return True
     # historical/other-scripture food prohibition («حرام
     # بودن خوردن گوشت شتر» in تورات, «یعقوب خوردن گوشت شتر
     # را بر خود حرام کرده بود» headed حکم خوردن گوشت شتر)
@@ -7458,7 +7487,8 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # asks for the enumeration or the opinions themselves
     # («چهارم: …» headed خمس معدن, «و قول دوم: اینکه منظور
     # از آن…» headed تفسیر سوره عصر, v191)
-    if re.match(r"\s*(و\s+)?(اول|دوم|سوم|چهارم|پنجم|ششم|"
+    if re.match(r"\s*(و\s+)?(?:شرط\s+|رکن\s+|مسئل[ةهۀ]\s+)?"
+                r"(اول|دوم|سوم|چهارم|پنجم|ششم|"
                 r"هفتم|هشتم|نهم|دهم)\s*[:：]", _s):
         # v198: bare ordinal item («دوم: …شرط نیست» headed
         # شرایط وجوب خمس) is mid-list even when the passage
@@ -7917,7 +7947,8 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # Ordinal item opening is mid-list furniture even under
     # شرایط, unless it is the enumeration itself («ششم: یکی
     # از شروط استحقاق خمس…» headed شرایط وجوب خمس).
-    if re.match(r"\s*(و\s+)?(اول|دوم|سوم|چهارم|پنجم|ششم|"
+    if re.match(r"\s*(و\s+)?(?:شرط\s+|رکن\s+|مسئل[ةهۀ]\s+)?"
+                r"(اول|دوم|سوم|چهارم|پنجم|ششم|"
                 r"هفتم|هشتم|نهم|دهم)\s*[:：]", _s) and not \
             _conditions_enumeration(query, s) and not (
             toks & {"مقدار", "نصاب"} and toks & {
@@ -18947,7 +18978,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 298  # v230 enum TOC/footer guard + item-shape vote, other-act-governed anchor secondary, reverse-synonym binding symmetry, verbless آنچه-tail head penalty, travel cond items, ruling enum adoption (was 297 v229)
+_ANSWER_LOGIC_VERSION = 299  # v231 complete-inline-enum no-pad + ordinal-restart drop, prefixed ordinal-item head penalty, parenthesised list-marker head, book-structure/ر.ک/splice furniture secondary, heading-fusion strip, thin exemption word-order guard, آنچه-tail prune drop (was 298 v230)
 
 _CACHE_PURGED = [False]
 
@@ -20873,6 +20904,16 @@ def _clean_answer_text_raw(text: str) -> str:
                 # مَرکَب: (و در صورت ضرورت…», «پدر: احسنت واثق
                 # جان», «(مترجم) بیان احکام…» mid-answer)
                 s = re.sub(r"^\s*\(مترجم\)\s*", "", s)
+                # v231 verbless nominal heading fused before
+                # an ordinal clause («بیان احکام، احکام روزه
+                # شرط اول: عاقل بودن…»): strip the heading,
+                # keep the complete remainder (diag v190-junk)
+                s = re.sub(
+                    r"^\s*(?:بیان احکام|احکام \S+|کتاب \S+|"
+                    r"باب \S+|فصل \S+)(?:\s*،\s*[^:：،]{0,40})?"
+                    r"\s+(?=(?:شرط\s+|رکن\s+)?(?:اول|دوم|سوم|"
+                    r"چهارم|پنجم|ششم|هفتم|هشتم|نهم|دهم)\s*[:：])",
+                    "", s)
                 # footnote citation prefix («(احکام الشریعه…
                 # جزء دوم، صلاة: ص 7) (148) - مقدمات نماز…»)
                 # is furniture glued to the direct sentence
@@ -21409,6 +21450,77 @@ def _atomic_enum_pieces(pieces: list) -> list:
     return out
 
 
+_INLINE_NUM_V = {"یک": 1, "دو": 2, "سه": 3, "چهار": 4,
+                 "پنج": 5, "شش": 6, "هفت": 7, "هشت": 8,
+                 "نه": 9, "ده": 10}
+_INLINE_OPENER_RE = re.compile(
+    r"(یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|[0-9۰-۹٠-٩]+)"
+    r"\s*(?:شرط|مورد|چیز|قسم|رکن)\s*"
+    r"(?:دارد|است|هستند|واجب می‌شود|می‌شود)?\s*(?:که)?\s*"
+    r"(?:عبارت\s*(?:اند|است)\s*از|به شرح زیر است)?\s*"
+    r"(?:\[[0-9۰-۹٠-٩]+\])?\s*[:：]")
+_ORD_ITEM_START_RE = re.compile(
+    r"\s*(?:شرط\s+|رکن\s+)?(اول|دوم|سوم|چهارم|پنجم|ششم|"
+    r"هفتم|هشتم|نهم|دهم)\s*[:：]")
+
+
+def _complete_inline_enumeration(query: str, head: str) -> int:
+    """Item count when `head` itself is a complete, topic-
+    bound inline enumeration («مقدمات نماز هفت مورد است:
+    تعداد نمازها، وقت نمازها، قبله…» 7/7, «شش شرط دارد
+    که عبارت اند از: اعتبار مسافت، قصد…» 6/6), else 0.
+    _is_enum_unit cannot see comma lists (0 ordinal
+    markers) and _enumeration_block cannot assemble them,
+    so v229 no-pad never fired and thin supplement padded
+    a complete answer to 700 chars with scattered/garbled
+    sentences (diag v190-enum). Topic must be named in the
+    opener, so an unqualified section list («دو شرط دارد:
+    شرط اول…» نذر) still goes through the block path that
+    adopts its qualified opener. Fail-safe: segment count
+    != numeral (internal commas, truncation) -> 0."""
+    try:
+        q = query or ""
+        if not ("شرایط" in q or "شروط" in q):
+            return 0
+        h = head or ""
+        if not _conditions_enumeration(query, h) \
+                or _secondary_sentence(query, h):
+            return 0
+        m = _INLINE_OPENER_RE.search(h)
+        if not m:
+            return 0
+        _num = m.group(1)
+        n = _INLINE_NUM_V.get(_num)
+        if n is None:
+            n = int(_num.translate(str.maketrans(
+                "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")))
+        if not 2 <= n <= 10:
+            return 0
+        opener = h[:m.end()]
+        _forms = set()
+        _prim = _primary_topic_anchor(query)
+        if _prim:
+            _forms |= _anchor_forms(_prim)
+        for _bt, _bw in _binding_anchors(query):
+            if _bw >= 1.0:
+                _forms |= _anchor_forms(_bt)
+        if not any(f and len(f) >= 3 and f in opener
+                   for f in _forms):
+            return 0
+        tail = re.sub(r"\[[0-9۰-۹٠-٩]+\]\s*[.؛]?\s*$", "",
+                      h[m.end():]).strip()
+        _markers = [_ENUM_ORDINAL_V[g] for g in
+                    _ENUM_ITEM_ANY_RE.findall(tail)]
+        if _markers:
+            return n if _markers == list(range(1, n + 1)) \
+                else 0
+        _segs = [x for x in re.split(r"[،,؛]", tail)
+                 if len(x.strip()) >= 3]
+        return n if len(_segs) == n else 0
+    except Exception:
+        return 0
+
+
 def _prune_secondary(query: str, ans: str) -> str:
     """Drop secondary sentences from the composed answer body
     (quoted book questions, homonym traps, other subtypes'
@@ -21625,6 +21737,112 @@ def _prune_secondary(query: str, ans: str) -> str:
                 if _drop and len(kept) - len(_drop) >= 1:
                     kept = [p for p in kept
                             if id(p) not in _drop]
+        # v231 ordinal restart beside a complete inline
+        # enumeration: شرط اول/دوم of the روزه-صحت list sat
+        # after the complete 6-item سفر list, shielded by
+        # conditions-enumeration exemptions (diag v190-enum)
+        _ci_n = max((_complete_inline_enumeration(query, p)
+                     for p in kept), default=0)
+        if _ci_n:
+            _kept_ci = []
+            for p in kept:
+                _om = _ORD_ITEM_START_RE.match(p or "")
+                if _om and not _is_enum_unit(p) and \
+                        _ENUM_ORDINAL_V[_om.group(1)] <= _ci_n \
+                        and not _complete_inline_enumeration(
+                            query, p):
+                    continue
+                # truncated opener fragment of another list
+                # («دستۀ دوم: آنچه روزه بعد از ناتوانی از
+                # سایر کفاره ها واجب میشود، که شامل شش مورد
+                # است: 1») beside the complete list
+                _opm = _INLINE_OPENER_RE.search(p or "")
+                if _opm and not _is_enum_unit(p) and not \
+                        _complete_inline_enumeration(query, p):
+                    _tail_ci = re.sub(
+                        r"\[[0-9۰-۹٠-٩]+\]", " ",
+                        (p or "")[_opm.end():])
+                    if len([x for x in re.split(
+                            r"[،,؛]", _tail_ci)
+                            if len(x.strip()) >= 3]) < 2 and not \
+                            _ENUM_ITEM_ANY_RE.search(_tail_ci):
+                        continue
+                _kept_ci.append(p)
+            if _kept_ci:
+                kept = _kept_ci
+        # v231 آنچه-tail fragment body retention («روزۀ واجب
+        # در حین سفر به جز آن چه استثنا شده است» direct 2.0
+        # survived prune by equality with the sc<2 floor;
+        # v230 penalty calibrated for heading only). Drop
+        # interior fragment when a substantial direct body
+        # remains; never thin a short honest answer.
+        if len(kept) >= 3 and sum(len(p) for p in kept) >= 400 \
+                and any(_direct_head_score(query, p) >= 8
+                        for p in kept):
+            def _anche_tail(p):
+                _tk = [t for t in (_clean_tok(x)
+                                   for x in (p or "").split())
+                       if t.replace("\u200c", "").isalpha()]
+                _sp = None
+                for _i, _t in enumerate(_tk):
+                    if _t in ("آنچه", "هرچه") or (
+                            _t == "آن" and _i + 1 < len(_tk)
+                            and _tk[_i + 1] == "چه"):
+                        _sp = _i
+                        break
+                return bool(_sp is not None
+                            and ":" not in (p or "")
+                            and "：" not in (p or "")
+                            and not _is_enum_unit(p)
+                            and not any(
+                                _is_verbish(t)
+                                or t in _COPULA_EXTRA
+                                for t in _tk[:_sp]))
+            _kept_at = [p for p in kept if not _anche_tail(p)]
+            if len(_kept_at) >= 2:
+                kept = _kept_at
+        # v231 truncated enumeration-opener fragment
+        # («دستۀ دوم: … شامل شش مورد است: 1», «نمازجمعه واجب
+        # نمی شود مگر با شرایطی: 1») and duplicate ordinal
+        # item (شرط دوم twice from two sources) never ship
+        # in a multi-piece body
+        if len(kept) >= 3:
+            _kept_tf = []
+            _seen_ord = []
+            for p in kept:
+                _opm2 = _INLINE_OPENER_RE.search(p or "")
+                if _opm2 and not _is_enum_unit(p) and not \
+                        _complete_inline_enumeration(query, p):
+                    _tail_tf = re.sub(
+                        r"\[[0-9۰-۹٠-٩]+\]", " ",
+                        (p or "")[_opm2.end():])
+                    if len([x for x in re.split(
+                            r"[،,؛]", _tail_tf)
+                            if len(x.strip()) >= 3]) < 2 and not \
+                            _ENUM_ITEM_ANY_RE.search(_tail_tf):
+                        continue
+                if re.search(r"(?:شرایطی|شرایط|شروط|مورد)"
+                             r"[^.؛]{0,30}[:：]\s*[0-9۰-۹]"
+                             r"\s*(?:\[[0-9۰-۹٠-٩]+\])?"
+                             r"\s*[.؛]?\s*$", p or ""):
+                    continue
+                _om2 = _ORD_ITEM_START_RE.match(p or "")
+                if _om2:
+                    _toks_o = set(content_tokens(p))
+                    _dup_o = False
+                    for _n_o, _t_o in _seen_ord:
+                        if _n_o == _om2.group(1) and _toks_o \
+                                and len(_toks_o & _t_o) / \
+                                max(1, min(len(_toks_o),
+                                           len(_t_o))) > 0.6:
+                            _dup_o = True
+                            break
+                    if _dup_o:
+                        continue
+                    _seen_ord.append((_om2.group(1), _toks_o))
+                _kept_tf.append(p)
+            if len(_kept_tf) >= 2:
+                kept = _kept_tf
         # v195 untranslated Arabic body pieces («إذ نزلت عليه
         # سورة النصر: فسبح بحمد ربك…» sat untranslated in the
         # نصر body; Reza: Arabic in fluent Persian): drop
@@ -21657,7 +21875,7 @@ def _prune_secondary(query: str, ans: str) -> str:
                             and not _is_enum_unit(_p_b)
                             and not _facet_carrying(query, _p_b)
                             and not re.match(
-                                r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
+                                r"\s*(?:شرط\s+|رکن\s+)?(اول|دوم|سوم|چهارم|پنجم|ششم|"
                                 r"هفتم|هشتم|نهم|دهم)\s*[:：]", _p_b)
                             and not (_rare_b2 and _rare_b2 in _p_b
                                      and _direct_head_score(
@@ -21687,7 +21905,7 @@ def _prune_secondary(query: str, ans: str) -> str:
                        if sc >= 2 or _facet_carrying(query, p)
                        or _conditions_enumeration(query, p)
                        or re.match(
-                           r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
+                           r"\s*(?:شرط\s+|رکن\s+)?(اول|دوم|سوم|چهارم|پنجم|ششم|"
                            r"هفتم|هشتم|نهم|دهم)\s*[:：]", p)]
             if len(_kept_d) >= 2:
                 kept = _kept_d
@@ -21952,7 +22170,9 @@ def _prune_secondary(query: str, ans: str) -> str:
         # secondary sentences until the body is substantial;
         # a slightly secondary body beats a thin non-answer.
         _orig_len = sum(len(p) for p in pieces)
-        if _orig_len >= 700 and sum(len(k) for k in kept) < 700:
+        if _orig_len >= 700 and sum(len(k) for k in kept) < 700 \
+                and not any(_complete_inline_enumeration(
+                    query, k) for k in kept):
             # v153: یس/نصر collapsed to 337/461 chars here after
             # substance had passed a >=700 answer; restore the
             # most direct dropped body (never a secondary head)
@@ -22417,6 +22637,43 @@ def _thin_supplement(query: str, result: dict, final: str,
                     t in _FIQH_CHAPTERS for t in _bind230):
                 ruling_q = True
             else:
+                return None
+        # v231 complete inline enumeration head stands at
+        # any length: no 700-char pad (نماز مقدمات 288->764
+        # scattered, روزه سفر 512->823 garble+TOC; diag
+        # v190-enum). Strip other-list ordinal restarts.
+        if cond_q:
+            _pm_ci = re.match(r"\s*بر اساس منابع\s*[:：]\s*",
+                              final or "")
+            _body_ci = final[_pm_ci.end():] if _pm_ci else final
+            _pieces_ci = _atomic_enum_pieces(
+                [p.strip() for p in split_sentences(_body_ci)
+                 if p.strip()])
+            _ci_n = max((_complete_inline_enumeration(query, p)
+                         for p in _pieces_ci), default=0)
+            if _ci_n:
+                _keep_ci = []
+                for p in _pieces_ci:
+                    _om = _ORD_ITEM_START_RE.match(p or "")
+                    if _om and not _is_enum_unit(p) and \
+                            _ENUM_ORDINAL_V[_om.group(1)] \
+                            <= _ci_n and not \
+                            _complete_inline_enumeration(
+                                query, p):
+                        continue
+                    _keep_ci.append(p)
+                if len(_keep_ci) != len(_pieces_ci) \
+                        and _keep_ci:
+                    _out_ci = "بر اساس منابع: " + " ".join(
+                        _keep_ci)
+                    print("thin supplement: complete inline "
+                          "enumeration, ordinal restart "
+                          f"dropped {len(final)}->"
+                          f"{len(_out_ci)} chars", flush=True)
+                    return _out_ci, list(
+                        result.get("hits") or [])
+                print("thin supplement: complete inline "
+                      "enumeration stands, no pad", flush=True)
                 return None
         # topic in every form the sources use: synonyms and
         # fused/stem forms (غیبتش، مصافحه‌اش) and the دست دادن
@@ -23290,8 +23547,17 @@ def _thin_supplement(query: str, result: dict, final: str,
                         # impossible 0, unknown 0, direct 24,
                         # seam_hard 3 from honorific PP commas;
                         # it is the ONLY فاطمه/خیر کثیر text)
+                        # v231 word-reversed garble («خواهــد
+                        # کــافی شود خار شهر… و است معتبر» wo=3)
+                        # rode this exemption (direct 20 +
+                        # واجب); honorific-comma shape (کوثر
+                        # فاطمه) has wo=0. Deny on hard word-
+                        # order signals / tatweel stretching.
                         _direct_clean = (
                             _direct_head_score(query, s) >= 8
+                            and _word_order_hard_signals(s) < 2
+                            and len(re.findall(
+                                r"\S*ـ{2,}\S*", s)) < 2
                             and (toks & (_MEANING_VOCAB
                                          if interp_q
                                          else _ruling_vocab)))
@@ -23803,8 +24069,14 @@ def _head_direct_first(query: str, ans: str) -> str:
             _qty_num = any(w in _q for w in (
                 "چقدر", "مقدار", "نصاب", "میزان")) and \
                 _has_quantity_numeral(p)
+            # v231 parenthesised list marker («در روزه (3)
+            # روزۀ مسافری که… صحیح نیست و باید قضا کند»
+            # direct 28) is book furniture, not Latin-digit
+            # garble; it excluded the direct ruling from
+            # head candidates (diag v190-roze)
+            _p_digit = re.sub(r"\(\s*[0-9]{1,3}\s*\)", " ", p)
             return bool(re.search(r"«\s*[.،؛:]", p)
-                        or (re.search(r"[0-9]", p)
+                        or (re.search(r"[0-9]", _p_digit)
                             and not _qty_num)
                         or p.count("«") != p.count("»")
                         or "بهسبب" in p
@@ -25190,7 +25462,12 @@ def answer_question(query: str, mode: str = "fast",
             # v147: final reader gate runs after substance
             # rescue; it must never collapse a substantial
             # answer into a thin one (live v146 83-109 chars)
-            if len(_pre_final) >= 700 and len(_final) < 700:
+            if len(_pre_final) >= 700 and len(_final) < 700 \
+                    and not any(_complete_inline_enumeration(
+                        query, _p) for _p in _atomic_enum_pieces(
+                            [x.strip() for x in
+                             split_sentences(_final)
+                             if x.strip()])):
                 # prune/head collapsed a substantial answer to
                 # thin (یس 2611 -> 472 local v161): restore the
                 # most direct dropped sentences until substantial
