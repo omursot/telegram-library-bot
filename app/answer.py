@@ -6203,6 +6203,23 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         sc += 6.0
     if _conditions_enumeration(query, s):
         sc += 14.0
+        # v217 facet-bound enumeration: «پنج شرط واجب می‌شود»
+        # answers شرایط وجوب, «این نوع حج چهار شرط دارد» is a
+        # subtype enumeration (تمتع) and must not head the
+        # general وجوب question (local v216: 36 vs 34)
+        _qt = set(content_tokens(q))
+        if "وجوب" in _qt and toks & {"واجب", "وجوب"}:
+            sc += 12.0
+        if "صحت" in _qt and toks & {"صحیح", "صحت", "باطل"}:
+            sc += 12.0
+        if toks & {"نوع", "انواع"} and not (_qt & {"نوع", "انواع"}):
+            sc -= 14.0
+        _subtypes = {"تمتع", "قران", "افراد", "موقت", "دائم",
+                     "دائمی", "متعه"}
+        if toks & _subtypes and _COND_Q_WORDS & _qt and \
+                not (toks & _qt & _subtypes):
+            # other subtype (قران heading تمتع question) worse
+            sc -= 20.0 if _qt & _subtypes else 10.0
     # conditions head must bind the asked topic, not another
     # topic's conditions («شرایط سفر» headed شرایط صحت نماز,
     # «نیت و ماه‌های حج» شرایط وجوب حج — live v146)
@@ -17975,7 +17992,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 284  # v216: ZWNJ synonym match, conditions bound/guard, author-meta re-entry
+_ANSWER_LOGIC_VERSION = 285  # v217: facet-bound enumeration, thin pool diversify, cache thin guard
 
 _CACHE_PURGED = [False]
 
@@ -20947,6 +20964,8 @@ def _thin_supplement(query: str, result: dict, final: str,
                     specs.append((f"صفات {_syn_b} شرط عدالت", 12))
                 elif not (interp_q and not ruling_q):
                     specs.append((f"{_syn_b} سهم حکم", 12))
+                    specs.append((f"{_syn_b} جایز نیست", 12))
+                    specs.append((f"{_syn_b} گناه بزرگ", 12))
         pool, seen = [], set()
         for ch, sc in list(result.get("hits") or []) + \
                 list(result.get("related") or []):
@@ -20964,10 +20983,17 @@ def _thin_supplement(query: str, result: dict, final: str,
             pass
         pool = [(ch, sc) for ch, sc in pool
                 if not _is_nav_chunk(ch.text)
-                and not _is_title_toc_chunk(ch)][:72]
+                and not _is_title_toc_chunk(ch)]
+        if len(pool) > 96:
+            # v217 diversified cap: first-72-in-spec-order cut
+            # the قمار ruling sentence at position 89; stride
+            # sample the tail so later specs still contribute
+            _head_pool, _tail_pool = pool[:48], pool[48:]
+            _step = max(1, len(_tail_pool) // 48)
+            pool = _head_pool + _tail_pool[::_step][:48]
         _shape = {"شرط", "شروط", "شرایط", "صحت", "مقدمات",
                   "مقدمه", "ارکان", "وجوب", "متوقف",
-                  "یعنی", "عبارت", "صفات", "ویژگی", "باید",
+                  "یعنی", "عبارت", "صفات", "ویژگی", "باید", "واجب",
                   "لازم", "منعقد", "باطل", "صحیح"}
         # conditions vocabulary is topic-general, not only
         # prayer: توبه conditions are پشیمانی/ندامت/عزم/ترک
@@ -21107,8 +21133,9 @@ def _thin_supplement(query: str, result: dict, final: str,
                 # so منظور clauses of other surahs don't leak
                 _tafsir_bound = (
                     interp_q and not cond_q and not ruling_q
-                    and re.search(r"(?:منظور|مراد|مقصود)\s+از\b",
-                                  s)
+                    and re.search(
+                        r"(?:منظور|مراد|مقصود)\s+از\b|^یعنی\b",
+                        s)
                     and (prim in (ch.title or "")
                          or prim in (getattr(ch, "section", "")
                                      or "")))
@@ -21167,8 +21194,13 @@ def _thin_supplement(query: str, result: dict, final: str,
                                     "نیت"}):
                         continue
                 elif cond_q:
-                    if not (toks & _shape) or not (
-                            toks & _cond_vocab):
+                    # v217: >=2 condition items bound to topic
+                    # admit without shape word (توبه: پشیمانی+
+                    # قصد/بازگرداندن دارایی‌ها; no enumeration
+                    # exists in library)
+                    if not (toks & _cond_vocab) or not (
+                            (toks & _shape)
+                            or len(toks & _cond_vocab) >= 2):
                         continue
                 elif interp_q and not ruling_q:
                     if not (toks & _MEANING_VOCAB):
@@ -21208,8 +21240,11 @@ def _thin_supplement(query: str, result: dict, final: str,
                 _seen_sent.add(_sk)
                 if _secondary_sentence(query, s):
                     continue
-                if _is_continuation_head(s) \
-                        or _is_fragment_head(s):
+                if (_is_continuation_head(s)
+                        or _is_fragment_head(s)) \
+                        and not _tafsir_bound:
+                    # v217 chunk-bound gloss clause is body,
+                    # not head (عصر خسران clause fragment-shape)
                     continue
                 if re.match(r"\s*(اول|دوم|سوم|چهارم|پنجم)"
                             r"\s+اینکه\b", s):
@@ -21624,7 +21659,9 @@ def _head_direct_first(query: str, ans: str) -> str:
             return _prefix + " ".join(pieces)
         if not _sem_veto and not _broken(pieces[0]) \
                 and _score(pieces[0]) >= 2 \
-                and _direct_head_score(query, pieces[0]) >= 0 \
+                and _direct_head_score(query, pieces[0]) >= (
+                    8 if _COND_Q_WORDS
+                    & set(content_tokens(query)) else 0) \
                 and _score2(best) <= _score2(0) + 1:
             return ans
         if _score2(best) < 3 and not _broken(pieces[0]) \
@@ -22981,7 +23018,8 @@ def answer_question(query: str, mode: str = "fast",
             if _head_sents and not _secondary_sentence(
                     query, _head_sents[0]) and \
                     _direct_head_score(
-                        query, _head_sents[0]) > 0:
+                        query, _head_sents[0]) >= 15 and len(
+                        result.get("answer") or "") >= 700:
                 print("cache: head fails cleared by final gate",
                       flush=True)
                 _fail = []
