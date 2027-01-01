@@ -4158,6 +4158,38 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                  r"|فرموده‌?ای\s*[:：(]|پرسو+ش\s*[:：]",
                  s or ""):
         return True
+    # v210 narrator-questioner: «محمد بن مسلم گوید: از امام
+    # باقر در مورد وصیت برای وارث پرسیدم» headed حکم وصیت
+    # برای وارث twice; the ruling («ایشان فرمود: جایز است»)
+    # is the next sentence. A sentence that only reports
+    # asking, with no ruling word of its own, is not body.
+    if re.search(r"(?:پرسیدم|سؤال کردم|سوال کردم|پرسش کردم)"
+                 r"\s*(?:\[[0-9۰-۹]+\])?\s*[.؛:：]?\s*$",
+                 (s or "").strip()) and not (
+            set(content_tokens(s or "")) & {
+                "جایز", "حرام", "حلال", "واجب", "مکروه",
+                "مستحب", "باطل", "صحیح"}):
+        return True
+    # v210 polemic opponent voice: «این گفته طبق آنچه علی
+    # مدن می‌گوید از دو نظر مخالف ظاهر آیه است» headed
+    # تفسیر سوره قریش; refuting a named opponent is not the
+    # surah's tafsir unless the refutation itself was asked
+    if not any(w in (query or "") for w in (
+            "معاند", "نقد", "رد", "شبهه", "اعتراض")) and (
+            "مخالف ظاهر آیه" in (s or "")
+            or ("می‌گوید" in (s or "") or "میگوید" in (s or ""))
+            and any(x in (s or "") for x in (
+                "معقول نیست", "مخالف ظاهر", "اعتراض"))):
+        return True
+    # v210 امام جمعه ≠ نماز جمعه: «نماز جمعه جز با شرایط
+    # زیر واجب نمی‌شود» headed شرایط امام جمعه; the
+    # prayer's obligation conditions are neighbouring
+    # material when the imam's conditions were asked
+    if "امام جمعه" in (query or "") and "وجوب" not in (
+            query or "") and re.search(
+            r"نماز جمعه[^.؛]{0,60}(?:واجب نمی‌شود|واجب می‌شود"
+            r"|شرط نماز جمعه)", s or ""):
+        return True
     # v209 conditions specific-case: for a general conditions
     # question («شرایط صحت عقد ازدواج») a case ruling about
     # one person's state (ارتداد/مستی/مجنون شدن ولی) or a
@@ -4185,7 +4217,7 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
     # never named is neighbouring detail
     if any(w in (query or "") for w in ("شرایط", "شروط")):
         _sub_case = {"عزل", "خواستگاری", "شغار", "قابله", "طلاق",
-                     "محلل", "شیر", "رضاع"}
+                     "محلل", "شیر", "رضاع", "عده", "لواط"}
         if (set(content_tokens(s or "")) & _sub_case) and not (
                 set(content_tokens(query or "")) & _sub_case):
             return True
@@ -5717,6 +5749,16 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     if re.search(r"شما\s+(?:فرموده|گفته|بیان\s+کرده|نوشته)"
                  r"|فرموده‌?ای\s*[:：(]", s or ""):
         sc -= 40.0
+    # v210 definition question headed by anecdote/answer-
+    # list furniture («سپس عیسی(ع) فرمود: نهال حکمت…»,
+    # «پاسخ ۳ – تشویق کردن به تواضع…» for معنای تواضع):
+    # neither defines the asked word
+    if any(w in (query or "") for w in (
+            "معنای", "معنی", "یعنی چه")) and (
+            re.match(r"\s*(?:سپس|آنگاه|بعد)\b", s or "")
+            or re.match(r"\s*پاسخ\s*[0-9۰-۹]+\s*[-–]",
+                        s or "")):
+        sc -= 18.0
     # v209 surah meaning shape («منظور از انسان، جنس انسان
     # می‌باشد؛ یعنی انسان… در خسران است», «آنچه در تفسیر
     # سوره والعصر بیان داشتم…») is the direct tafsir head;
@@ -17548,7 +17590,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 272  # v209: asker-quote secondary, verse-content tafsir, conditions requirement head
+_ANSWER_LOGIC_VERSION = 273  # v210: narrator-questioner/polemic/imam-jome secondary, surname ruling guard, thin-surah wide skip
 
 _CACHE_PURGED = [False]
 
@@ -21522,7 +21564,17 @@ def _pool_has_direct_ruling(query: str, result: dict) -> bool:
             for sent in split_sentences(ch.text or ""):
                 # token-bound ruling word: حرامی (conditional
                 # neighbour) is not the ruling حرام
-                if prim in sent and (
+                # v210 surname homonym: «ابن طاووس» is not
+                # the peacock; a ruling sentence binding
+                # only the surname cannot fix ruling_missing
+                # (حکم خوردن گوشت طاووس wide rescue 41.8s
+                # local over a pool with no peacock ruling)
+                _occ = [m.start() for m in re.finditer(
+                    re.escape(prim), sent)
+                    if not re.search(
+                        r"(?:ابن|بن)\s*$",
+                        sent[max(0, m.start() - 6):m.start()])]
+                if _occ and (
                         set(content_tokens(sent)) & set(_rw)):
                     return True
         return False
@@ -21951,7 +22003,10 @@ def answer_question(query: str, mode: str = "fast",
                     # already ran — ship it
                     if not _skip_wide and _fail and set(_fail) <= {
                             "interpretation_thin", "thin_answer",
-                            "unclean_tail"}:
+                            "unclean_tail", "head_missing",
+                            "head_offtopic"} and (
+                            "interpretation_thin" in _fail
+                            or "thin_answer" in _fail):
                         _head_s = [x.strip() for x in
                                    split_sentences(
                                        _clean_answer_text(
