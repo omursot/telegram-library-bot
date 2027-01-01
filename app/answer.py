@@ -893,6 +893,17 @@ _REV_COMMON_SET = {w[::-1] for w in (
     "هو", "هي", "ما", "لا", "لم", "لن", "أن", "إن", "عند", "بعد", "قبل", "بين")}
 
 
+# Extract-pass memos (v178 speed): _extractive_answer runs several
+# times per question over overlapping hits (thin widen, facet
+# supplement, wide rescue); sentence token sets are pure text
+# functions and the usable verdict is a pure function of
+# (query, mode, sentence) under stable DF, so both survive across
+# passes instead of being rebuilt per call. Bounded; trimmed in
+# _release_memory.
+_EXTRACT_DTOKS_CACHE: dict[str, set] = {}
+_EXTRACT_USABLE_CACHE: dict[tuple, bool] = {}
+
+
 def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentences: int = 5,
                        judged: bool = False) -> tuple[str, list[tuple[Chunk, float]]]:
     """No-LLM mode: answer = the most relevant sentences, each cited.
@@ -937,16 +948,19 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
         except Exception:
             return 0.0
 
-    _dtoks_cache: dict[str, set] = {}
-
     def _dtoks(s: str) -> set:
-        _hit_dt = _dtoks_cache.get(s)
+        # global memo (v178 speed): extract runs 2-4x per question
+        # (thin widen, supplement, wide rescue) over overlapping
+        # sentence sets; a per-call cache re-tokenized every
+        # sentence on every pass. Pure function of the sentence.
+        _hit_dt = _EXTRACT_DTOKS_CACHE.get(s)
         if _hit_dt is not None:
             return _hit_dt
         out_dt = _dtoks_raw(s)
-        if len(_dtoks_cache) > 4096:
-            _dtoks_cache.clear()
-        _dtoks_cache[s] = out_dt
+        if len(_EXTRACT_DTOKS_CACHE) > 8192:
+            for _k in list(_EXTRACT_DTOKS_CACHE)[:2048]:
+                _EXTRACT_DTOKS_CACHE.pop(_k, None)
+        _EXTRACT_DTOKS_CACHE[s] = out_dt
         return out_dt
 
     def _dtoks_raw(s: str) -> set:
@@ -1015,6 +1029,22 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
     _VERB_START_S = {"است", "بود", "شد", "می‌شود", "شود", "کند", "دارد", "باشد", "نیست", "خواهد"}
 
     def _usable(s: str, mode: str = "strict") -> bool:
+        # memoized across extract passes (v178 speed); only
+        # stable-DF verdicts are stored, like _validate_display_text
+        _uk = (query, mode, s)
+        _uh = _EXTRACT_USABLE_CACHE.get(_uk)
+        if _uh is not None:
+            return _uh
+        _uc0 = _DF_TRANSIENT_COUNT[0]
+        _uout = _usable_raw(s, mode)
+        if _DF_TRANSIENT_COUNT[0] == _uc0:
+            if len(_EXTRACT_USABLE_CACHE) > 8192:
+                for _k in list(_EXTRACT_USABLE_CACHE)[:2048]:
+                    _EXTRACT_USABLE_CACHE.pop(_k, None)
+            _EXTRACT_USABLE_CACHE[_uk] = _uout
+        return _uout
+
+    def _usable_raw(s: str, mode: str = "strict") -> bool:
         if len(re.findall(r"[^\W\d_]", s, flags=re.UNICODE)) < 20:
             return False
         if _is_nav_junk(s):
@@ -14568,15 +14598,38 @@ def _release_memory() -> None:
     # in-process passage/display caches are the retained growth
     # between jobs (live 2026-12-27: restarts mid-response under
     # heavy fresh load); persisted DB passage cache keeps repeats
-    # fast without holding every passage in anon RAM
-    for _name in ("_PASSAGE_CACHE", "_PASSAGE_CHEAP_CACHE",
-                  "_MERGED_PASSAGE_CACHE", "_DISPLAY_SENTS_CACHE",
-                  "_ITEMS_CACHE", "_ITEMS_CHEAP_CACHE",
-                  "_FOCUSED_SENTS_CACHE", "_CLEAN_ANSWER_CACHE",
-                  "_EVIDENCE_QUOTE_CACHE", "_DF_CACHE",
-                  "_PHRASE_DF_CACHE", "_PHRASE_UPTO_CACHE",
-                  "_PHRASE_NORM_CACHE", "_DISPLAYABLE_CACHE",
-                  "_QUALIFIES_CACHE", "_DIRECT_CACHE"):
+    # fast without holding every passage in anon RAM.
+    # v178 speed: clearing EVERY cache made the next question
+    # re-pay passage gate enforcement, display validation and
+    # exact DF seeks for chunks it shares with the previous one
+    # (local repeat pass 35.5s vs 5.2s with caches kept).
+    # Deterministic caches (exact DF values, stable-DF display
+    # verdicts, full-mode passages — the same values the persisted
+    # DB caches would return) keep a bounded tail instead; the
+    # tails sit well inside the caps these caches already reach
+    # during one build, so peak anon does not grow. Mode/budget-
+    # dependent verdicts (cheap passages/items, displayable)
+    # still clear outright.
+    def _trim(_c, _keep):
+        if isinstance(_c, dict) and len(_c) > _keep:
+            for _k in list(_c)[:len(_c) - _keep]:
+                _c.pop(_k, None)
+
+    for _name, _keep in (
+            ("_PASSAGE_CACHE", 96), ("_MERGED_PASSAGE_CACHE", 64),
+            ("_DISPLAY_SENTS_CACHE", 96), ("_ITEMS_CACHE", 96),
+            ("_FOCUSED_SENTS_CACHE", 96),
+            ("_CLEAN_ANSWER_CACHE", 16),
+            ("_EVIDENCE_QUOTE_CACHE", 512), ("_DF_CACHE", 8192),
+            ("_PHRASE_DF_CACHE", 8192),
+            ("_PHRASE_UPTO_CACHE", 4096),
+            ("_PHRASE_NORM_CACHE", 4096),
+            ("_QUALIFIES_CACHE", 1024), ("_DIRECT_CACHE", 1024),
+            ("_EXTRACT_DTOKS_CACHE", 4096),
+            ("_EXTRACT_USABLE_CACHE", 2048)):
+        _trim(globals().get(_name), _keep)
+    for _name in ("_PASSAGE_CHEAP_CACHE", "_ITEMS_CHEAP_CACHE",
+                  "_DISPLAYABLE_CACHE"):
         _c = globals().get(_name)
         if isinstance(_c, dict):
             _c.clear()
@@ -14586,16 +14639,21 @@ def _release_memory() -> None:
     # restarted under load). Trim to a small tail; persisted DB
     # display/passage caches keep repeats fast.
     for _c in list(_SCORE_CACHES.values()):
-        if len(_c) > 300:
-            for _k in list(_c)[:-300]:
-                _c.pop(_k, None)
-    for _name in ("_NGRAM_CACHE", "_BIGRAM_CACHE", "_SWAP_FIX_CACHE",
-                  "_PIECES_CLEAN_CACHE", "_CLEAN_PIECES_CACHE",
-                  "_WORD_TAIL_CACHE", "_IDIOM_TAIL_CACHE",
-                  "_VALIDATE_CACHE", "_TOKEN_DF_RAW", "_SUFFIX_CANDS"):
-        _c = globals().get(_name)
-        if isinstance(_c, dict):
-            _c.clear()
+        _trim(_c, 800)
+    for _name, _keep in (
+            ("_NGRAM_CACHE", 1024), ("_BIGRAM_CACHE", 2048),
+            ("_SWAP_FIX_CACHE", 512),
+            ("_PIECES_CLEAN_CACHE", 4096),
+            ("_CLEAN_PIECES_CACHE", 1024),
+            ("_WORD_TAIL_CACHE", 512),
+            ("_IDIOM_TAIL_CACHE", 512),
+            ("_VALIDATE_CACHE", 96), ("_TOKEN_DF_RAW", 8192)):
+        _trim(globals().get(_name), _keep)
+    # suffix candidates clear: a failed vocabulary load caches an
+    # empty list, and the next question must retry the load
+    _c = globals().get("_SUFFIX_CANDS")
+    if isinstance(_c, dict):
+        _c.clear()
     # sentence-keyed lru_caches survive between jobs and hold
     # tens of MB of strings; clear them only under real memory
     # pressure (anon >430MB of the 512MB cap, live 461-497MB on
@@ -14614,16 +14672,16 @@ def _release_memory() -> None:
                 pass
     try:
         from . import embeddings as _emb
-        _emb._SENT_VEC_CACHE.clear()
-        _emb._degenerate_memo.clear()
+        _trim(_emb._SENT_VEC_CACHE, 768)
+        _trim(_emb._degenerate_memo, 1024)
     except Exception:
         pass
     try:
         from . import retrieval as _ret
-        _ret._chunk_memo.clear()
-        _ret._fts_result_cache.clear()
-        _ret._df_cache.clear()
-        _ret._SEARCH_MEMO.clear()
+        _trim(_ret._chunk_memo, 512)
+        _trim(_ret._fts_result_cache, 64)
+        _trim(_ret._df_cache, 2048)
+        _trim(_ret._SEARCH_MEMO, 96)
     except Exception:
         pass
     try:
@@ -14725,7 +14783,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 234  # v177 anecdote/memory body binding, thin-answer substance supplement
+_ANSWER_LOGIC_VERSION = 235  # v178 bounded cache retention across questions (speed)
 
 _CACHE_PURGED = [False]
 
