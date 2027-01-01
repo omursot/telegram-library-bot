@@ -1077,6 +1077,12 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
             return False
         if _is_reversed_text(s):
             return False  # word-reversed extraction (اإلسالم، املسافر…)
+        # v205 tatweel-stretched tokens mark visual-order
+        # extraction debris («باطــل نمــاز شوند، زیاد یا کم
+        # فراموشی روی از…» reversed sentence in شرایط صحت نماز
+        # body; every word real, so vocabulary checks passed)
+        if sum(1 for t in s.split() if "ــ" in t) >= 2:
+            return False
         # visual-order (word-reversed) sentences: end with a
         # preposition/conjunction or start with a finite verb
         import unicodedata as _ud2
@@ -3673,8 +3679,11 @@ def _conditions_enumeration(query: str, s: str) -> bool:
     gate false-refused حج live and locally (v142/v143). The
     enumeration must bind a topic form, so شرایط ذبح cannot
     answer شرایط صحت روزه."""
-    q = _anchor_tokens(query)
-    if not (q & _COND_Q_WORDS):
+    # v205: شرایط/وجوب are facet-dropped from anchors, so
+    # gating on anchors made the enumeration bonus dead code
+    # (حج پنج شرط scored 14, استقرار gloss 20, headed حج;
+    # مقدمات نماز هفت مورد scored 9 under سهو 12)
+    if not (set(content_tokens(query or "")) & _COND_Q_WORDS):
         return False
     toks = set(content_tokens(s or ""))
     toks |= {t[2:] for t in toks if t.startswith("ال")
@@ -3699,6 +3708,14 @@ def _conditions_enumeration(query: str, s: str) -> bool:
             return True
     if not (toks & {"شرط", "شرایط", "شروط", "ارکان", "رکن",
                     "مبطلات", "واجبات"}):
+        return False
+    # v205 ارکان enumeration is not شرایط صحت («ارکان نماز
+    # پنج‌تا هستند: نیت، تکبیره‌الاحرام…» headed شرایط صحت
+    # نماز once the enumeration gate was fixed; the clean
+    # list is مقدمات نماز)
+    if "صحت" in (query or "") and (toks & {"ارکان", "رکن"}) \
+            and not (toks & {"مقدمات", "مقدمه", "شرط",
+                             "شرایط", "شروط"}):
         return False
     # the numeral must bind the conditions word («پنج شرط»,
     # «شرط اول», «اول: …» beside شرط): any numeral anywhere
@@ -4596,6 +4613,23 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
     _pm_q = {w for w in _pm_q if w in _prayers}
     if _pm_q and _pm_s and not (set(_pm_s) & _pm_q) and not (
             _stoks & _pm_q):
+        return True
+    # v205 Ramadan-nafila / prayer-time-window material is
+    # not how نماز شب is read («نافلۀ ماه رمضان هزار رکعت
+    # است…» and «سپس با نماز عشا مشترک می‌شود تا به نیمه
+    # شب…» headed/filled نماز شب چگونه locally; the
+    # composition هشت رکعت+شفع+وتر never surfaced)
+    if "شب" in _pm_q and "رمضان" not in (query or "") and (
+            "ماه رمضان" in (s or "")
+            or "ده شب آخر" in (s or "")
+            or "هزار رکعت" in (s or "")) and not (
+            _stoks & {"شفع", "وتر"}):
+        return True
+    if _pm_q and any(w in (query or "") for w in (
+            "چگونه", "کیفیت")) and "رکعت" not in _stoks and (
+            "مشترک می‌شود" in (s or "")
+            or "وقت مخصوص" in (s or "")
+            or "وقت نماز" in (s or "")):
         return True
     # generic prayer-conditions question («شرایط صحت نماز»):
     # a named-prayer ruling (قضای نماز/نماز جمعه) with no
@@ -5670,6 +5704,65 @@ def _direct_head_score_raw(query: str, s: str) -> float:
             # mentioning the topic with no condition shape at
             # all (عیسی قضاوت ننمود headed شرایط قضاوت)
             sc -= 6.0
+    # v205 conditions/method heads, generally: a شرایط/وجوب
+    # question is headed by the obligation-condition shape
+    # («با وجود امامی که… منصوب نموده باشد اقامۀ نماز جمعه
+    # واجب است»), not by how it is performed («ابتدا دو
+    # خطبه خوانده و بعد دو رکعت…» headed شرایط وجوب نماز
+    # جمعه), not by a numbered gloss («(۷۲)- استقرار حج بر
+    # ذمه یعنی…» headed شرایط وجوب حج), and not by سهو/
+    # مبطلات material when صحت was asked («سهو: اگر در یکی
+    # از ارکان نماز اخلال ایجاد شود…» headed شرایط صحت نماز)
+    if _COND_Q_WORDS & set(content_tokens(q)):
+        _s205 = s or ""
+        if (toks & {"واجب", "مستحب", "صحیح"}) and any(
+                x in _s205 for x in (
+                    "با وجود", "در صورتی که", "در صورت",
+                    "کامل‌شدن شرایط", "کامل شدن شرایط",
+                    "با کامل", "مشروط", "منوط", "متوقف بر")):
+            sc += 6.0
+        if not (toks & {"شرط", "شرایط", "شروط", "مقدمات"}) \
+                and ("ابتدا" in toks or "خطبه" in toks) \
+                and toks & {"رکعت", "خوانده", "اقامه"} \
+                and not any(w in q for w in (
+                    "چگونه", "کیفیت", "روش")):
+            sc -= 8.0
+        if re.match(r"\s*\(\s*[0-9۰-۹]+\s*\)\s*[-–]", _s205) \
+                and "یعنی" in toks:
+            sc -= 8.0
+        # specific-case outcome («اگر یکی از آن دو نماز جمعه
+        # … پیش بیفتد، همان صحیح است و دیگری باطل» headed
+        # شرایط وجوب نماز جمعه) states no condition
+        if re.match(r"\s*اگر\b", _s205) and not (
+                toks & {"شرط", "شرایط", "شروط", "مقدمات"}) \
+                and not any(x in _s205 for x in (
+                    "با وجود", "در صورتی که", "در صورت")):
+            sc -= 8.0
+        if "صحت" in q and "مبطلات" not in q and (
+                toks & {"سهو", "اخلال", "مبطلات", "شکیات"}
+                or "باطل شود" in _s205
+                or "باطل می‌شود" in _s205) and not (
+                toks & {"مقدمات", "شرط", "شرایط", "شروط"}):
+            sc -= 8.0
+    # v205 method head: چگونه خوانده می‌شود is headed by the
+    # composition («نماز شب هشت رکعت است، به اضافۀ دو رکعت
+    # شفع و یک رکعت وتر»), not by an edge case («اگر اذان
+    # صبح شود و چهار رکعت… خوانده باشد» headed نماز شب) and
+    # not by another prayer's time window
+    if any(w in q for w in ("چگونه", "کیفیت")) and (
+            toks & {"رکعت"}):
+        _s205b = s or ""
+        if re.search(r"(یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|"
+                     r"ده|یازده|دوازده|[0-9۰-۹]+)\s*رکعت\s+"
+                     r"(است|می‌باشد|خوانده می‌شود)", _s205b) \
+                or (toks & {"شفع", "وتر"}
+                    and "رکعت" in toks):
+            sc += 6.0
+        if re.match(r"\s*اگر\b", _s205b) and toks & {
+                "اذان", "طلوع", "غروب", "تنگ", "فراموش"} \
+                and not any(w in q for w in (
+                    "وقت", "اذان", "طلوع")):
+            sc -= 8.0
     # names-list question («به چه کسانی اشاره دارد و نام چه
     # کسانی آمده»): a sentence naming several of the people
     # is the direct head, a chapter listing is not (وصیت
@@ -17138,7 +17231,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 265  # v204: dream/vision secondary, prayer-subtype conditions, catalog prefix, facet-stem anchor, fused garble
+_ANSWER_LOGIC_VERSION = 266  # v205: conditions enumeration gate (facet-dropped شرایط), conditions/method heads, tatweel debris
 
 _CACHE_PURGED = [False]
 
