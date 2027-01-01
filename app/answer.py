@@ -3767,7 +3767,9 @@ def _secondary_sentence(query: str, s: str) -> bool:
     # جعفر طیار, fresh v162)
     _prayers = {"شب", "جمعه", "جعفر", "میت", "آیات", "غفیله",
                 "شکر", "زیارت", "صبح", "ظهر", "عصر", "مغرب",
-                "عشا", "قضا", "مسافر", "نافله", "جماعت"}
+                "عشا", "قضا", "مسافر", "نافله", "جماعت",
+                "فاطمه", "کسوف", "خسوف", "استسقا", "وحشت",
+                "عید", "عیدین", "خوف", "مطارده"}
     # only a NAMED prayer counts: «شرایط صحت نماز چیست» made
     # چیست the asked prayer and every نماز sentence secondary
     # (v166 local: good conditions sentence pruned to NOT_FOUND)
@@ -3785,12 +3787,20 @@ def _secondary_sentence(query: str, s: str) -> bool:
     # generic prayer-conditions question («شرایط صحت نماز»):
     # a named-prayer ruling (قضای نماز/نماز جمعه) with no
     # conditions vocabulary is not the enumeration (v171)
-    if not _pm_q and _pm_s and "شرایط" in (query or "") \
-            and "نماز" in (query or "") and not (
-            _stoks & {"طهارت", "قبله", "ستر", "نیت", "شروط",
-                      "ارکان", "شرایط", "وقت", "وضو", "غسل",
-                      "تیمم", "لباس", "مکان"}):
-        return True
+    # named-prayer context without the نماز X shape («واجب:
+    # نیت، روبه قبله… سر میت» is نماز میت conditions)
+    _pm_ctx = bool(_stoks & {"میت", "میّت", "جنازه"})
+    if not _pm_q and (_pm_s or _pm_ctx) \
+            and "شرایط" in (query or "") \
+            and "نماز" in (query or ""):
+        # conditions vocabulary does NOT exempt a named
+        # prayer: «طهارت در نماز میت شرط نیست» / «واجب: نیت،
+        # روبه قبله… سر میت» headed شرایط صحت نماز precisely
+        # because طهارت/نیت/قبله exempted them (trace v175).
+        # Only a generic enumeration (مقدمات/شروط نماز with
+        # no named-prayer subject) answers the generic ask.
+        if not _conditions_enumeration(query, s):
+            return True
     # example / opinion-survey openings («بهعنوان مثال اگر
     # سرمایه گذاری… سهام» headed توبه; «نظر دوم: تعدادی از
     # مفسرین» headed یونس, fresh v162)
@@ -14607,7 +14617,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 231  # v172 quoted-verse rare exclusion, definitional copula, surah-meaning intent, syn normalize, other-kafara amount, generic نماز conditions
+_ANSWER_LOGIC_VERSION = 232  # v175 grounding numeral-spec, named-prayer generic conditions, footnote prefix
 
 _CACHE_PURGED = [False]
 
@@ -14961,7 +14971,15 @@ def _ground_citations(query: str, result: dict) -> dict:
                       f"{plain[:80]}", flush=True)
                 continue
             st = set(content_tokens(clean))
-            spec = {t for t in st if _token_df(t) <= _cap}
+            # numeral-bearing tokens («ص۷» fused by the
+            # answer cleaner, «۱۴۸» footnote number) are
+            # checked by _numerals_ok, not as specific words:
+            # passage tokens keep «ص»/«7»/«148» separate, so
+            # spec_ok failed on digits alone and grounding
+            # dropped the مقدمات نماز enumeration verbatim
+            # from its own chunk (trace v175)
+            spec = {t for t in st if _token_df(t) <= _cap
+                    and not re.search(r"[0-9۰-۹٠-٩]", t)}
             if cites:
                 scored = {c: _carry(c, clean, st, spec)
                           for c in cites}
@@ -16383,6 +16401,13 @@ def _clean_answer_text_raw(text: str) -> str:
                 # مَرکَب: (و در صورت ضرورت…», «پدر: احسنت واثق
                 # جان», «(مترجم) بیان احکام…» mid-answer)
                 s = re.sub(r"^\s*\(مترجم\)\s*", "", s)
+                # footnote citation prefix («(احکام الشریعه…
+                # جزء دوم، صلاة: ص 7) (148) - مقدمات نماز…»)
+                # is furniture glued to the direct sentence
+                s = re.sub(
+                    r"^\s*\([^)]{0,100}?(?:جزء|جلد|ص)\s*"
+                    r"[0-9۰-۹٠-٩]+[^)]*\)\s*"
+                    r"(?:\([0-9۰-۹٠-٩]+\))?\s*-\s*", "", s)
                 s = re.sub(
                     r"^\s*(?:پرسش|سؤال|سوال|مسئله|مسأله)\s*"
                     r"[0-9۰-۹٠-٩]+\s*[:：]\s*[^:：.؟!]{0,70}[:：]\s*",
@@ -16792,6 +16817,22 @@ def _prune_secondary(query: str, ans: str) -> str:
         while len(kept) > 1 and _secondary_sentence(
                 query, kept[0]):
             kept.pop(0)
+        # body directness prune (trace v175): with a strong
+        # direct piece present (enumeration score 23), body
+        # pieces scoring <2 are neighbouring filler the rule
+        # lists miss (تیمم/حماد/جماعت/ذبح greeting under
+        # شرایط صحت نماز). Facet/enumeration continuations
+        # stay; never below two pieces.
+        _dscores = [_direct_head_score(query, p) for p in kept]
+        if _dscores and max(_dscores) >= 15 and len(kept) > 2:
+            _kept_d = [p for p, sc in zip(kept, _dscores)
+                       if sc >= 2 or _facet_carrying(query, p)
+                       or _conditions_enumeration(query, p)
+                       or re.match(
+                           r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
+                           r"هفتم|هشتم|نهم|دهم)\s*[:：]", p)]
+            if len(_kept_d) >= 2:
+                kept = _kept_d
         # body topic-binding (بادمجان live 2026-12-31: correct
         # head, then pork/chicken/hemp/khums filler): when the
         # question has a rare topic anchor and at least two
@@ -16835,7 +16876,8 @@ def _prune_secondary(query: str, ans: str) -> str:
             # re-added شارون/شبکه news to کوثر and the جمعه
             # narrative to نماز شب (live v162)
             _dropped = [p for p in pieces if p not in kept
-                        and not _secondary_sentence(query, p)]
+                        and not _secondary_sentence(query, p)
+                        and _direct_head_score(query, p) >= 2]
             _dropped.sort(key=lambda p: -_direct_head_score(query, p))
             for _p in _dropped:
                 if sum(len(k) for k in kept) >= 700:
