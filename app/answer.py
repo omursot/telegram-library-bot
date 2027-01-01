@@ -5065,6 +5065,22 @@ def _direct_head_score_raw(query: str, s: str) -> float:
             if toks & {"محاسبه"} or "کم کردن" in _s \
                     or "کسر" in toks:
                 sc += 4.0
+    # location head (v192): a کجا/کجاست question is headed
+    # by the sentence stating where/what direction the topic
+    # is («مراد از قبله، جهت کعبه است…», «قبلۀ اهل عراق بین
+    # جنوب و غرب واقع می‌شود»), not by a ruling that merely
+    # faces it («بهتر است در نوافل رو به قبله بود» headed
+    # «قبله کجاست؟» at the same score 7)
+    if any(w in q for w in ("کجا", "کجاست")):
+        if toks & anchors and toks & {
+                "مراد", "مقصود", "واقع", "جهت", "سمت"} and \
+                toks & {"کعبه", "مکه", "جنوب", "شمال",
+                        "شرق", "غرب", "رکن", "مسجدالحرام"}:
+            sc += 8.0
+        elif toks & anchors and toks & {
+                "نوافل", "نافله", "تخلی", "میت", "محتضر",
+                "پشت"}:
+            sc -= 6.0
     # enumeration / opinion-survey fragment opening is
     # mid-list furniture, not a head, unless the question
     # asks for the enumeration or the opinions themselves
@@ -5682,6 +5698,37 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
                 " هست"))) and not _secondary_sentence(
                 query, s):
         return True
+    # method/location shape qualifies outright (v192): a
+    # چگونه/کجاست question whose every anchor is covered by
+    # one readable, non-secondary sentence stating the method
+    # («نماز شب، هشت رکعت است، به اضافۀ دو رکعت شفع و یک
+    # رکعت وتر») or the place/direction («قبلۀ مردم عراق در
+    # جهت جنوب غربی واقع می‌شود») IS the answer; question-form
+    # vs statement-form sim sat under the floor (قبله 0.46-0.49
+    # local) and «قبله کجاست؟» false-refused although احکام
+    # نورانی answers it. Compound topics already lost their
+    # parts from shared, so بیت المال never covers بیت‌کوین.
+    if any(w in (query or "") for w in (
+            "چگونه", "چطور", "کیفیت")) and \
+            _anchor_tokens(query) and \
+            _anchor_tokens(query) <= shared and \
+            len(s or "") >= 40 and (toks & {
+                "رکعت", "شفع", "وتر", "خوانده", "ابتدا",
+                "سپس", "ترتیب", "صورت", "انجام", "نیت",
+                "روش", "کیفیت", "سلام"}) and not \
+            _secondary_sentence(query, s):
+        return True
+    if any(w in (query or "") for w in (
+            "کجا", "کجاست")) and \
+            _anchor_tokens(query) and \
+            _anchor_tokens(query) <= shared and \
+            len(s or "") >= 40 and (toks & {
+                "جهت", "سمت", "واقع", "کعبه", "مکه",
+                "مسجدالحرام", "رکن", "جنوب", "شمال",
+                "شرق", "غرب", "روبه", "سوی", "قرار",
+                "مکان", "شهر", "سرزمین"}) and not \
+            _secondary_sentence(query, s):
+        return True
     try:
         from .embeddings import sentence_scores
         sim = float(sentence_scores(query, [s])[0])
@@ -5986,6 +6033,7 @@ _BASE_RULES = ("تو فقط بر اساس متن‌های داده‌شده جو
                "اگر سؤال عربی است و شاهد فارسی است، همین کار را برعکس انجام بده.")
 
 _QUESTION_WORDS = {"یعنی", "چی", "چیست", "چرا", "چگونه", "چطور", "کی", "کجا",
+                   "کجاست", "چیه",
                    "معنای", "معنی", "چه", "آیا", "مگر", "چقدر", "چند", "کدام",
                    "نحوه", "چگونگی", "طریقه", "بخورم", "بشکنم", "بدهم",
                    "اگر", "بعد", "باید", "کسی", "شود", "می‌شود"}
@@ -15949,7 +15997,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 248  # v191: definition qualifies, quantity/surah heads, khums/homonym neighbours, final-gate waste cuts
+_ANSWER_LOGIC_VERSION = 249  # v192: کجاست question word, method/location shape qualifies, rare-topic final guard (بیت کوین)
 
 _CACHE_PURGED = [False]
 
@@ -19337,6 +19385,49 @@ def _final_topic_guard(query: str, pre_final: str,
     answers that legitimately lack the literal topic stand.
     """
     try:
+        # rare-topic guard (v192): a rare anchor (df<=300:
+        # کوین df34) absent from the shipped answer in every
+        # form means the answer is about a homonym neighbour
+        # («حکم بیت کوین چیست؟» shipped 705 chars of بیت المال
+        # junk; prim بیت is too frequent for the guard below).
+        # Restore a pre-final sentence carrying it, else an
+        # honest refusal. Synonym/base forms count (بانکی ->
+        # بانک/ربا, استطاعت -> توانایی).
+        _rare_missing = []
+        for _t in sorted(_anchor_tokens(query)):
+            if _t in _QUESTION_WORDS:
+                continue
+            _df_t0 = _DF_TRANSIENT_COUNT[0]
+            if _token_df(_t) > 300 or \
+                    _DF_TRANSIENT_COUNT[0] != _df_t0:
+                continue
+            _forms_t = {_t} | {x for x in
+                               _SYNONYMS.get(_t, [])
+                               if " " not in x}
+            if _t.endswith("ی") and len(_t) >= 4:
+                _forms_t.add(_t[:-1])
+                _forms_t |= {x for x in
+                             _SYNONYMS.get(_t[:-1], [])
+                             if " " not in x}
+            if not any(_f in (final or "")
+                       for _f in _forms_t):
+                _rare_missing.append((_t, _forms_t))
+        if _rare_missing:
+            _cands_r = [x.strip() for x in
+                        split_sentences(pre_final or "")
+                        if x.strip() and all(
+                            any(_f in x for _f in _forms)
+                            for _t, _forms in _rare_missing)
+                        and not _secondary_sentence(query, x)]
+            if _cands_r:
+                _cands_r.sort(key=lambda x:
+                              -_direct_head_score(query, x))
+                _body_r = re.sub(
+                    r"^\s*بر اساس منابع\s*[:：]\s*", "",
+                    final or "", count=1).strip()
+                return ("بر اساس منابع: " + _cands_r[0] +
+                        ((" " + _body_r) if _body_r else ""))
+            return NOT_FOUND
         # surah-tafsir junk guard: no sentence binds the named
         # surah to meaning vocabulary => honest refusal beats
         # grammar/other-surah filler (همزه v172 local shipped

@@ -39,4 +39,4 @@ def test_exception_sentence_supplements_thin_ruling(monkeypatch=None):
 
 
 def test_logic_version_bumped():
-    assert A._ANSWER_LOGIC_VERSION == 248
+    assert A._ANSWER_LOGIC_VERSION == 249

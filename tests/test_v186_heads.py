@@ -86,4 +86,4 @@ def test_thin_supplement_interpretation(monkeypatch=None):
 
 
 def test_logic_version_bumped():
-    assert A._ANSWER_LOGIC_VERSION == 248
+    assert A._ANSWER_LOGIC_VERSION == 249
