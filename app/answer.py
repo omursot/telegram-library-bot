@@ -2930,6 +2930,26 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
     out = []
     has_cross = False
     import unicodedata as _ud
+    # v196: translate Arabic extractive sentences in place
+    # when the LLM is available (Reza: Arabic after, in
+    # fluent Persian; the untranslated سورة النصر sentence
+    # sat in the نصر body with a placeholder note that
+    # grounding then dropped, looping rescue). No key /
+    # failure keeps the quoted Arabic + note, never drops
+    # the evidence.
+    _ar_idx = [k for k, (s, i) in enumerate(uniq)
+               if q_lang == "fa"
+               and _sent_lang(s) == "ar"]
+    if _ar_idx:
+        try:
+            _trs = _translate_texts_batch(
+                [uniq[k][0] for k in _ar_idx])
+            for k, _tr in zip(_ar_idx, _trs):
+                if _tr:
+                    uniq[k] = (_tr.rstrip(".") + ".",
+                               uniq[k][1])
+        except Exception:
+            pass
     for s, i in uniq:
         s = _ud.normalize("NFKC", s)  # presentation-form glyphs -> standard letters
         # the sources' own bracketed footnote refs («[355]») must not
@@ -4076,9 +4096,32 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
     # مدت انتظار در زن آزاد…» in کفاره غیبت body, v187): a
     # مسئلة-shaped sentence naming none of the asked topic
     # forms is neighbouring fiqh, never body evidence.
-    if re.search(r"مسئل[ةه]\s+(?:اول|دوم|سوم|چهارم|پنجم|ششم)",
+    if re.search(r"مسئل[ةهۀ]\s+(?:اول|دوم|سوم|چهارم|پنجم|ششم)",
                  s or "") and not (
             _stoks & _topic_forms_of(query)):
+        return True
+    # v196 surah-narrative secondary: for a surah-tafsir
+    # question a sentence naming neither the surah nor a
+    # verse nor meaning vocabulary is neighbouring narrative
+    # («نصر و پیروزی با اوست» headed تفسیر سوره نصر; the
+    # direct Arabic سورة النصر sentence sat second). Facet/
+    # direct sentences (کوثر نهری در بهشت) stay.
+    _sm_q = re.search(r"سوره\s+([\u0600-\u06FF]+)",
+                      query or "")
+    if _sm_q and _interpretation_intent(query) and not (
+            _stoks & {"سوره", "سورة", "آیه", "یعنی", "مراد",
+                      "تفسیر", "نازل", "نزلت", "صمد",
+                      "اعوذ", "أعوذ"}) and not (
+            # quoted-verse content («الله الصمد»: صمد کاملی
+            # است…) is tafsir without naming the surah
+            "«" in (s or "") and "»" in (s or "")) and not (
+            # the surah name itself as sentence subject is
+            # tafsir («کوثر نهری در بهشت است…»); incidental
+            # predicate mention («نصر و پیروزی با اوست» in a
+            # مهدی narrative, facet-carrying, score 18) is not
+            re.match(r"\s*(?:«|\()?\s*"
+                     + re.escape(_sm_q.group(1)) + r"\b",
+                     s or "")):
         return True
     _sn2 = (s or "").replace("ك", "ک").replace("ي", "ی")
     # identity-recognition question («نشانه‌های شناخت
@@ -4134,6 +4177,20 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                 _stoks & _case_acts_b) and not (
                 _conditions_enumeration(query, s)):
             return True
+    # v196 surah instruction secondary: writing-ritual /
+    # medical-exam sentences naming the surah («در کاغذی
+    # سفید با گلاب و زعفران… بنویس», «سبب روحی: معاینه:
+    # شروع کن به خواندن سورۀ فلق») are instructions, not
+    # tafsir; they filled the فلق body under the new
+    # protection head. Prune collapse guards keep them
+    # when they are the only evidence.
+    if _sm_q and _interpretation_intent(query) and (
+            any(x in (s or "") for x in (
+                "سبب روحی", "معاینه", "گلاب", "زعفران"))
+            and any(x in (s or "") for x in (
+                "بنویس", "نوشتن", "شروع کن به خواندن",
+                "معاینه"))):
+        return True
     # prayer/supplication addressed to God is not a ruling
     # («خدایا … مرا در برابر نفس ظالم یاری کن» headed حکم کمک
     # به ظالم, unseen v151)
@@ -4824,6 +4881,8 @@ _TOPIC_FACET_WORDS = {
 
 
 _SECONDARY_CACHE: dict[tuple, bool] = {}
+import threading as _threading
+_SECONDARY_ACTIVE = _threading.local()
 
 
 def _secondary_sentence(query: str, s: str) -> bool:
@@ -4837,8 +4896,21 @@ def _secondary_sentence(query: str, s: str) -> bool:
     _hit = _SECONDARY_CACHE.get(_ck)
     if _hit is not None:
         return _hit
-    _df0 = _DF_TRANSIENT_COUNT[0]
-    out = _secondary_sentence_raw(query, s)
+    # v196 re-entry guard: _secondary_sentence_raw now asks
+    # _direct_head_score (surah-narrative rule), whose raw
+    # scorer asks _secondary_sentence back — same pair
+    # re-entered returns False instead of recursing forever
+    _active = getattr(_SECONDARY_ACTIVE, "keys", None)
+    if _active is None:
+        _active = _SECONDARY_ACTIVE.keys = set()
+    if _ck in _active:
+        return False
+    _active.add(_ck)
+    try:
+        _df0 = _DF_TRANSIENT_COUNT[0]
+        out = _secondary_sentence_raw(query, s)
+    finally:
+        _active.discard(_ck)
     if _DF_TRANSIENT_COUNT[0] == _df0:
         if len(_SECONDARY_CACHE) > 2048:
             for _k in list(_SECONDARY_CACHE)[:512]:
@@ -6651,6 +6723,7 @@ _SYNONYMS = {
     "ارث": ["میراث", "ورثه", "ترکه"],
     "دختر": ["بنت", "دختران"],
     "نذر": ["ناذر", "منذور"],
+    "نصر": ["فتح", "پیروزی", "فسبح بحمد ربك"],
 }
 
 # Facet vocabulary: the word(s) the sources use for the very
@@ -6911,8 +6984,16 @@ def _synonym_expansions(query: str) -> list[str]:
     if _surah_m and (_interpretation_intent(query)
                      or "چه حادثه" in (query or "")):
         _sn = _surah_m.group(1)
-        out = [f"تفسیر سوره {_sn}", f"سوره {_sn} تفسیر",
-               f"تفسير سورة {_sn}"] + out
+        # v196: synonym-vocabulary phrasings at the front, not
+        # cap-end «تفسیر {_syn}»: فلق/ناس/نصر have no tafsir
+        # chapter, their material sits under دفع حسد/معوذتین/
+        # فتح wording and the pool carried only writing/
+        # medical instruction sentences (local v155/v196)
+        out = [f"تفسیر سوره {_sn}"] + [
+            f"سوره {_sn} {_syn}"
+            for _syn in _SYNONYMS.get(_sn, [])[:3]] + [
+            f"سوره {_sn} تفسیر",
+            f"تفسير سورة {_sn}"] + out
         # ال-form only when it is not the everyday word
         # (الناس = مردم df 22169: 170 noise chunks, v123)
         if not _sn.startswith("ال") and \
@@ -16447,7 +16528,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 253  # v195: oath-exclamation/conditions-case secondary, Arabic body drop-if-fa-enough, surah protection head
+_ANSWER_LOGIC_VERSION = 255  # v196: surah synonym expansions front (فلق دفع حسد pool), surah-narrative + مسئلۀ-split secondary, extractive Arabic translated in place
 
 _CACHE_PURGED = [False]
 
@@ -18637,6 +18718,21 @@ def _prune_secondary(query: str, ans: str) -> str:
         prefix = "بر اساس منابع: " if _pm else ""
         pieces = [p.strip() for p in split_sentences(body)
                   if p.strip()]
+        # v196: one piece splicing several مسئلۀ rulings
+        # (نذر body: مسئلۀ دوم/سوم/چهارم حج in one piece,
+        # نذر named once inside) evaded the مسئلة secondary
+        # check; split at each مسئلۀ ordinal boundary so
+        # each ruling is judged on its own topic
+        _split_p = []
+        for _p in pieces:
+            _split_p += [x.strip() for x in re.split(
+                r"(?=مسئل[ةهۀ]\s+(?:اول|دوم|سوم|چهارم|پنجم|"
+                r"ششم|هفتم|هشتم)\s*[:：])", _p) if x.strip()]
+        pieces = _split_p
+        # v196: a spliced supplement piece can carry its own
+        # «بر اساس منابع:» prefix mid-body (نذر local)
+        pieces = [re.sub(r"^بر اساس منابع\s*[:：]\s*", "",
+                         _p) for _p in pieces]
         if len(pieces) < 2:
             return ans
         # composite-piece refinement (v167): one displayed
