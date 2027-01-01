@@ -17310,8 +17310,14 @@ def _final_topic_guard(query: str, pre_final: str,
                 for _x in split_sentences(final or ""))
             _facet_g = {t for grp in _FACET_TERMS.get(_sn_g, [])
                         for t in grp}
+            # meaning vocabulary alone can carry the tafsir
+            # («فاطمه زهرا خیر کثیر است و نهری در بهشت…» never
+            # repeats کوثر; v172 guard false-refused it and
+            # broke test_v170): >=2 meaning tokens stand
             if not _bound and not (
-                    _facet_g & set(content_tokens(final or ""))):
+                    _facet_g & set(content_tokens(final or ""))) \
+                    and len(_meaning & set(
+                        content_tokens(final or ""))) < 2:
                 return NOT_FOUND
         # prayer-conditions junk guard: شرایط صحت نماز answer
         # with <2 conditions vocabulary items is neighbouring
