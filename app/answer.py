@@ -4105,7 +4105,21 @@ _GARBLE_TAIL_TOKENS = {"یشان", "یتان", "ینها", "نها",
 def _garble_fragment_sentence(s: str) -> bool:
     toks = [t.strip("،.:؛؟?!«»()[]{}\"'") for t in
             re.sub(r"\[[0-9۰-۹٠-٩]+\]", " ", s or "").split()]
-    return any(t in _GARBLE_TAIL_TOKENS for t in toks)
+    if any(t in _GARBLE_TAIL_TOKENS for t in toks):
+        return True
+    # shattered-word garble («خوردن خرچنگ یا همان ی وان یح
+    # که «ابو الجن بی» ده ی نام یم شود حرام است» duplicated
+    # the clean head in خرچنگ body, v204): three or more
+    # stray single letters are extraction debris, not prose
+    if sum(1 for t in toks
+           if len(t) == 1 and t not in "و") >= 3:
+        return True
+    # fused-word garble variant of the same passage
+    # («خوردن خرچنگ یاهمان یونا یح کهابو الجنبی هدی نام
+    # یم شود حراماست» headed خرچنگ after cache purge)
+    return bool(re.search(
+        r"(?:حرام|حلال|جایز|مکروه|واجب)است\b|یم\s+شود|"
+        r"یاهمان|کهابو", s or ""))
 
 
 def _secondary_sentence_raw(query: str, s: str) -> bool:
@@ -4114,6 +4128,24 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
     ruling. Sources/related keep their full Q&A text; only
     the composed answer body is pruned."""
     if _is_interrogative_sentence(s):
+        return True
+    # dream/vision narrative (v204): a first-person vision
+    # or dream-symbol sentence («در یکی از سجده هایم…
+    # خرچنگ دریایی به موهایم چنگ انداخته», «خرچنگ:
+    # نمایان‌گر انسان منحرف…», «آیات سورۀ تکاثر در پهنۀ
+    # آسمان نورانی نوشته شده بود و تلألؤ نورش چشمانم را
+    # نوازش می‌کرد») is not a ruling/tafsir/meaning body,
+    # however strongly it binds the topic word; only a
+    # dream/memory question keeps it
+    if not any(w in (query or "") for w in (
+            "خواب", "رؤیا", "رویا", "تعبیر", "خاطره",
+            "خاطرات", "مکاشفه")) and any(
+            x in (s or "") for x in (
+                "نمایان‌گر", "نمایانگر", "چشمانم را",
+                "سجده هایم", "سجده‌هایم", "در خواب دیدم",
+                "خواب دیدم", "رؤیا دیدم", "رویا دیدم",
+                "به موهای", "چنگ انداخته", "موی خودت",
+                "نوازش می‌کرد", "نوازش می کرد")):
         return True
     # present-location question: the historical/change
     # narrative («آن زمان قبلۀ مسلمانان بیت المقدس بود»,
@@ -5040,7 +5072,10 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
 
 _TOPIC_FACET_WORDS = {
     "حکم", "حکمی", "کفاره", "كفارة", "شرایط", "شرط", "شروط",
-    "صحت", "وجوب", "ارکان", "رکن", "مبطلات", "واجبات", "تفسیر",
+    # stemmed facet forms content_tokens actually yields
+    # (وجوب -> جوب named the topic of شرایط وجوب نماز جمعه
+    # and the topic-absent floor false-refused it, v204)
+    "صحت", "وجوب", "جوب", "ارکان", "رکن", "مبطلات", "واجبات", "تفسیر",
     "سوره", "فضیلت", "فضیلتی", "ثواب", "پاداش", "خوردن", "گوشت",
     "کردن", "دادن", "گرفتن", "چیزهایی", "چیز", "هایی", "واقعی",
     "حقیقی", "درست", "کامل", "مرد", "زن", "انسان", "شخص", "کسی",
@@ -7470,10 +7505,26 @@ def _synonym_expansions(query: str) -> list[str]:
                         f"مبطلات {_t}", f"شرایط صحت {_t}",
                         f"{_t} صحیح است", f"شروط {_t}"]
         if "نماز" in (query or "") and "شرایط" in (query or ""):
-            out = ["مقدمات نماز هفت مورد",
-                   "مقدمات نماز هفت مورد وقت قبله لباس مکان",
-                   "شرایط صحت نماز طهارت قبله ستر وقت نیت",
-                   "شروط نماز طهارت رو به قبله بودن"] + out
+            # a named prayer subtype (جمعه/عید/جماعت/…) has
+            # its own conditions chapter; the generic
+            # مقدمات نماز expansions hijacked the pool and
+            # شرایط وجوب نماز جمعه false-refused locally
+            # (v204) although «شرایط نماز جمعه 1- وجود
+            # سلطان عادل… 2- تعداد؛ حداقل پنج نفر» is in
+            # the library
+            _sub = next((t for t in (
+                "جمعه", "عید", "جماعت", "آیات", "میت",
+                "قضا", "مسافر", "شب", "وتر", "استسقا",
+                "طواف", "زیارت") if t in _qtoks), None)
+            if _sub:
+                out = [f"شرایط نماز {_sub}",
+                       f"شرایط وجوب نماز {_sub}",
+                       f"نماز {_sub} واجب است شرط"] + out
+            else:
+                out = ["مقدمات نماز هفت مورد",
+                       "مقدمات نماز هفت مورد وقت قبله لباس مکان",
+                       "شرایط صحت نماز طهارت قبله ستر وقت نیت",
+                       "شروط نماز طهارت رو به قبله بودن"] + out
         if "وضو" in (query or ""):
             out += ["شرایط صحت وضو نیت ترتیب موالات",
                     "وضو باطل می‌شود"]
@@ -7723,6 +7774,12 @@ def _anchor_tokens(query: str) -> set:
     # pair searches + supplement to generic sentences
     # (تفسیر سوره ناس, v123); they are grammar, not topic
     out -= {"واقعی", "حقیقی", "درست", "کامل"}
+    # conditions facet words are grammar of the question,
+    # not topic anchors (وجوب stems to جوب df35 and the
+    # rare-anchor guard refused شرایط وجوب نماز جمعه
+    # whose conditions list never repeats وجوب, v204)
+    out -= {"شرایط", "شرط", "شروط", "صحت", "وجوب", "جوب",
+            "ارکان", "رکن", "مبطلات", "واجبات"}
     out -= {"بریم", "کنیم", "دهیم", "شویم", "رویم", "آوریم",
             "جوییم", "گیریم", "خواهیم", "توانیم", "باشیم",
             "داریم", "گوییم", "زنیم", "خوریم", "بینیم"}
@@ -17081,7 +17138,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 262  # v203: definition head positive/commentator secondary, garble-tail prune
+_ANSWER_LOGIC_VERSION = 265  # v204: dream/vision secondary, prayer-subtype conditions, catalog prefix, facet-stem anchor, fused garble
 
 _CACHE_PURGED = [False]
 
@@ -19287,8 +19344,23 @@ def _prune_secondary(query: str, ans: str) -> str:
         # «بر اساس منابع:» prefix mid-body (نذر local)
         pieces = [re.sub(r"^بر اساس منابع\s*[:：]\s*", "",
                          _p) for _p in pieces]
+        # catalog-list prefix (v204): «دوم: فهرست حیوانات
+        # خشکی که خوردنشان مکروه است حکم گورخر مکروه است»
+        # — the list heading is splice glue; the ruling
+        # clause after it is the sentence
+        _cat = []
+        for _p in pieces:
+            _m = re.match(
+                r"(?:اول|دوم|سوم|چهارم|پنجم|ششم)\s*[:：]\s*"
+                r"فهرست[^.]{0,90}?\sاست\s+(.+)$", _p)
+            if _m and any(w in _m.group(1) for w in (
+                    "حکم", "حرام", "حلال", "مکروه", "جایز",
+                    "واجب", "مستحب")):
+                _p = _m.group(1).strip()
+            _cat.append(_p)
+        pieces = _cat
         if len(pieces) < 2:
-            return ans
+            return prefix + " ".join(pieces) if pieces else ans
         # composite-piece refinement (v167): one displayed
         # piece often splices a neighbouring clause to the
         # direct clause with ؛ («سوم: سوره ضحی… یک سوره است؛
@@ -20848,9 +20920,18 @@ def _final_topic_guard(query: str, pre_final: str,
         # with <2 conditions vocabulary items is neighbouring
         # fiqh filler, not the enumeration (v172 local)
         if "شرایط" in (query or "") and "نماز" in (query or ""):
+            # named-subtype conditions carry their own
+            # vocabulary (نماز جمعه: سلطان عادل/منتصب،
+            # تعداد حداقل پنج نفر، زوال، خطبه); counting
+            # only صحت نماز items false-refused شرایط
+            # وجوب نماز جمعه (v204)
             _cond_vocab = {"طهارت", "قبله", "ستر", "وقت", "نیت",
                            "وضو", "غسل", "تیمم", "لباس", "مکان",
-                           "استقبال", "عورت"}
+                           "استقبال", "عورت", "سلطان", "عادل",
+                           "منتصب", "تعداد", "نفر", "زوال",
+                           "خطبه", "جماعت", "امام", "خوف",
+                           "کسوف", "خسوف", "زلزله", "میت",
+                           "قضا", "مسافر", "قصر", "تمام"}
             if len(_cond_vocab & set(
                     content_tokens(final or ""))) < 2:
                 return NOT_FOUND
