@@ -1466,6 +1466,51 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                     picked.append((_best2[1], i,
                                    _ov_idf(_best2[1]) + 4.0 * _best2[0],
                                    _best2[2], _best2[0]))
+    # qualifying-sentence guarantee (v187): per-chunk ranking
+    # by overlap+similarity buried the one qualifying
+    # definition sentence («…کوثر را عطا کردیم، یعنی نهری در
+    # بهشت» in روز حسین جلد سوم) under سوره+کوثر-overlap
+    # neighbours, so معنای کوثر در سوره کوثر refused locally
+    # although the chunk sat in hits and the sentence
+    # qualifies. When no picked sentence qualifies, scan the
+    # hits' own merged sentences for the best qualifying,
+    # non-secondary, readable one and pick it — the evidence
+    # gate below still judges the result, so absent topics
+    # still refuse.
+    if not any(_sentence_qualifies(query, s)
+               for s, *_ in picked):
+        _best_q = None
+        for _hi, (_ch_q, _sc_q) in enumerate(hits):
+            if _is_nav_chunk(_ch_q.text) or \
+                    _is_title_toc_chunk(_ch_q):
+                continue
+            try:
+                _ms_q = list(_merged_sentences(_ch_q)["sentences"])
+                # passage assembly can trim the cited chunk's
+                # own last sentence (نهر sentence of روز حسین
+                # جلد سوم p60 dropped in overlap alignment,
+                # v187): the chunk's raw display sentences are
+                # candidates too, same gates apply
+                _ms_q += [s for s, _g in
+                          _display_sentences(_ch_q.text)]
+            except Exception:
+                continue
+            for _s_q in _ms_q:
+                if any(_s_q == p[0] for p in picked):
+                    continue
+                if _secondary_sentence(query, _s_q) or \
+                        not _sentence_readable(_s_q):
+                    continue
+                if not _sentence_qualifies(query, _s_q):
+                    continue
+                _score_q = _direct_head_score(query, _s_q)
+                if _best_q is None or _score_q > _best_q[0]:
+                    _best_q = (_score_q, _s_q, _hi)
+        if _best_q is not None:
+            picked.append((_best_q[1], _best_q[2],
+                           _ov_idf(_best_q[1]), 1, 0.0))
+            print("extract: qualifying sentence guaranteed",
+                  flush=True)
     if not picked:
         return NOT_FOUND, []
     # Evidence-strength refusal gate (unjudged path): when no
@@ -2757,6 +2802,16 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
             _passage_keys[_j] = [_sent_key(p) for p in
                                  split_sentences(_mp["text"])]
             _passage_toks[_j] = set(content_tokens(_mp["text"]))
+            # passage assembly can trim the cited chunk's own
+            # last sentence (نهر sentence, روز حسین جلد سوم
+            # p60, v187): a sentence verbatim in the cited
+            # chunk itself is grounded by that citation even
+            # when the displayed passage window dropped it
+            _passage_keys[_j] += [
+                _sent_key(p) for p, _g in
+                _display_sentences(hits[_j][0].text)]
+            _passage_toks[_j] |= set(
+                content_tokens(hits[_j][0].text))
         if _sk and any(_sent_match(_pk, _sk) or _sk in _pk
                        for _pk in _passage_keys[_j]):
             return True
@@ -3925,6 +3980,29 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
     _news = {"شارون", "نخست‌وزیر", "نخستوزیر", "ماهواره",
              "تلویزیون", "شبکه", "کورانی"}
     _stoks = _stem_forms(set(content_tokens(s or "")))
+    # غیبت homonym (v187): «عصر غیبت/زمان غیبت» is the
+    # occultation, not backbiting — it filled the کفاره غیبت
+    # body locally («تعطیلی احکام در زمان غیبت», «علما در عصر
+    # غیبت ولایت دارند») while the definition sat second.
+    # Only for a backbiting-ruling question; a مهدی/ظهور
+    # question keeps occultation material.
+    if "غیبت" in (query or "") and any(
+            w in (query or "") for w in ("کفاره", "حکم", "حرام")) \
+            and not any(w in (query or "") for w in (
+                "مهدی", "ظهور", "امام زمان", "قائم")) and any(
+            x in (s or "") for x in (
+                "عصر غیبت", "زمان غیبت", "غیبت امام",
+                "غیبت مهدی", "دوران غیبت")) and not (
+            _stoks & {"استغفار", "حلالیت", "عیب", "پنهان"}):
+        return True
+    # numbered مسئلة ruling of another chapter («مسئلة دوم:
+    # مدت انتظار در زن آزاد…» in کفاره غیبت body, v187): a
+    # مسئلة-shaped sentence naming none of the asked topic
+    # forms is neighbouring fiqh, never body evidence.
+    if re.search(r"مسئل[ةه]\s+(?:اول|دوم|سوم|چهارم|پنجم|ششم)",
+                 s or "") and not (
+            _stoks & _topic_forms_of(query)):
+        return True
     _sn2 = (s or "").replace("ك", "ک").replace("ي", "ی")
     # identity-recognition question («نشانه‌های شناخت
     # یمانی…»): generic ظهور/قائم signs (خسف بیداء، نفس
@@ -4811,6 +4889,30 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     if re.match(r"\s*(اول|دوم|سوم|چهارم|پنجم) اینکه\b",
                 s or ""):
         sc -= 6.0
+    # causal fragment head («زیرا در رجعت چیزی وجود ندارد…»
+    # headed رجعت چیست, v187): a sentence opening with a
+    # subordinate conjunction answers a why that was not
+    # asked and reads mid-argument as a head
+    if re.match(r"\s*(زیرا|چون|به این دلیل|از این رو|لذا)\b",
+                s or "") and not any(
+            w in q for w in ("چرا", "دلیل", "علت")):
+        sc -= 6.0
+    # attributed-opinion sentence is not a definition head
+    # («محسن امین: رجعت از نظر او چیزی نیست که اعتقاد به آن
+    # واجب باشد» headed رجعت چیست locally, v187, while
+    # «رجعت، روزی دیگر و جهانی مستقل است» sat later)
+    if any(w in q for w in ("چیست", "معنای", "تفسیر",
+                            "یعنی چه")) and any(
+            x in (s or "") for x in (
+                "از نظر او", "از نظر وی", "به نظر او",
+                "به نظر وی", "معتقد است", "اعتقاد دارد")):
+        sc -= 8.0
+    # plain definitional copula of the topic («رجعت، روزی
+    # دیگر و جهانی مستقل است», «غیبت حرام است و منظور…»)
+    if has_rare and any(w in q for w in (
+            "چیست", "معنای", "یعنی چه")) and (
+            toks & {"است", "می‌باشد", "منظور", "یعنی"}):
+        sc += 4.0
     if _interpretation_intent(q) or "چه حادثه" in q:
         if has_rare and toks & (_MEANING_VOCAB
                                 | {"اصحاب", "لشکر"}):
@@ -15623,7 +15725,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 243  # v186: interpretation intent + quoted-verse readability
+_ANSWER_LOGIC_VERSION = 244  # v187: qualifying-sentence guarantee, refusal cache, غیبت homonym
 
 _CACHE_PURGED = [False]
 
@@ -15668,6 +15770,11 @@ def _from_cache(query: str, mode: str) -> dict | None:
     # cached an empty وصیت answer); treat it as a miss so
     # the fresh build overwrites it
     _ans = (payload.get("answer") or "").strip()
+    if not payload.get("found"):
+        # refusals are never replayed (v187): a false refusal
+        # cached under this logic version poisoned every
+        # repeat of معنای کوثر locally; recompute instead
+        return None
     if payload.get("found") and (
             not _ans or not re.search(r"\[[0-9۰-۹٠-٩]+\]", _ans)):
         return None
@@ -15705,6 +15812,9 @@ def _to_cache(query: str, mode: str, result: dict):
     # path produced it — the empty وصیت answer cached by
     # v109 was re-served for hours
     ans = (result.get("answer") or "").strip()
+    if not result.get("found"):
+        print("cache: refusals are not cached", flush=True)
+        return
     if result.get("found") and (
             not ans or not re.search(r"\[[0-9۰-۹٠-٩]+\]", ans)):
         print("cache: refused empty/fragment answer", flush=True)
@@ -19095,6 +19205,29 @@ def answer_question(query: str, mode: str = "fast",
                         _skip_wide = True
                     else:
                         _skip_wide = False
+                    # v187 speed: a thin interpretation answer
+                    # whose head already states the meaning
+                    # directly (کوثر نهر head, 416 chars) gains
+                    # junk body from wide rescue (13.9s local,
+                    # pruned back to head+basmala); supplement
+                    # already ran — ship it
+                    if not _skip_wide and _fail and set(_fail) <= {
+                            "interpretation_thin", "thin_answer",
+                            "unclean_tail"}:
+                        _head_s = [x.strip() for x in
+                                   split_sentences(
+                                       _clean_answer_text(
+                                           result.get("answer")
+                                           or "")) if x.strip()]
+                        if _head_s and _direct_head_score(
+                                query, _head_s[0]) > 0 and not \
+                                _secondary_sentence(
+                                    query, _head_s[0]):
+                            print("substance: wide skipped thin "
+                                  "interpretation direct head",
+                                  flush=True)
+                            _skip_wide = True
+                            _wide = None
                     if _skip_wide:
                         pass
                     elif _deadline_past(0.18) and not (
