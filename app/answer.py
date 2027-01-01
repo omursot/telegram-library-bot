@@ -3820,6 +3820,24 @@ def _secondary_sentence(query: str, s: str) -> bool:
     if "دست دادن" in (query or "") and "آشکار" in (s or "") \
             and "مصافحه" not in (s or ""):
         return True
+    # وقف grammar homonym («الحكم النحوي… سكون الوقف» headed
+    # حکم وقف و شرایط صحت وقف, live v167): Arabic-grammar
+    # وقف is not the fiqh endowment
+    if "وقف" in (query or "") and any(
+            x in (s or "") for x in (
+                "النحوي", "نحو قواعد", "سكون الوقف",
+                "الأداء الصوتي", "حكم نحوی", "قواعد نحو")):
+        return True
+    # evolution-theory material with no topic anchor
+    # («تلاش داوکینز برای تفسیر اخلاق…» headed شرایط توبه)
+    if (_stoks & {"داوکینز", "داروین", "تکامل"}) and not (
+            _stoks & _topic_forms_of(query)):
+        return True
+    # شعایر/هلهله material is not دست دادن ruling
+    if "دست دادن" in (query or "") and (
+            _stoks & {"هلهله", "هلهله‌های", "شعایر"}) and not (
+            _stoks & {"مصافحه", "نامحرم"} and "دست دادن" in (s or "")):
+        return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
 
@@ -4248,6 +4266,20 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
         # answer's shape; demanding the rare facet word inside
         # the same sentence false-refused it (v122)
         if _conditions_enumeration(query, s):
+            return True
+        # definitional rescue (v168): «عرش یعنی چه و مراد از
+        # استواء…» — the definition sentence («العرش يعني
+        # بناء… هو الخلق») shares only عرش, never the rare
+        # second facet استواء, so token coverage refused a
+        # cleanly present definition (live v166/v167). A
+        # یعنی/مراد question + topic anchor + definition
+        # word in one readable sentence IS the answer shape.
+        if any(w in (query or "") for w in (
+                "یعنی", "معنای", "معنی", "مراد", "تعریف")) \
+                and shared and (toks & {
+                    "یعنی", "يعني", "مراد", "مقصود", "عبارت",
+                    "دلالت"}) and not _secondary_sentence(
+                        query, s):
             return True
         # catalog ruling («خرگوش‌سانان … مکروه است»): a rare
         # anchor + a ruling word in one sentence IS the direct
@@ -5031,6 +5063,22 @@ def _synonym_expansions(query: str) -> list[str]:
             # the answer carried only other kafaras (v166)
             out = [f"{_pair[0]} {_pair[1]}",
                    f"حکم {_pair[0]} {_pair[1]}"] + out
+    # topic+حرام front (v168): «غیبت حرام» tops the direct
+    # پرسش ۷۵۳ chunk, while «کفاره غیبت» pool carried only
+    # other kafaras — غیبت df is inflated by غیبت امام مهدی
+    # homonym, so the rarest-anchor pair never named it.
+    if "حکم" in (query or ""):
+        _topics_h = [t for t in sorted(
+            set(content_tokens(query)), key=lambda t: _token_df(t))
+            if t not in ("حکم", "چیست", "کردن", "خوردن", "گوشت",
+                         "کفاره", "مرد", "زن", "انسان", "شخص",
+                         "کسی", "دادن", "گرفتن")
+            and 0 < _token_df(t) <= 10000][:2]
+        _front_h = []
+        for _t in _topics_h:
+            _front_h += [f"{_t} حرام", f"{_t} جایز نیست"]
+        if _front_h:
+            out = _front_h + out
     # ruling-catalog phrasings first: «حکم خوردن گوشت خرگوش»
     # base search returns zero خرگوش chunks (the direct entry
     # shares only the anchor), while «خرگوش مکروه» tops it.
@@ -5133,6 +5181,7 @@ def _anchor_tokens(query: str) -> set:
     # بریم df 364) became the rarest topic anchor and steered
     # pair searches + supplement to generic sentences
     # (تفسیر سوره ناس, v123); they are grammar, not topic
+    out -= {"واقعی", "حقیقی", "درست", "کامل"}
     out -= {"بریم", "کنیم", "دهیم", "شویم", "رویم", "آوریم",
             "جوییم", "گیریم", "خواهیم", "توانیم", "باشیم",
             "داریم", "گوییم", "زنیم", "خوریم", "بینیم"}
@@ -14226,7 +14275,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 224  # v167 semantic ranking in extractive selection, composite-piece refinement, definitional expansions, stem forms, poll stability
+_ANSWER_LOGIC_VERSION = 225  # v168 definitional qualifies rescue, topic+حرام expansions, topic-absent floor, homonym secondary
 
 _CACHE_PURGED = [False]
 
@@ -15392,6 +15441,20 @@ def _substance_score(query: str, result: dict,
                 # اجاره برای کار حرام) while evidence binds
                 # the topic to حرام
                 failures.append("head_missing")
+    # topic-absent floor (v168): an answer never naming the
+    # asked topic (غیبت answer carried only other kafaras,
+    # zero غیبت) is not an answer however long it is
+    _topic_anchors = {t for t in _anchors
+                      if t not in ("حکم", "کفاره", "شرایط",
+                                   "شرط", "صحت", "وجوب",
+                                   "سوره", "تفسیر", "خدا",
+                                   "امام", "حضرت", "قرآن",
+                                   "چیست", "کردن")
+                      and 0 < _token_df(t) <= 10000}
+    if _topic_anchors and not (
+            _stem_forms(ans_toks_all) & _topic_anchors) \
+            and not any(t in ans for t in _topic_anchors):
+        failures.append("topic_missing")
     score = claims + 2 * len(covered_q)
     if ev_has_qty and "quantity_missing" not in failures:
         score += 2
@@ -16653,8 +16716,18 @@ def _missing_facet_terms(query: str, fail: list,
         terms = [t for t in ("هشت", "شفع", "وتر")
                  if t not in terms] + terms
     if "kafara_missing" in fail:
-        terms += [t for t in ("اطعام", "مسکین")
-                  if t not in ans_toks]
+        if any(w in (query or "") for w in (
+                "قسم", "سوگند", "یمین", "حلف")):
+            terms += [t for t in ("اطعام", "مسکین")
+                      if t not in ans_toks]
+        else:
+            # غیبت kafara is استغفار/حلالیت, not اطعام ده
+            # مسکین (قسم terms supplemented other kafaras)
+            terms += [t for t in ("استغفار", "حلالیت", "حرام")
+                      if t not in terms]
+            _rare_k = _rarest_anchor(query)
+            if _rare_k and _rare_k not in terms:
+                terms.append(_rare_k)
     if "head_missing" in fail:
         # terms even when present in the body: the direct
         # sentence must move to the head, not merely exist
@@ -16715,6 +16788,16 @@ def _missing_facet_terms(query: str, fail: list,
         _rare_c = _rarest_anchor(query)
         if _rare_c and _rare_c not in terms:
             terms.append(_rare_c)
+    if "topic_missing" in fail:
+        _rare_tm = _rarest_anchor(query)
+        if _rare_tm and _rare_tm not in terms:
+            terms = [_rare_tm, "حرام"] + terms
+        for _t in sorted(_anchor_tokens(query),
+                         key=lambda t: _token_df(t)):
+            if _t not in terms and _t not in (
+                    "حکم", "چیست", "کردن", "کفاره"):
+                terms.append(_t)
+                break
     if "head_missing" in fail and "ظالم" in (query or ""):
         terms = [t for t in ("یاری", "ظالم") if t not in terms] + terms
     if "time_missing" in fail:

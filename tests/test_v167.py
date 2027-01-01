@@ -61,4 +61,23 @@ def test_definitional_expansions_general():
 
 def test_ghibat_kafara_pair_front():
     ex = _synonym_expansions("حکم غیبت کردن چیست و کفاره آن چیست؟")
-    assert ex and "غیبت" in ex[0] and "کفاره" in ex[0]
+    assert ex and any("غیبت" in e for e in ex[:4])
+
+
+def test_v168_definitional_qualifies():
+    from app.answer import _sentence_qualifies
+    q = "عرش خدا یعنی چه و مراد از استواء بر عرش چیست؟"
+    assert _sentence_qualifies(
+        q, "العرش يعني بناء، يعرشون أي يبنون وعرش الله أو بناء الله هو الخلق ككل.")
+
+
+def test_v168_ghibat_expansion_front():
+    ex = _synonym_expansions("حکم غیبت کردن چیست و کفاره آن چیست؟")
+    assert any("غیبت حرام" in e for e in ex[:4]), ex
+
+
+def test_v168_waqf_grammar_secondary():
+    from app.answer import _secondary_sentence
+    assert _secondary_sentence(
+        "حکم وقف چیست و شرایط صحت وقف چه چیزهایی است؟",
+        "فإن كان التسكين وقفا، فالأصل في الوقف السكون والحكم النحوي هو النصب.")
