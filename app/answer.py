@@ -3626,6 +3626,34 @@ _RULING_WORDS = {"جایز", "حرام", "واجب", "مکروه", "مستحب",
                  "اشکالی", "فضیلت", "روا"}
 _ORDINAL_RE = re.compile(
     r"(اول|دوم|سوم|چهارم|پنجم|ششم|هفتم|هشتم|نهم|دهم)\s*[:：]")
+# v216: author-meta («آنچه در تفسیر… بیان داشتم») is pruned
+# clause-level in _prune_secondary, but post-prune re-entry
+# points (collapse restore, final-guard restore, thin/facet
+# supplement) re-split the raw pre-final body and shipped
+# the meta clause as a standalone tail sentence (عصر).
+# One shared predicate for every re-entry point; the raw
+# _secondary_sentence rule stays meta-free (v214: it
+# false-refused عصر, whose meaning clause rides the
+# composite until composition).
+_AUTHOR_META_RE = re.compile(
+    r"(?:بیان داشتم|بیان کردم|گفته بودم|ذکر کردم)")
+
+
+def _drop_author_meta_sentences(text: str) -> str:
+    """Drop standalone author-meta sentences from a final
+    body; a composite still carrying the meaning clause
+    («منظور از انسان…؛ آنچه… بیان داشتم») stands — prune
+    owns clause-level removal there."""
+    pieces = [x.strip() for x in split_sentences(text or "")
+              if x.strip()]
+    if len(pieces) < 2:
+        return text
+    kept = [x for x in pieces
+            if not _AUTHOR_META_RE.search(x)
+            or "منظور از" in x or "مراد از" in x]
+    if not kept or len(kept) == len(pieces):
+        return text
+    return " ".join(kept)
 
 
 def _is_interrogative_sentence(s: str) -> bool:
@@ -3778,6 +3806,59 @@ def _conditions_enumeration(query: str, s: str) -> bool:
     if toks & forms:
         return True
     return any(f in (s or "") for f in forms if len(f) >= 3)
+
+
+_COND_REQ = {"شرط", "شرایط", "شروط", "مقدمات", "مقدمه",
+             "صفات", "باید", "لازم", "صحیح", "باطل", "منعقد",
+             "متوقف", "منوط", "واجب", "ارکان", "مبطلات"}
+_COND_ITEMS = {"نیت", "استطاعت", "طهارت", "قبله", "ستر",
+               "وقت", "وضو", "بلوغ", "عقل", "ایمان", "قصد",
+               "اختیار", "پشیمانی", "ندامت", "عزم", "عدالت",
+               "اجتهاد", "فقاهت", "ایجاب", "قبول", "شاهد",
+               "صیغه", "مالک", "قبض", "ثمن", "مبیع", "غسل",
+               "تیمم", "لباس", "مکان", "عورت", "استقبال"}
+
+
+def _conditions_bound_sentence(query: str, s: str) -> bool:
+    """v216: a sentence that actually states a condition of
+    the asked topic: an enumeration, a facet-carrying
+    sentence, or topic-form bound to requirement vocabulary
+    / a condition item. Historical narrative binding the
+    topic only through a broad synonym («مأمون با بنی‌عباس
+    معامله کرد» for شرایط صحت بیع — no بیع conditions list
+    exists in the library) is not bound, however topical
+    its words; شرایط/صحت are facet-dropped from anchors,
+    so every gate must key on raw query tokens (v205)."""
+    if _conditions_enumeration(query, s):
+        return True
+    if _is_interrogative_sentence(s):
+        return False
+    toks = _stem_forms(set(content_tokens(s or "")))
+    forms = _topic_forms_of(query, drop=_COND_Q_WORDS)
+    matched = {f for f in forms if f in toks
+               or _syn_match(s or "", {f})
+               or (len(f) >= 3 and f in (s or ""))}
+    if not matched:
+        return _facet_carrying(query, s)
+    # broad-synonym-only binding (معامله df734 for بیع) plus
+    # a generic واجب/باید is neighbouring fiqh, not this
+    # topic's conditions («امتناع از معامله با فروشنده واجب
+    # نیست» shipped as شرایط صحت بیع): it needs شرط-family
+    # vocabulary or condition items; a literal/specific
+    # topic form binds with any requirement/item word
+    _literal = {t for t in _anchor_tokens(query)
+                if t not in _COND_Q_WORDS}
+    # generic باید/لازم/واجب alone never binds: «زاد و
+    # راحله باید خریداری شود… راحله را اجاره کند» headed
+    # شرایط صحت اجاره (حج provision, اجاره incidental)
+    _strong = {"شرط", "شرایط", "شروط", "مقدمات", "صفات",
+               "ارکان", "مبطلات", "منعقد", "متوقف", "منوط"}
+    if matched & _literal or any(
+            _token_df(f) <= 300 for f in matched):
+        return bool(toks & _strong) \
+            or bool(toks & _COND_ITEMS)
+    return bool(toks & _strong) \
+        or len(toks & _COND_ITEMS) >= 2
 
 
 # kafara subtypes: a sentence binding کفاره to a different
@@ -4265,12 +4346,13 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
     # قمار، همراهش نباشد» was the whole حکم قمار answer): a
     # lone اگر-clause with no main ruling clause states no
     # ruling; asking the condition itself keeps it
-    if re.match(r"\s*اگر\b", s or "") and len(s or "") < 120 \
-            and not any(x in (s or "") for x in (
+    _sf = re.sub(r"ـ+", "", s or "")  # tatweel: نباشـد
+    if re.match(r"\s*اگر\b", _sf) and len(_sf) < 120 \
+            and not any(x in _sf for x in (
                 "جایز است", "حرام است", "حلال است", "واجب است",
                 "مکروه است", "صحیح است", "باطل است", "شرط است",
                 "لازم", "فسخ")) \
-            and (s or "").rstrip().rstrip("[۱۲۳۴۵۶۷۸۹۰0123456789] .؛").endswith(
+            and _sf.rstrip().rstrip("[۱۲۳۴۵۶۷۸۹۰0123456789] .؛").endswith(
                 "نباشد"):
         return True
     # v213 پرسش listing («-پرسش 28: حجاب‌های نور و ظلمت…»
@@ -5706,10 +5788,31 @@ def _binding_coverage(query: str, s: str,
             re.sub(r"\[[0-9۰-۹٠-٩]+\]", " ", s or ""))))
     covered, cov_w = [], 0.0
     for t, w in bind:
-        if toks & _anchor_forms(t) or t in (s or ""):
+        if _forms_match(s or "", toks, _anchor_forms(t)) \
+                or t in (s or ""):
             covered.append(t)
             cov_w += w
     return (cov_w, sum(w for _, w in bind), covered)
+
+
+def _conditional_topic_only(query: str, s: str) -> bool:
+    """v216: «اگر در آن شرط‌بندی مطرح نباشد جایز است» — the
+    ruling after the negated اگر-clause rules the other
+    activity (بیلیارد), not the asked topic, which appears
+    only as the absent condition. It headed حکم قمار over
+    the clean «شرط‌بندی… جایز نیست» once ZWNJ matching
+    revived the synonym."""
+    if "حکم" not in (query or ""):
+        return False
+    _sf = re.sub(r"ـ+", "", s or "")
+    m = re.match(r"\s*اگر\b(.{0,80}?)(?:نباشد|نباشند|"
+                 r"مطرح نیست|وجود نداشته باشد)\b", _sf)
+    if not m:
+        return False
+    clause = m.group(1)
+    forms = _topic_forms_of(query, drop={"حکم", "چیست"})
+    return _syn_match(clause, forms) or any(
+        f in clause for f in forms if len(f) >= 3)
 
 
 def _incidental_only(query: str, s: str,
@@ -5947,6 +6050,8 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     if re.search(r"شما\s+(?:فرموده|گفته|بیان\s+کرده|نوشته)"
                  r"|فرموده‌?ای\s*[:：(]", s or ""):
         sc -= 40.0
+    if _conditional_topic_only(query, s):
+        sc -= 25.0
     # v210 definition question headed by anecdote/answer-
     # list furniture («سپس عیسی(ع) فرمود: نهال حکمت…»,
     # «پاسخ ۳ – تشویق کردن به تواضع…» for معنای تواضع):
@@ -6000,7 +6105,7 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     rare = _rarest_anchor(query)
     rare_forms = ({rare} | {x for x in _SYNONYMS.get(rare, [])
                             if " " not in x}) if rare else set()
-    has_rare = bool(toks & rare_forms) or (
+    has_rare = _forms_match(s or "", toks, rare_forms) or (
         bool(rare) and rare in (s or ""))
     if has_rare:
         sc += 4.0
@@ -7391,7 +7496,9 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
     if any(w in (query or "") for w in (
             "چیست", "چی هست", "یعنی چه", "یعنی چی",
             "معنای", "معنی", "تعریف")) and not \
-            _WHOIS_RE.search(query or "") and \
+            _WHOIS_RE.search(query or "") and not (
+            _COND_Q_WORDS & set(content_tokens(query or ""))) \
+            and "حکم" not in (query or "") and \
             _anchor_tokens(query) and \
             _anchor_tokens(query) <= shared and \
             len(s or "") >= 40 and (
@@ -7778,7 +7885,20 @@ def _syn_match(s: str, syns) -> bool:
                                    if " " not in x}:
         return True
     ns = _norm(s)
-    return any(" " in syn and _norm(syn) in ns for syn in syns)
+    # v216: ZWNJ compounds (شرط‌بندی/شاه‌میگو/بانک‌ها) never
+    # exist as tokens — normalize folds ZWNJ to space, so
+    # they match like multiword synonyms or not at all;
+    # every ZWNJ synonym was dead (قمار false-refused while
+    # «شرط‌بندی از نظر شرعی جایز نیست» sat in the library)
+    return any((" " in syn or "\u200c" in syn)
+               and _norm(syn) in ns for syn in syns)
+
+
+def _forms_match(s: str, toks: set, forms) -> bool:
+    """Token-set match plus ZWNJ/multiword form match."""
+    return bool(toks & set(forms)) or _syn_match(
+        s or "", {f for f in forms
+                  if " " in f or "\u200c" in f})
 
 
 _PURPOSE_Q_RE = re.compile(
@@ -17855,7 +17975,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 279  # v215: source-vocab synonyms, surah-bonus gate, era/hijab homonym, author-meta clause
+_ANSWER_LOGIC_VERSION = 284  # v216: ZWNJ synonym match, conditions bound/guard, author-meta re-entry
 
 _CACHE_PURGED = [False]
 
@@ -18539,7 +18659,8 @@ def _substance_score(query: str, result: dict,
                     "facet_missing:" + "|".join(_grp))
     # enumeration completeness: a شرایط question whose
     # evidence enumerates the conditions must enumerate
-    if _anchors & {"شرایط", "شرط", "شروط"}:
+    if set(content_tokens(query or "")) & {
+            "شرایط", "شرط", "شروط"}:
         _spec_a = {t for t in _anchors
                    if _token_df(t) <= _specific_df_cap()}
 
@@ -18576,8 +18697,16 @@ def _substance_score(query: str, result: dict,
     # topic exists in the sources; the answer needs at least
     # two such bound sentences (or one enumeration sentence),
     # else rescue/supplement, and it is never cached.
-    if _anchors & {"شرایط", "شرط", "شروط", "ارکان",
-                   "مبطلات"}:
+    if set(content_tokens(query or "")) & {
+            "شرایط", "شرط", "شروط", "ارکان", "مبطلات"}:
+        # v216 zero-bound floor, not evidence-gated: no
+        # sentence stating a condition of the topic means
+        # the conditions question is unanswered (بیع: pool
+        # carries no conditions sentence at all, so the old
+        # ev_bound>=2 gate passed the مأمون narrative)
+        if not any(_conditions_bound_sentence(query, _s)
+                   for _s in _ans_sents):
+            failures.append("conditions_missing")
         _cond_vocab = {"شرط", "شرایط", "شروط", "رکن",
                        "ارکان", "مبطلات", "باطل", "صحیح",
                        "واجب", "نیت"}
@@ -18797,12 +18926,17 @@ def _substance_score(query: str, result: dict,
                 if " " not in x}
             if not any(
                     (set(content_tokens(_s)) & _ruling_words)
-                    and (set(content_tokens(_s)) & _rare_forms)
+                    and not _conditional_topic_only(query, _s)
+                    and _forms_match(
+                        _s, set(content_tokens(_s)),
+                        _rare_forms)
                     for _s in _ans_sents):
                 failures.append("ruling_missing")
         if not any(
                 (set(content_tokens(_s)) & _ruling_words)
-                and (set(content_tokens(_s)) & _topic_forms)
+                and not _conditional_topic_only(query, _s)
+                and _forms_match(
+                    _s, set(content_tokens(_s)), _topic_forms)
                 and not _homonym_only(
                     _q, _s,
                     set(content_tokens(_s)) & _topic_forms)
@@ -19146,6 +19280,12 @@ def _facet_supplement(query: str, result: dict,
         ans = result.get("answer") or ""
         ans_keys = {_sent_key(x) for x in split_sentences(ans)}
         best = None
+        # v216: missing terms match in every source form —
+        # literal-only gates excluded «شرط‌بندی… جایز نیست»
+        # for missing=[قمار, حرام] at five separate gates
+        # while the شطرنج conditional (literal قمار) passed
+        def _missing_forms(t):
+            return {t, "ال" + t} | _anchor_forms(t)
         _pools = [(hits, False), (related, True)]
         try:
             _specs = [(" ".join(sorted(anchors)[:3])
@@ -19180,7 +19320,8 @@ def _facet_supplement(query: str, result: dict,
                 # is not itself an enumeration still scans wide
             for hi, (ch, _sc) in enumerate(pool):
                 if _pool_i == 2 and not any(
-                        _syn_match(ch.text or "", {t, "ال" + t})
+                        _syn_match(ch.text or "",
+                                   _missing_forms(t))
                         for t in missing):
                     continue  # search hit without the facet term in-chunk
                 try:
@@ -19193,7 +19334,8 @@ def _facet_supplement(query: str, result: dict,
                     for _rs in split_sentences(
                             display_clean(ch.text or "")):
                         if _sent_key(_rs) not in _have and any(
-                                _syn_match(_rs, {t, "ال" + t})
+                                _syn_match(_rs,
+                                           _missing_forms(t))
                                 for t in missing):
                             ms.append(_rs.strip())
                 except Exception:
@@ -19202,9 +19344,9 @@ def _facet_supplement(query: str, result: dict,
                 # candidate sentence: building it for every
                 # pool chunk made the supplement scan minutes
                 # long and it never landed live (v128 کوثر)
-                if not any(any(_syn_match(sent, {t, "ال" + t})
-                               for t in missing)
-                           for sent in ms):
+                if not any(any(_syn_match(
+                        sent, _missing_forms(t))
+                        for t in missing) for sent in ms):
                     continue
                 try:
                     mp = merged_passage(
@@ -19217,8 +19359,9 @@ def _facet_supplement(query: str, result: dict,
                     sent = str(sent).strip()
                     if not sent or _sent_key(sent) in ans_keys:
                         continue
-                    if not any(_syn_match(sent, {t, "ال" + t})
-                               for t in missing):
+                    if not any(_syn_match(
+                            sent, _missing_forms(t))
+                            for t in missing):
                         continue
                     _prim_sup = _primary_topic_anchor(query)
                     if _prim_sup and _prim_sup in missing \
@@ -19245,7 +19388,8 @@ def _facet_supplement(query: str, result: dict,
                             # not supplement قسم (live v147)
                     if re.search(
                             r"سلام علیکم|ای قائم آل محمد|"
-                            r"از خداوند می‌خواهم که شما|خداوند توفیقت دهد|"
+                            r"از خداوند می‌خواهم که شما|"
+                            r"خداوند توفیقت(ان)? دهد|"
                             r"بیان داشتم|بیان کردم|گفته بودم",
                             sent) or (
                             any(g in sent for g in (
@@ -19253,13 +19397,7 @@ def _facet_supplement(query: str, result: dict,
                             and not any(
                                 g in (query or "") for g in (
                                     "شطرنج", "بیلیارد",
-                                    "پلی استیشن"))
-                            and not any(
-                                f in sent for f in
-                                _anchor_forms(
-                                    _primary_topic_anchor(
-                                        query) or "")
-                                if len(f) >= 4)):
+                                    "پلی استیشن"))):
                         continue  # v215 asker greeting
                         # composite poisoned قمار supplement
                         # (rank 67, sole candidate tried)
@@ -19328,7 +19466,7 @@ def _facet_supplement(query: str, result: dict,
                         1 for t in missing
                         if _syn_match(
                             _clean_answer_text(sent),
-                            {t, "ال" + t}))
+                            _missing_forms(t)))
                     if not _covered:
                         continue
                     _st = set(content_tokens(sent))
@@ -20459,16 +20597,20 @@ def _prune_secondary(query: str, ans: str) -> str:
         # narrative (حماد تشهد/انگشتان, علامات مؤمن) however
         # often they name نماز. Facet/enumeration/ordinal
         # continuations stay; never below one piece.
-        if "شرایط" in (query or "") and kept and max(
-                _direct_head_score(query, p) for p in kept) >= 15:
+        if "شرایط" in (query or "") and kept:
             _cond_vocab = {"شرط", "شرایط", "شروط", "صحت",
                            "وجوب", "ارکان", "مقدمات", "طهارت",
                            "قبله", "ستر", "نیت", "وقت", "وضو",
                            "لباس", "مکان", "عورت", "غسل",
                            "تیمم", "اذان", "اقامه", "سجده"}
-            _kept_c = [kept[0]] + [
-                p for p in kept[1:]
+            # v216: the max>=15 precondition let a conditions
+            # answer with NO strong head keep every narrative
+            # piece (بیع max direct ~3, مأمون body shipped);
+            # the head is not exempt either (آدم/تجارت head)
+            _kept_c = [
+                p for p in kept
                 if set(content_tokens(p)) & _cond_vocab
+                or _conditions_bound_sentence(query, p)
                 or _facet_carrying(query, p)
                 or _conditions_enumeration(query, p)
                 or re.match(
@@ -20992,7 +21134,8 @@ def _thin_supplement(query: str, result: dict, final: str,
                 _bind_c = [t for t, w in
                            _binding_anchors(query) if w >= 1.0]
                 if _bind_c and not any(
-                        _stem_forms(toks) & _anchor_forms(t)
+                        _forms_match(s, _stem_forms(toks),
+                                     _anchor_forms(t))
                         or t in s for t in _bind_c) \
                         and not _remedy \
                         and not _tafsir_bound \
@@ -21003,7 +21146,8 @@ def _thin_supplement(query: str, result: dict, final: str,
                             and any(t in (ch.title or "")
                                     for t in _bind_c)):
                     continue
-                if not (_stem_forms(toks) & _prim_forms) \
+                if not _forms_match(s, _stem_forms(toks),
+                                    _prim_forms) \
                         and prim not in s \
                         and not (prim == "مصافحه"
                                  and "دست دادن" in s) \
@@ -21776,6 +21920,7 @@ def _final_topic_guard(query: str, pre_final: str,
                         if x.strip() and all(
                             any(_f in x for _f in _forms)
                             for _t, _forms in _rare_missing)
+                        and not _AUTHOR_META_RE.search(x)
                         and not _secondary_sentence(query, x)]
             if _cands_r:
                 _cands_r.sort(key=lambda x:
@@ -21804,12 +21949,29 @@ def _final_topic_guard(query: str, pre_final: str,
                                if " " not in x}
                 if _t.endswith("ی") and len(_t) >= 4:
                     _forms_all.add(_t[:-1])
-            if not any(_f in (final or "")
-                       for _f in _forms_all):
+            # v216 tafsir meaning clause stands without
+            # naming تفسیر/سوره/عصر once the author-meta
+            # carrier is dropped (عصر منظور از انسان)
+            _interp_bound = _interpretation_intent(query) \
+                and any(
+                    ("منظور از" in _x or "مراد از" in _x
+                     or "مقصود از" in _x or "یعنی" in _x)
+                    and (set(content_tokens(_x)) & {
+                        "انسان", "فاطمه", "خسران", "خسر",
+                        "نهر", "خیر", "زیان", "یتیم", "مسکین",
+                        "هلاکت", "ابابیل", "پناه", "شر",
+                        "حسادت", "وسواس", "جن", "فتح",
+                        "پیروزی", "زلزله", "قبر", "تکاثر",
+                        "ثروت", "محافظت", "حفظ", "معوذتین",
+                        "اعوذ", "صمد", "احد"})
+                    for _x in split_sentences(final or ""))
+            if not _interp_bound and not any(
+                    _f in (final or "") for _f in _forms_all):
                 _cands_a = [x.strip() for x in
                             split_sentences(pre_final or "")
                             if x.strip() and any(
                                 _f in x for _f in _forms_all)
+                            and not _AUTHOR_META_RE.search(x)
                             and not _secondary_sentence(
                                 query, x)]
                 if _cands_a:
@@ -21855,6 +22017,20 @@ def _final_topic_guard(query: str, pre_final: str,
                 or ("معوذتین" in _x and _sn_g in _x
                     and set(content_tokens(_x)) & _meaning)
                 for _x in split_sentences(final or ""))
+            # v216: the منظور/مراد clause itself is the
+            # tafsir once the author-meta carrier is dropped
+            # (عصر: «منظور از انسان، جنس انسان می‌باشد» +
+            # فاطمه/خسران body, surah name only in the meta)
+            if not _bound:
+                _bound = any(
+                    ("منظور از" in _x or "مراد از" in _x
+                     or "مقصود از" in _x)
+                    and (set(content_tokens(_x)) & {
+                        "انسان", "فاطمه", "خسران", "خسر",
+                        "نهر", "خیر", "زیان", "یتیم", "مسکین",
+                        "هلاکت", "ابابیل", "پناه", "شر",
+                        "حسادت", "وسواس", "جن"})
+                    for _x in split_sentences(final or ""))
             _facet_g = {t for grp in _FACET_TERMS.get(_sn_g, [])
                         for t in grp}
             # meaning vocabulary alone can carry the tafsir
@@ -21865,6 +22041,17 @@ def _final_topic_guard(query: str, pre_final: str,
                     _facet_g & set(content_tokens(final or ""))) \
                     and len(_meaning & set(
                         content_tokens(final or ""))) < 2:
+                return NOT_FOUND
+        # v216 general conditions junk guard (was نماز-only):
+        # a شرایط/شروط/ارکان/مبطلات answer with no sentence
+        # stating a condition of the topic is neighbouring
+        # narrative, not a conditions answer (بیع مأمون);
+        # the junk-guard supplement rescue then gets one
+        # chance at a genuine bound sentence, guard re-checks
+        if set(content_tokens(query or "")) & {
+                "شرایط", "شرط", "شروط", "ارکان", "مبطلات"}:
+            if not any(_conditions_bound_sentence(query, _x)
+                       for _x in split_sentences(final or "")):
                 return NOT_FOUND
         # prayer-conditions junk guard: شرایط صحت نماز answer
         # with <2 conditions vocabulary items is neighbouring
@@ -21930,6 +22117,7 @@ def _final_topic_guard(query: str, pre_final: str,
             return final  # citable principle head (اجاره)
         _cands = [x.strip() for x in split_sentences(pre_final)
                   if x.strip() and any(t in x for t in forms)
+                  and not _AUTHOR_META_RE.search(x)
                   and not _secondary_sentence(query, x)]
         if _cands:
             _cands.sort(key=lambda x: -_direct_head_score(
@@ -21972,7 +22160,8 @@ def _pool_has_direct_ruling(query: str, result: dict) -> bool:
                     if not re.search(
                         r"(?:ابن|بن)\s*$",
                         sent[max(0, m.start() - 6):m.start()])]
-                if _occ and (
+                if (_occ or _syn_match(
+                        sent, _anchor_forms(prim))) and (
                         set(content_tokens(sent)) & set(_rw)):
                     return True
         return False
@@ -22650,8 +22839,9 @@ def answer_question(query: str, mode: str = "fast",
                                  "قصد", "اختیار", "توانایی"}
                 _dropped = [x.strip() for x in
                             split_sentences(_pre_final)
-                            if x.strip() and _sent_key(x)
-                            not in _have
+                            if x.strip()
+                            and not _AUTHOR_META_RE.search(x)
+                            and _sent_key(x) not in _have
                             and not _generic_only(query, x)
                             and not _secondary_sentence(query, x)
                             and not _near_dup_of(
@@ -22672,6 +22862,9 @@ def answer_question(query: str, mode: str = "fast",
                 for _x in _dropped:
                     if len(_final) >= 700:
                         break
+                    _x = re.sub(
+                        r"^\s*بر اساس منابع\s*[:：]\s*",
+                        "", _x)
                     _final = (_final.rstrip() + " " + _x).strip()
             # substance floor (v177): a thin honest body
             # (شرایط نماز enumeration alone, غیبت definition
@@ -22717,6 +22910,7 @@ def answer_question(query: str, mode: str = "fast",
                     query, result, _final, head_only=True)
                 if _head_supp is not None:
                     _final, result["hits"] = _head_supp
+            _final = _drop_author_meta_sentences(_final)
             _final = _final_topic_guard(
                 query, _pre_final, _final)
             if _final == NOT_FOUND and len(_pre_final) >= 300:
