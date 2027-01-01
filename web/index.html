@@ -570,14 +570,15 @@ async function ask(){
     if(!r.ok)throw new Error(j.detail||'خطا پیش آمد.');
     let pollFails=0;
     while(true){
-      /* long-poll: server holds up to 12s, so far fewer edge
-         requests than polling every 2.5s (v122) */
-      await new Promise(res=>setTimeout(res,pollFails?2500+Math.min(pollFails,6)*1000:300));
+      /* long-poll: server holds up to 8s (v167: 12s zero-byte
+         holds died in edge waves; backoff capped ~3.2s so a
+         transfer failure recovers fast, not +8.5s per fail) */
+      await new Promise(res=>setTimeout(res,pollFails?Math.min(400*Math.pow(2,Math.min(pollFails,3)),3200)+Math.random()*300:300));
       let jj;
       try{
         const ctl=new AbortController();
-        const to=setTimeout(()=>ctl.abort(),20000);
-        const jr=await fetch('/api/job/'+j.job_id+'?wait=12',{signal:ctl.signal});
+        const to=setTimeout(()=>ctl.abort(),15000);
+        const jr=await fetch('/api/job/'+j.job_id+'?wait=8',{signal:ctl.signal});
         clearTimeout(to);
         jj=await jr.json();pollFails=0;
       }catch(e){

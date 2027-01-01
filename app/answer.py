@@ -988,6 +988,27 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                 extra += 1
         return ov + extra
 
+    # semantic ranking (v167): overlap counted words equally,
+    # so two generic shared words (حکم+نماز) beat the direct
+    # sentence sharing one rare topic word at high cosine.
+    # Score = idf-weighted overlap + 4*cosine, per-chunk and
+    # global; gates/coverage appends unchanged.
+    import math as _math
+    _idf_q = {}
+    for _t in q:
+        _df = _token_df(_t)
+        _idf_q[_t] = max(0.2, min(2.5, _math.log(
+            20000.0 / max(_df, 20)) / 2.0)) if _df else 1.0
+
+    def _ov_idf(s: str) -> float:
+        _dt = _stem_forms(_dtoks(s))
+        _v = sum(_idf_q.get(t, 0.5) for t in q if t in _dt)
+        for t in q:
+            if t not in _dt and _syn_of.get(t) and _syn_match(
+                    s, _syn_of[t]):
+                _v += 0.6 * _idf_q.get(t, 0.5)
+        return _v
+
     _PREP_END_S = {"و", "که", "در", "به", "از", "با", "را", "برای", "تا", "یا", "هم", "نیز", "بر",
                    "بلکه", "چون", "زیرا", "لذا", "اما", "اگر", "ولی", "پس",
                    "في", "من", "إلى", "على", "ما", "لا", "لم", "لن", "أن", "إن", "لأن", "لكن", "بل", "ثم", "حتى"}
@@ -1201,7 +1222,7 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                    else 0.0)
                 for s in sents]
             order = sorted(range(len(sents)),
-                           key=lambda j: -(_ovs[j] * 2 + sims[j]
+                           key=lambda j: -(_ov_idf(sents[j]) + 4.0 * sims[j]
                                            + _spec[j]
                                            + _extra_b[j]))
             picked_here = 0
@@ -1251,7 +1272,7 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                         or (ov >= 1 and _topic_j and _cond_j) \
                         or (ov >= 1 and _spec_j)
                 if ok:
-                    picked.append((sents[j], i, ov * 2 + sims[j],
+                    picked.append((sents[j], i, _ov_idf(sents[j]) + 4.0 * float(sims[j]),
                                    ov, float(sims[j])))
                     picked_here += 1
                     _chunk_covered |= _jtoks
@@ -1278,7 +1299,7 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                     _bj = max(_cands)[1]
                     picked.append(
                         (sents[_bj], i,
-                         _ovs[_bj] * 2 + float(sims[_bj]),
+                         _ov_idf(sents[_bj]) + 4.0 * float(sims[_bj]),
                          _ovs[_bj], float(sims[_bj])))
             _num_syn_ok = any(
                 _syn_match(p[0], _syn_all)
@@ -1336,7 +1357,7 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
             _ranked = sorted(
                 ((s, ov, float(sim))
                  for (s, ov), sim in zip(_cand, _sims2)),
-                key=lambda p: -(p[1] * 2 + p[2] + (
+                key=lambda p: -(_ov_idf(p[0]) + 4.0 * p[2] + (
                     1.5 if any(_token_df(t) <= 1000
                                for t in (q & _dtoks(p[0])))
                     else 0.0) + (
@@ -1373,7 +1394,7 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                         or (ov >= 1 and any(
                             _token_df(t) <= 1000
                             for t in (q & _dtoks(s)))):
-                    picked.append((s, i, ov * 2 + _sim, ov, _sim))
+                    picked.append((s, i, _ov_idf(s) + 4.0 * _sim, ov, _sim))
                     _picked_here += 1
                     _chunk_covered |= _stoks_c
             _syn_all = {syn for t in q
@@ -1400,7 +1421,7 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                 if _cands:
                     _best = max(_cands, key=lambda p: p[0])
                     picked.append((_best[1], i,
-                                   _best[2] * 2 + _best[3],
+                                   _ov_idf(_best[1]) + 4.0 * _best[3],
                                    _best[2], _best[3]))
             for _syn in sorted(_syn_all):
                 if any(_syn_match(p[0], {_syn})
@@ -1413,7 +1434,7 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                 if _cands2:
                     _best2 = max(_cands2, key=lambda p: p[0])
                     picked.append((_best2[1], i,
-                                   _best2[2] * 2 + _best2[0],
+                                   _ov_idf(_best2[1]) + 4.0 * _best2[0],
                                    _best2[2], _best2[0]))
     if not picked:
         return NOT_FOUND, []
@@ -3342,6 +3363,30 @@ def _topic_forms_of(query: str, drop: set | None = None) -> set:
     return forms
 
 
+_STEM_SUFFIXES = ("هایی", "های", "ها", "گان", "است", "ست", "هستند",
+                  "بود", "شد", "اش", "ام", "ات", "مان", "تان",
+                  "شان", "را", "ان", "ی", "ش")
+
+
+def _stem_forms(toks: set) -> set:
+    """Morphology forms of sentence tokens (v167): the direct
+    ruling sentence carries the topic fused to a copula or
+    pronoun («این زیادی رباست», «غیبتش حرام», «شرایطش») and
+    exact-token anchor matching scored it as topic-absent,
+    so a neighbouring sentence sharing the bare topic word
+    headed ربا/غیبت answers live (v166)."""
+    out = set(toks)
+    for t in toks:
+        for suf in _STEM_SUFFIXES:
+            if t.endswith(suf) and len(t) - len(suf) >= 3:
+                out.add(t[:-len(suf)])
+                if suf == "گان":
+                    out.add(t[:-len(suf)] + "ه")
+    out |= {t[2:] for t in toks if t.startswith("ال")
+            and len(t) > 4}
+    return out
+
+
 def _conditions_enumeration(query: str, s: str) -> bool:
     """An enumerating fiqh passage («حجةالاسلام با وجود پنج
     شرط واجب می‌شود: اول: بلوغ…») IS the answer to a
@@ -3376,7 +3421,8 @@ def _conditions_enumeration(query: str, s: str) -> bool:
     # not the asked topic's conditions, however many topic
     # words its items mention (v122 حج head)
     _neighbour = {"نیابت", "نذر", "قربانی", "طلاق", "ذبح",
-                  "زکات", "خمس", "اعتکاف", "احرام", "عمره"}
+                  "زکات", "خمس", "اعتکاف", "احرام", "عمره",
+                  "سفر", "مسافر", "عید", "جمعه", "جماعت"}
     if (toks & _neighbour) - set(content_tokens(query or "")):
         # only when the neighbour is the enumeration's subject
         # (early in the sentence), not a passing mention
@@ -3483,7 +3529,7 @@ def _secondary_sentence(query: str, s: str) -> bool:
     # شبکه nor the topic and survived in کوثر body (v123)
     _news = {"شارون", "نخست‌وزیر", "نخستوزیر", "ماهواره",
              "تلویزیون", "شبکه", "کورانی"}
-    _stoks = set(content_tokens(s or ""))
+    _stoks = _stem_forms(set(content_tokens(s or "")))
     _sn2 = (s or "").replace("ك", "ک").replace("ي", "ی")
     if not (_news & set(content_tokens(query or ""))) and (
             _news & _stoks or "شارون" in _sn2
@@ -3657,6 +3703,14 @@ def _secondary_sentence(query: str, s: str) -> bool:
             s or "")) - {_sm_s.group(1)}
         if _other_surahs and _sm_s.group(1) not in (s or ""):
             return True
+        # recitation-fiqh pairing («سوره ضحی و لم نشرح یک
+        # سوره است همچنین سوره فیل و لا یلاف در قرائت نماز»):
+        # the asked surah is named only as a pairing partner,
+        # no tafsir meaning is stated (فیل head, live v166)
+        if _other_surahs and (_stoks & {"قرائت", "رکعت"}) and not (
+                _stoks & {"یعنی", "مراد", "هلاکت", "ابابیل",
+                          "نهر", "فاطمه", "خیر", "عطا"}):
+            return True
     # other named prayer («نماز شب، هشت رکعت» headed نماز
     # جعفر طیار, fresh v162)
     _prayers = {"شب", "جمعه", "جعفر", "میت", "آیات", "غفیله",
@@ -3665,11 +3719,12 @@ def _secondary_sentence(query: str, s: str) -> bool:
     # only a NAMED prayer counts: «شرایط صحت نماز چیست» made
     # چیست the asked prayer and every نماز sentence secondary
     # (v166 local: good conditions sentence pruned to NOT_FOUND)
-    _pm_s = [w for w in re.findall(
-        r"نماز\s+([\u0600-\u06FF]+)", s or "") if w in _prayers]
-    _pm_q = {w for w in re.findall(
-        r"نماز\s+([\u0600-\u06FF]+)", query or "")
-        if w in _prayers}
+    _pm_s = [w.strip("،,.:؛؟") for w in re.findall(
+        r"نماز\s+([^\s،,.:؛؟]+)", s or "")]
+    _pm_s = [w for w in _pm_s if w in _prayers]
+    _pm_q = {w.strip("،,.:؛؟") for w in re.findall(
+        r"نماز\s+([^\s،,.:؛؟]+)", query or "")}
+    _pm_q = {w for w in _pm_q if w in _prayers}
     if _pm_q and _pm_s and not (set(_pm_s) & _pm_q) and not (
             _stoks & _pm_q):
         return True
@@ -3744,6 +3799,16 @@ def _secondary_sentence(query: str, s: str) -> bool:
     if _cond_m and _cond_m.group(1) not in _qtoks_s \
             and "شرایط" in (query or ""):
         return True
+    # other topic's conditions without صحت/وجوب («شرایط سفر
+    # شش شرط دارد» / «شرایط نماز جمعه» headed شرایط صحت
+    # نماز, live v166): شرایط + a named other fiqh topic
+    _cond_other = re.search(
+        r"شرایط\s+(?:نماز\s+)?(سفر|جمعه|عید|جماعت|مسافر|ذبح|"
+        r"زکات|خمس|اعتکاف|طلاق|نیابت|قربانی|احرام|عمره|روزه|حج)\b",
+        s or "")
+    if _cond_other and _cond_other.group(1) not in _qtoks_s \
+            and "شرایط" in (query or ""):
+        return True
     # surah-tafsir answer filled with recitation fiqh
     # («سوره فیل و لایلاف قریش… منهاج الصالحین مساله 605»
     # headed فیل, fresh2 v164)
@@ -3803,10 +3868,8 @@ def _direct_head_score(query: str, s: str) -> float:
 
 
 def _direct_head_score_raw(query: str, s: str) -> float:
-    toks = set(content_tokens(
-        re.sub(r"\[[0-9۰-۹٠-٩]+\]", " ", s or "")))
-    toks |= {t[2:] for t in toks if t.startswith("ال")
-             and len(t) > 4}
+    toks = _stem_forms(set(content_tokens(
+        re.sub(r"\[[0-9۰-۹٠-٩]+\]", " ", s or ""))))
     if not toks:
         return -10.0
     sc = 0.0
@@ -3955,7 +4018,8 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # rulings, fragment conditions heads and names-list
     # answers whose head names nobody are not direct heads
     _s = s or ""
-    if ("یادآور" in _s or "همانند تصمیم" in _s or "عبدالمطلب" in _s) and "عبدالمطلب" not in q:
+    if (re.search(r"یادآور\s+(ماجرا|تصمیم|خاطره|داستان)", _s)
+            or "همانند تصمیم" in _s or "عبدالمطلب" in _s) and "عبدالمطلب" not in q:
         sc -= 10.0
     if len(re.findall(r"[A-Za-z]{3,}", _s)) >= 2:
         sc -= 16.0  # Istiompax indica … catalog line (ماهی)
@@ -4778,6 +4842,27 @@ def _facet_carrying(query: str, s: str) -> bool:
 
 def _synonym_expansions(query: str) -> list[str]:
     out = []
+    # definitional questions (v167): «X یعنی چه / معنای X /
+    # مراد از X» false-refused (عرش/همزه live v166) although
+    # the definition sits in the library in یعنی/مراد wording;
+    # the definition phrasings themselves are the recall path
+    # for every defined term, not only عرش.
+    if any(w in (query or "") for w in (
+            "یعنی چه", "یعنی چی", "معنای", "معنی", "مراد از",
+            "تعریف")) and not (
+            "سوره" in (query or "") and "تفسیر" in (query or "")
+            ) and not (set(content_tokens(query)) & {
+                "شرایط", "شرط", "وجوب", "صحت"}):
+        _def_toks = [t for t in sorted(
+            set(content_tokens(query)), key=lambda t: _token_df(t))
+            if t not in _QUESTION_WORDS
+            and t not in ("یعنی", "معنای", "معنی", "مراد", "تعریف",
+                          "سوره", "تفسیر", "خدا", "قرآن", "حضرت",
+                          "امام", "چه", "چی", "است", "دارد")
+            and 0 < _token_df(t) <= _specific_df_cap()][:1]
+        for _dt in _def_toks:
+            out += [f"{_dt} یعنی", f"مراد از {_dt}",
+                    f"{_dt} عبارت است از", f"معنى {_dt}"]
     if "عرش" in (query or ""):
         out += ["الرحمن على العرش استوى",
                 "العرش يعني بناء عرش الله هو الخلق",
@@ -4922,6 +5007,10 @@ def _synonym_expansions(query: str) -> list[str]:
             out.insert(0, f"{_sn} {_pair2[0]}")
         for _syn in _SYNONYMS.get(_sn, []):
             out.append(f"تفسیر {_syn}")
+        if _sn in ("همزه", "الهمزه", "الهمزة"):
+            out = ["ويل لكل همزة لمزة الذي جمع مالا وعدده",
+                   "همزه لمزه عیب‌جو طعنه‌زن حطمه",
+                   "تفسير سورة الهمزة يعني"] + out
     if ("کفاره" in (query or "") or "كفارة" in (query or "")) and any(
             w in (query or "") for w in ("قسم", "سوگند", "یمین", "حلف")):
         out = ["کفاره قسم", "کفاره شکستن قسم اطعام ده مسکین",
@@ -4938,8 +5027,10 @@ def _synonym_expansions(query: str) -> list[str]:
             set(content_tokens(query)), key=lambda t: _token_df(t))
             if t not in ("حکم", "چیست") and _token_df(t) > 0][:2]
         if len(_pair) == 2:
-            out.append(f"{_pair[0]} {_pair[1]}")
-            out.append(f"حکم {_pair[0]} {_pair[1]}")
+            # front, not cap-end: «غیبت کفاره» never ran and
+            # the answer carried only other kafaras (v166)
+            out = [f"{_pair[0]} {_pair[1]}",
+                   f"حکم {_pair[0]} {_pair[1]}"] + out
     # ruling-catalog phrasings first: «حکم خوردن گوشت خرگوش»
     # base search returns zero خرگوش chunks (the direct entry
     # shares only the anchor), while «خرگوش مکروه» tops it.
@@ -14135,7 +14226,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 223  # v166 semantic body/head veto + عرش facet forms
+_ANSWER_LOGIC_VERSION = 224  # v167 semantic ranking in extractive selection, composite-piece refinement, definitional expansions, stem forms, poll stability
 
 _CACHE_PURGED = [False]
 
@@ -16190,6 +16281,44 @@ def _prune_secondary(query: str, ans: str) -> str:
                   if p.strip()]
         if len(pieces) < 2:
             return ans
+        # composite-piece refinement (v167): one displayed
+        # piece often splices a neighbouring clause to the
+        # direct clause with ؛ («سوم: سوره ضحی… یک سوره است؛
+        # هلاکت سپاه حبشه…» headed فیل; other-kafara clause
+        # glued to the asked ruling). When clauses disagree
+        # sharply in directness, keep only the direct ones;
+        # the citation rides with the kept clause.
+        _refined = []
+        for _p in pieces:
+            _clauses = [c.strip() for c in re.split(
+                r"[؛;]", _p) if c.strip()]
+            if len(_clauses) < 2:
+                _refined.append(_p)
+                continue
+            _scores = [_direct_head_score(query, c)
+                       for c in _clauses]
+            if max(_scores) >= 8 and min(_scores) \
+                    <= max(_scores) - 8:
+                _cite = re.findall(
+                    r"\[[0-9۰-۹٠-٩]+\]", _p)
+                _keep_c = [c for c, sc in zip(_clauses, _scores)
+                           if sc > max(_scores) - 8
+                           or _facet_carrying(query, c)
+                           or (re.match(
+                               r"\s*(اول|دوم|سوم|چهارم|پنجم|"
+                               r"ششم|هفتم|هشتم|نهم|دهم)\s*[:：]",
+                               c) and ("شرایط" in query
+                                       or "شرط" in c
+                                       or "رکن" in c))]
+                if _keep_c:
+                    _joined = "؛ ".join(_keep_c)
+                    if _cite and _cite[-1] not in _joined:
+                        _joined = _joined.rstrip(
+                            ".") + " " + _cite[-1] + "."
+                    _refined.append(_joined)
+                    continue
+            _refined.append(_p)
+        pieces = _refined
         kept = [p for p in pieces
                 if not _secondary_sentence(query, p)
                 or (_facet_carrying(query, p)
@@ -16209,7 +16338,7 @@ def _prune_secondary(query: str, ans: str) -> str:
                 _rare_b2 = _rarest_anchor(query)
                 _kept_b = []
                 for _p_b, _sim_b in zip(kept, _sims_b):
-                    if (_sim_b < 0.30 and _sim_b < _best_b - 0.15
+                    if (_sim_b < 0.34 and _sim_b < _best_b - 0.18
                             and not _facet_carrying(query, _p_b)
                             and not re.match(
                                 r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
@@ -16319,7 +16448,7 @@ def _head_direct_first(query: str, ans: str) -> str:
             _prefix = "بر اساس منابع: "
         pieces = [p.strip() for p in split_sentences(body)
                   if p.strip()]
-        if len(pieces) < 3:
+        if len(pieces) < 2:
             return ans
         anchors = {t for t in _anchor_tokens(query)
                    if 20 <= _token_df(t) <= _specific_df_cap()}
@@ -16337,8 +16466,8 @@ def _head_direct_first(query: str, ans: str) -> str:
         _q = query or ""
         _surah_m = re.search(r"سوره\s+([\u0600-\u06FF]+)", _q)
         def _score(p):
-            toks = set(content_tokens(
-                re.sub(r"\[[0-9۰-۹٠-٩]+\]", "", p)))
+            toks = _stem_forms(set(content_tokens(
+                re.sub(r"\[[0-9۰-۹٠-٩]+\]", "", p))))
             sc = (len(toks & anchors) * 2
                     + len(toks & forms)
                     + (1 if toks & {"جایز", "حرام", "واجب",
@@ -16445,7 +16574,7 @@ def _head_direct_first(query: str, ans: str) -> str:
             # head semantically close to the question («خانه‌اش
             # را به آن‌ها اجاره داد») outranked the principle
             # sentence already in the body (اجاره, live v160)
-            return _score(pieces[i]) + 3.0 * _sims.get(i, 0.0)
+            return _score(pieces[i]) + 4.5 * _sims.get(i, 0.0)
         best = max(cand, key=_score2)
         # keep the head only when it is itself direct: anchor
         # overlap alone let neighbouring rulings open answers
@@ -16453,9 +16582,9 @@ def _head_direct_first(query: str, ans: str) -> str:
         # from the question yields to a clearly closer direct
         # piece even when rule scores tie (neighbouring-topic
         # heads share the question's words by construction)
-        _sem_veto = (_sims.get(0, 0.0) < 0.32
+        _sem_veto = (_sims.get(0, 0.0) < 0.40
                      and _sims.get(best, 0.0)
-                     > _sims.get(0, 0.0) + 0.15
+                     > _sims.get(0, 0.0) + 0.12
                      and _score(pieces[best]) >= 0)
         if not _sem_veto and not _broken(pieces[0]) \
                 and _score(pieces[0]) >= 2 \

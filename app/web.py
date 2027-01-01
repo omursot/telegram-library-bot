@@ -55,6 +55,11 @@ _executor = ThreadPoolExecutor(max_workers=1)
 # 2.5s multiplied edge requests (hundreds of disconnects and
 # wall-clock gaps up to 160s over answer time, live v142).
 _JOB_REGISTRY: dict[str, tuple[float, bytes, bytes | None]] = {}
+# v167 poll stability: boot identity proves restart waves in
+# live measurement (201 disconnects, v166: waves, one job
+# wall 415s vs answer 28s — transport/backoff, not compute)
+_BOOT_ID = uuid.uuid4().hex[:12]
+_BOOT_AT = time.time()
 
 def _registry_put(job_id: str, payload: dict):
     try:
@@ -64,8 +69,18 @@ def _registry_put(job_id: str, payload: dict):
             import gzip as _gz
             gz = _gz.compress(raw, compresslevel=6)
         if len(_JOB_REGISTRY) > 200:
-            for k in list(_JOB_REGISTRY)[:100]:
+            # evict oldest finished only: dropping a queued/
+            # running entry sends its poller to the DB fallback
+            # and a 0.3s re-poll hammer (v167)
+            _evicted = 0
+            for k in list(_JOB_REGISTRY):
+                if _evicted >= 100:
+                    break
+                _raw_k = _JOB_REGISTRY[k][1][:80]
+                if b'"running"' in _raw_k or b'"queued"' in _raw_k:
+                    continue
                 _JOB_REGISTRY.pop(k, None)
+                _evicted += 1
         _JOB_REGISTRY[job_id] = (time.time(), raw, gz)
     except Exception:
         pass
@@ -292,6 +307,8 @@ def _startup():
     # restart delays an answer instead of losing it.
     for _jid, _q, _m in requeue_unfinished_jobs():
         print(f"requeue job {_jid[:8]} after restart", flush=True)
+        _registry_put(_jid, {"status": "queued", "mode": _m,
+                             "queued": time.time()})
         _executor.submit(_run_job, _jid, _q, _m)
 
 @app.get("/")
@@ -342,7 +359,9 @@ def assetlinks():
 def health():
     # diagnostics for live measurement (no secrets): logic
     # versions, phrase asset state, anon memory vs 512MB cap
-    out = {"ok": True}
+    out = {"ok": True, "boot_id": _BOOT_ID,
+           "uptime_s": round(time.time() - _BOOT_AT),
+           "registry": len(_JOB_REGISTRY)}
     try:
         from . import answer as _A
         from . import retrieval as _R
@@ -633,6 +652,11 @@ def ask(payload: AskIn, request: Request, x_access_code: str = Header(default=""
         _registry_put(job_id, {"status": "done", "mode": mode,
                                **_cached})
         return {"job_id": job_id, "mode": mode, "cached": True}
+    # queued jobs live in the registry too (v167): a poller
+    # whose job is still queued used to miss the registry,
+    # break the long-poll instantly and re-poll every 0.3s
+    _registry_put(job_id, {"status": "queued", "mode": mode,
+                           "queued": time.time()})
     _executor.submit(_run_job, job_id, question, mode)
     return {"job_id": job_id, "mode": mode}
 
@@ -655,6 +679,25 @@ async def job(job_id: str, request: Request, wait: float = 0.0):
                 break
             await _aio.sleep(0.25)
     ent = _JOB_REGISTRY.get(job_id)
+    if ent is not None and b'"running"' in ent[1][:80]:
+        # stale-running reaper on the registry-hit path too
+        # (v167): a wedged job returned "running" forever,
+        # blocking the single worker and joining new asks
+        try:
+            _started = _json.loads(ent[1]).get("started") or 0
+            _mode_r = _json.loads(ent[1]).get("mode", "fast")
+        except Exception:
+            _started, _mode_r = 0, "fast"
+        if _started and time.time() - _started > \
+                _job_deadline_s(_mode_r) + 180:
+            _err = {"status": "error",
+                    "error": "پاسخ این سؤال بیش از حد طول کشید؛ دوباره بپرس."}
+            try:
+                job_finish(job_id, error=_err["error"])
+            except Exception:
+                pass
+            _registry_put(job_id, _err)
+            ent = _JOB_REGISTRY.get(job_id)
     if ent is not None:
         _accepts_gz = "gzip" in request.headers.get(
             "accept-encoding", "")
