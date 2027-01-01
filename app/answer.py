@@ -3705,8 +3705,12 @@ def _other_kafara_sentence(query: str, s: str) -> bool:
         if _topic0 and not (_topic0 & toks) \
                 and not any(t in (s or "") for t in _topic0) \
                 and any(x in (s or "") for x in ("کفار", "كفار")) \
-                and not (toks & {"استغفار", "حلالیت", "توبه",
-                                 "یعنی", "مراد"}):
+                and not (toks & {"حلالیت", "یعنی", "مراد"}):
+            # v188: generic «اگر کفاره‌اش را بدهد… حتی اگر
+            # کفارۀ او استغفار بوده باشد» (روزه chapter) kept
+            # as sole prune survivor for کفاره غیبت: an
+            # استغفار/توبه medium NOT bound to the asked topic
+            # is another kafara, not the asked remedy
             return True
         # sixty-poor / free-a-slave / two-months shape is the
         # روزه/ظهار expiation even when روزه is glyph-split
@@ -3719,7 +3723,7 @@ def _other_kafara_sentence(query: str, s: str) -> bool:
         if _topic0 and not (_topic0 & toks) \
                 and not any(t in (s or "") for t in _topic0) \
                 and (toks & {"اطعام", "ضامن", "فدیه", "دیه"}) \
-                and not (toks & {"استغفار", "حلالیت", "توبه"}):
+                and not (toks & {"حلالیت"}):
             return True
         if _topic0 and not (_topic0 & toks) \
                 and not any(t in (s or "") for t in _topic0) \
@@ -5371,10 +5375,13 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
         # only the anchor token with the question (2026-12-28
         # خرگوش false refusal)
         if any(w in (query or "") for w in ("حکم", "خوردن")) \
-                and (shared & rare) and (toks & {
+                and ((shared & rare) or (_prim_q
+                    and _prim_q in shared)) and (toks & {
                     "حلال", "حرام", "مکروه", "مستحب", "واجب",
                     "جایز", "مباح", "حرام‌گوشت"}) \
-                and not _homonym_only(query, s, shared & rare):
+                and not _homonym_only(query, s,
+                shared & rare or {_prim_q}):
+                    # v188 prim-bound ruling qualifies despite homonym-inflated df (غیبت)
             return True
         if _facet_principle(query, toks) and not \
                 _secondary_sentence(query, s):
@@ -5453,10 +5460,13 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
             shared & rare or specific_covered):
         return True
     if any(w in (query or "") for w in ("حکم", "خوردن")) \
-            and (shared & rare) and (toks & {
+            and ((shared & rare) or (_prim_q
+                and _prim_q in shared)) and (toks & {
                 "حلال", "حرام", "مکروه", "مستحب", "واجب",
                 "جایز", "مباح", "حرام‌گوشت"}) \
-            and not _homonym_only(query, s, shared & rare):
+            and not _homonym_only(query, s,
+            shared & rare or {_prim_q}):
+                # v188 prim-bound ruling qualifies despite homonym-inflated df (غیبت)
         return True
     try:
         from .embeddings import sentence_scores
@@ -15725,7 +15735,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 244  # v187: qualifying-sentence guarantee, refusal cache, غیبت homonym
+_ANSWER_LOGIC_VERSION = 245  # v188: prim-bound ruling qualifies, other-kafara medium, supplement seam exemption
 
 _CACHE_PURGED = [False]
 
@@ -18270,6 +18280,14 @@ def _thin_supplement(query: str, result: dict, final: str):
                 s = re.sub(r"^\s*(پاسخ|جواب)\s*[:：]\s*",
                            "", s).strip()
                 s = re.sub(r"^\s*[-–—*•]+\s*", "", s)
+                # v188 script-variant normalization: the only
+                # فاطمه/خیر کثیر sentence (varesin article)
+                # carries Arabic-script variants (هاى/بهشتى/
+                # ‏) that tokenize foreign; deterministic
+                # variant folding is display cleaning, not
+                # rewriting (same fold FTS already applies)
+                s = (s.replace("\u200f", "").replace("ى", "ی")
+                     .replace("ك", "ک").replace("ة", "ه"))
                 if not (40 <= len(s) <= 420):
                     continue
                 _sk = _sent_key(s)
@@ -18331,7 +18349,21 @@ def _thin_supplement(query: str, result: dict, final: str):
                         # its conditional shape alone (glyph 0,
                         # impossible bigrams 0). Exempt only
                         # that verified-clean shape.
-                        if not (_exc
+                        # v188: same verified-clean exemption
+                        # for a direct meaning/ruling sentence
+                        # tripping seam heuristics on shape
+                        # alone (کوثر فاطمه sentence: glyph 0,
+                        # impossible 0, unknown 0, direct 24,
+                        # seam_hard 3 from honorific PP commas;
+                        # it is the ONLY فاطمه/خیر کثیر text)
+                        _direct_clean = (
+                            _direct_head_score(query, s) >= 8
+                            and (toks & (_MEANING_VOCAB
+                                         if interp_q
+                                         else _ruling_vocab)))
+                        if not ((_exc or (_direct_clean
+                                          and not _is_reversed_text(s)
+                                          and _seam_hard_count(s) <= 3))
                                 and _glyph_damage_count(s) == 0
                                 and _impossible_bigrams(s)[0]
                                 == 0):
@@ -19451,17 +19483,19 @@ def answer_question(query: str, mode: str = "fast",
                     _final, result["hits"] = _thin
             _final = _final_topic_guard(
                 query, _pre_final, _final)
-            if _final == NOT_FOUND and \
-                    _interpretation_intent(query):
-                # junk-guard refusal rescue (v186): prune can
-                # leave a >=650 junk body the thin supplement
-                # never saw, and the guard then refuses a
-                # surah the library does interpret (کوثر
-                # phrasing variance, local). One supplement
-                # scan from an empty stub; it only ships if
-                # the guard accepts the supplemented body, so
-                # a surah with no tafsir in the library
-                # (همزه) still refuses honestly.
+            if _final == NOT_FOUND and len(_pre_final) >= 300:
+                # junk-guard refusal rescue (v186, generalized
+                # v188): prune can leave a junk body the thin
+                # supplement never saw, and the guard then
+                # refuses a topic the library does answer
+                # (کوثر phrasing variance; کفاره غیبت prune
+                # kept only the other-kafara sentence, now
+                # secondary, kept empty -> refusal although
+                # «غیبت حرام است و منظور…» is in the library).
+                # One supplement scan from an empty stub; it
+                # only ships if the guard accepts the
+                # supplemented body, so a topic with no direct
+                # text (همزه) still refuses honestly.
                 _thin_r = _thin_supplement(
                     query, result, "بر اساس منابع:")
                 if _thin_r is not None:

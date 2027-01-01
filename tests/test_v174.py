@@ -7,8 +7,10 @@ Q_GH = "حکم غیبت کردن چیست و کفاره آن چیست؟"
 assert A._other_kafara_sentence(Q_GH, "چهارم: کفارۀ رتبه‌بندی شدۀ قابل اختیار کفارۀ مردی که کنیزش را بر خود حرام کرده باشد و سپس با او هم‌بستر شود.")
 assert A._other_kafara_sentence(Q_GH, "کفارۀ مردی که پیراهنش را در سوگ زن یا فرزندش پاره کند.")
 assert A._other_kafara_sentence(Q_GH, "مسئلۀ سوم: اگر در مدت انتظار یا بعد از آن نزدیکی کند باید کفاره بپردازد.")
-# asked medium / definition stand
-assert not A._other_kafara_sentence(Q_GH, "اگر کفاره‌اش را بدهد پس از ادا کردن دیگر چیزی بر عهده‌اش نیست، حتی اگر کفارۀ او استغفار بوده باشد.")
+# v188: generic استغفار medium not bound to غیبت is another
+# kafara (روزه chapter; library has no کفاره غیبت at all);
+# topic-bound medium stands
+assert A._other_kafara_sentence(Q_GH, "اگر کفاره‌اش را بدهد پس از ادا کردن دیگر چیزی بر عهده‌اش نیست، حتی اگر کفارۀ او استغفار بوده باشد.")
 assert not A._other_kafara_sentence(Q_GH, "غیبت حرام است و کفاره آن استغفار و حلالیت طلبیدن است.")
 # قسم kafara unaffected
 Q_Q = "اگر قسم بخورم و بعد قسمم را بشکنم، چه کفاره‌ای باید بدهم؟"
