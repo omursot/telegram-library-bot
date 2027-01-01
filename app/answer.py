@@ -3535,6 +3535,31 @@ def _homonym_only(query: str, s: str, anchors) -> bool:
                 & {"یعنی", "مراد", "فاطمه", "نهر", "خیر",
                    "عطا", "آیه", "نازل"}):
         return True
+    # v215 era homonym: «عصر طلایی / دوران حکمرانی او» is
+    # عصر = age, not سوره عصر; it entered via facet
+    # supplement (rank 31) and a quoted «…» exempted it
+    if "سوره" in (query or "") and "عصر" in (query or "") \
+            and any(x in _sn for x in (
+                "عصر طلایی", "عصر طلا", "دوران حکمرانی",
+                "دوران حکومت")) and not (
+                set(content_tokens(s or "")) & _MEANING_VOCAB):
+        return True
+    # v215 sense homonym: bare «حجاب یعنی چه» asks the
+    # dominant sense (women's covering, ~3:1 in library);
+    # مقام محمود / حجاب‌های نور و ظلمت sentences with no
+    # women's vocabulary headed and mixed the answer
+    if "حجاب" in (query or "") and not any(
+            x in (query or "") for x in (
+                "ظلمت", "نور", "مقام", "معراج")) and any(
+            x in _sn for x in (
+                "مقام محمود", "حجاب‌های ظلمت", "حجابهای ظلمت",
+                "حجاب‌های نور", "حجابهای نور", "حجاب نورانی",
+                "حجاب‌های نورانی", "حجاب ظلمانی",
+                "هفتاد حجاب", "حجاب یتلأ")) and not any(
+            x in _sn for x in (
+                "پوشش", "نامحرم", "صورت")) and not (
+                set(content_tokens(s or "")) & {"زن", "مو"}):
+        return True
     for a in anchors:
         occ = [m.end() for m in re.finditer(
             re.escape(a), s or "")]
@@ -4080,6 +4105,13 @@ def _positive_definition_sentence(query: str, s: str) -> bool:
     if not forms:
         return False
     for f in forms:
+        # v215 event gloss («حجاب یعنی حجاب در یک لحظه
+        # برداشته می‌شد») repeats the topic after یعنی and
+        # narrates an occurrence; it does not define it
+        if re.search(r"یعنی\s+(?:ال)?" + re.escape(f)
+                     + r"\b[^.؛؟]{0,40}?(?:لحظه|برداشته|"
+                     r"می‌درخشید|می‌جنبید|برمی‌گشت)", t):
+            continue
         if re.search(re.escape(f) + r"[^.؛؟]{0,28}?"
                      r"(یعنی|عبارت است از|عبارتست از|"
                      r"به معنای|به معنی|مراد|مقصود|"
@@ -5930,7 +5962,9 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # سوره والعصر بیان داشتم…») is the direct tafsir head;
     # binding coverage alone scored it -37/-16 and عصر
     # false-refused once the asker quote was pruned
-    if _interpretation_intent(query) and not re.search(
+    if _interpretation_intent(query) and (
+            "سوره" in (query or "") or "آیه" in (query or "")
+            ) and not re.search(
             r"شما\s+(?:فرموده|گفته)", s or "") and (
             "منظور از" in (s or "") or "مراد از" in (s or "")
             or re.search(r"در تفسیر سوره", s or "")) and (
@@ -5940,10 +5974,26 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # v209 meaning clause of a surah tafsir («یعنی در جایی
     # که غیر از محمد، علی و فاطمه وجود دیگری نیست» scored
     # -76 and composite refinement dropped it, عصر refused)
-    if _interpretation_intent(query) and "یعنی" in toks \
+    if _interpretation_intent(query) and (
+            "سوره" in (query or "") or "آیه" in (query or "")
+            ) and "یعنی" in toks \
             and toks & {"فاطمه", "علی", "محمد", "خسران",
                         "انسان", "نهر", "خیر"}:
         sc += 40.0
+    # v215 tafsir clause standing alone: منظور/یعنی clause
+    # scored -1/-28 without its meta carrier (composite 54),
+    # so dropping author-meta false-refused عصر; the clause
+    # itself is the tafsir and must score as direct
+    if _interpretation_intent(query) and (
+            "سوره" in (query or "") or "آیه" in (query or "")
+            ) and not re.search(
+            r"(?:بیان داشتم|بیان کردم|گفته بودم)", s or "") \
+            and ("منظور از" in (s or "")
+                 or "مراد از" in (s or "")
+                 or "یعنی" in toks) and toks & {
+                "انسان", "خسران", "خسر", "فاطمه", "نهر",
+                "خیر", "زیان"}:
+        sc += 35.0
     anchors = _anchor_tokens(query)
     forms = _topic_forms_of(query)
     sc += 2.0 * len(toks & anchors) + 1.0 * len(toks & forms)
@@ -7876,6 +7926,18 @@ _SYNONYMS = {
     # (local refusal 2027-01-01)
     "همزه": ["همزة", "لمزه", "لمزة", "حطمه", "الحطمة",
              "ویل لکل"],
+    # v215 source vocabulary: the قمار ruling is stated as
+    # شرط‌بندی/رهان («شرط‌بندی از نظر شرعی جایز نیست»),
+    # never literal «قمار حرام است» cleanly; بیع material
+    # sits under خریدوفروش/معامله/تجارت (no بیع chapter);
+    # حجاب limits are stated as پوشش/پوشانیدن. Without
+    # these every stage re-imposed the literal token and
+    # clean sentences scored binding 0 (local v214).
+    # Bare میسر is NOT a synonym (میسّر = possible).
+    "قمار": ["شرط‌بندی", "شرط بندی", "رهان", "المیسر"],
+    "شرط‌بندی": ["قمار", "رهان"],
+    "بیع": ["خریدوفروش", "معامله", "تجارت"],
+    "حجاب": ["پوشش", "پوشانیدن", "پوشاندن"],
 }
 
 # Facet vocabulary: the word(s) the sources use for the very
@@ -7954,6 +8016,17 @@ def _synonym_expansions(query: str) -> list[str]:
         out = ["شرایط عقد ازدواج ایجاب قبول شاهد",
                "صیغه عقد ازدواج زبان عربی ایجاب قبول",
                "عقد ازدواج حضور دو شاهد مشهور"] + out
+    # v215 source-vocabulary recall: when the primary topic
+    # has registered source synonyms (قمار->شرط‌بندی,
+    # بیع->خریدوفروش), front one synonym phrasing so the
+    # capped expansion list reaches the clean material;
+    # literal-only expansions retrieved only garble
+    _prim_s = _primary_topic_anchor(query)
+    if _prim_s and _SYNONYMS.get(_prim_s):
+        _facet_s = "شرایط صحت" if "شرایط" in (query or "") \
+            else "حکم" if "حکم" in (query or "") else ""
+        out = [f"{_facet_s} {_syn}".strip()
+               for _syn in _SYNONYMS[_prim_s][:2]] + out
     _fig_e = _identity_recognition_figure(query)
     if _fig_e:
         _law_e = "قانون معرفت حجت" if _fig_e == "حجت" else \
@@ -14939,8 +15012,19 @@ _INTERLEAVED_HEADING_RE = re.compile(
     r"الخامس|السادس|السابع|الثامن|التاسع|العاشر)\s*[:：]\s*")
 
 
+_INTERLEAVED_NOMINAL_RE = re.compile(
+    r"(?:^|[\s،؛که])(?:[\u0600-\u06FF]+\s+)?"
+    r"(?:اول|دوم|سوم|چهارم|پنجم)\s*[:：]\s*"
+    r"(?:فرمودند|فرمود|گفتند|می‌فرماید)")
+
+
 def _has_interleaved_heading(s: str) -> bool:
-    return bool(_INTERLEAVED_HEADING_RE.search(s or ""))
+    # v215 nominal heading splice («…حدود حجاب در اسلام
+    # مهدی اول :فرمودند پوشانيدن صورت…») stranded inside
+    # a subordinate clause; only preposition+ordinal was
+    # known, so the garble splice passed every gate
+    return bool(_INTERLEAVED_HEADING_RE.search(s or "")
+                or _INTERLEAVED_NOMINAL_RE.search(s or ""))
 
 
 def _repair_interleaved_heading(s: str) -> str | None:
@@ -17771,7 +17855,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 278  # v214: bibliographic supplement, method virtue
+_ANSWER_LOGIC_VERSION = 279  # v215: source-vocab synonyms, surah-bonus gate, era/hijab homonym, author-meta clause
 
 _CACHE_PURGED = [False]
 
@@ -19139,9 +19223,12 @@ def _facet_supplement(query: str, result: dict,
                     _prim_sup = _primary_topic_anchor(query)
                     if _prim_sup and _prim_sup in missing \
                             and not _syn_match(
-                                sent, {_prim_sup,
-                                       "ال" + _prim_sup}) \
-                            and _prim_sup not in sent:
+                                sent, _anchor_forms(_prim_sup)) \
+                            and _prim_sup not in sent \
+                            and not any(
+                                f in sent for f in
+                                _anchor_forms(_prim_sup)
+                                if len(f) >= 4):
                         continue  # other-kafara/neighbour
                         # sentence carrying only حرام/کفاره
                         # must not supplement a topic-absent
@@ -19156,6 +19243,26 @@ def _facet_supplement(query: str, result: dict,
                                 and _st2 & {"مسکین", "مساکین"}):
                             continue  # مصیبت/ظهار kafara must
                             # not supplement قسم (live v147)
+                    if re.search(
+                            r"سلام علیکم|ای قائم آل محمد|"
+                            r"از خداوند می‌خواهم که شما|خداوند توفیقت دهد|"
+                            r"بیان داشتم|بیان کردم|گفته بودم",
+                            sent) or (
+                            any(g in sent for g in (
+                                "شطرنج", "بیلیارد", "پلی استیشن"))
+                            and not any(
+                                g in (query or "") for g in (
+                                    "شطرنج", "بیلیارد",
+                                    "پلی استیشن"))
+                            and not any(
+                                f in sent for f in
+                                _anchor_forms(
+                                    _primary_topic_anchor(
+                                        query) or "")
+                                if len(f) >= 4)):
+                        continue  # v215 asker greeting
+                        # composite poisoned قمار supplement
+                        # (rank 67, sole candidate tried)
                     if _secondary_sentence(query, sent):
                         continue  # a quoted question / other
                         # subtype never supplements the head
@@ -19186,6 +19293,9 @@ def _facet_supplement(query: str, result: dict,
                         # direct its vocabulary
                     if not (anchors & set(
                             content_tokens(sent))) and not any(
+                            set(content_tokens(sent))
+                            & _anchor_forms(_a) for _a in anchors
+                            ) and not any(
                             w in sent for w in (
                                 "برای", "هدف", "منظور")) and not (
                             set(content_tokens(sent)) & {
@@ -20012,7 +20122,9 @@ def _prune_secondary(query: str, ans: str) -> str:
                 _p = _m.group(1).strip()
             _cat.append(_p)
         pieces = _cat
-        if len(pieces) < 2:
+        if len(pieces) < 2 and not (pieces and re.search(
+                r"(?:بیان داشتم|بیان کردم|گفته بودم)", pieces[0])
+                and "؛" in pieces[0]):
             return prefix + " ".join(pieces) if pieces else ans
         # composite-piece refinement (v167): one displayed
         # piece often splices a neighbouring clause to the
@@ -20027,6 +20139,26 @@ def _prune_secondary(query: str, ans: str) -> str:
                 r"[؛;]|،\s*(?=زیرا\s)", _p) if c.strip()]
             if len(_clauses) < 2:
                 _refined.append(_p)
+                continue
+            # v215 clause-level author-meta: meta clause
+            # («آنچه در تفسیر… بیان داشتم…») spliced to the
+            # meaning clause («یعنی در جایی که غیر از محمد،
+            # علی و فاطمه…»); raw sentence rule false-refused
+            # عصر (v214) because meaning only rides composite
+            _meta_i = [i for i, c in enumerate(_clauses)
+                       if re.search(
+                           r"(?:بیان داشتم|بیان کردم|"
+                           r"گفته بودم|ذکر کردم)", c)]
+            if _meta_i and len(_clauses) > len(_meta_i):
+                _keep_m = [c for i, c in enumerate(_clauses)
+                           if i not in _meta_i]
+                _cite_m = re.findall(
+                    r"\[[0-9۰-۹٠-٩]+\]", _p)
+                _joined_m = "؛ ".join(_keep_m)
+                if _cite_m and _cite_m[-1] not in _joined_m:
+                    _joined_m = _joined_m.rstrip(
+                        ".") + " " + _cite_m[-1] + "."
+                _refined.append(_joined_m)
                 continue
             _scores = [_direct_head_score(query, c)
                        for c in _clauses]
@@ -20107,6 +20239,16 @@ def _prune_secondary(query: str, ans: str) -> str:
         if any("عبارت است از" in p for p in pieces):
             pieces = [p for p in pieces if not re.match(
                 r"\s*(اول|دوم|سوم|چهارم|پنجم) اینکه\b", p)]
+        # v215 author-meta piece alone («آنچه در تفسیر…
+        # بیان داشتم…» as its own piece): drop in prune
+        # when meaning pieces remain; raw secondary rule
+        # false-refused عصر in extract (v214)
+        if len(pieces) >= 2:
+            _non_meta = [p for p in pieces if not re.search(
+                r"(?:بیان داشتم|بیان کردم|گفته بودم|"
+                r"ذکر کردم)", p)]
+            if _non_meta:
+                pieces = _non_meta
         kept = [p for p in pieces
                 if not _secondary_sentence(query, p)
                 or (_facet_carrying(query, p)
@@ -20387,7 +20529,10 @@ def _prune_secondary(query: str, ans: str) -> str:
                 _seen0.add(_k0); _dd0.append(_p)
         kept = _dd0
         if len(kept) == len(pieces):
-            return ans
+            # pieces may already be meta/clause-refined;
+            # returning ans re-shipped the dropped meta
+            # piece (عصر local v215)
+            return prefix + " ".join(kept)
         # v147 collapse guard: pruning after substance checks
         # shrank complete answers to 83-109 chars live (v146
         # توسل/نماز آیات/امام کاظم). Keep the most direct
@@ -20615,7 +20760,9 @@ def _thin_supplement(query: str, result: dict, final: str,
             # other query anchors (نامحرم) too, generally.
             _others = [t for t in _anchor_tokens(q)
                        if t != prim][:2]
-            specs = [(f"{prim} حرام است", 12),
+            specs = [(f"حکم {_syn} جایز نیست", 12)
+                     for _syn in _SYNONYMS.get(prim, [])[:2]]
+            specs += [(f"{prim} حرام است", 12),
                      (f"حکم {prim} حرام", 12),
                      (f"{prim} توبه استغفار حلالیت", 12),
                      # v189 remedy principle search (کفاره
@@ -20795,6 +20942,10 @@ def _thin_supplement(query: str, result: dict, final: str,
                 if s.rstrip().endswith("؟") or re.match(
                         r"\s*آیا\b", s):
                     continue  # interrogative, not evidence
+                if re.search(r"(?:بیان داشتم|بیان کردم|"
+                             r"گفته بودم|سلام علیکم)", s):
+                    continue  # v215 author-meta/greeting
+                    # re-added by thin supplement (عصر)
                 if not ((20 if _clause_ok else 40)
                         <= len(s) <= 420):
                     continue
