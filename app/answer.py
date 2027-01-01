@@ -2777,8 +2777,10 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                 return bool(re.search(
                     r"نام(ش| او| دارد|شان)|معروف به", _s))
             if not any(_quoted_name(_s) for _s, _i in uniq) \
-                    or not any(_names_who(_s)
-                               for _s, _i in uniq):
+                    or not any(
+                        _identity_referent_named(query, _s)
+                        or _identity_description(query, _s)
+                        for _s, _i in uniq):
                 _icands = []
                 for _hi, (_ch, _sc) in enumerate(hits):
                     try:
@@ -2789,7 +2791,9 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                         _s = str(_s)
                         if _sent_key(_s) in _kept_keys:
                             continue
-                        if not _names_who(_s):
+                        if not _names_who(_s) and not \
+                                _identity_description(
+                                    query, _s):
                             continue
                         if not (q & _dtoks(_s)):
                             continue
@@ -2838,7 +2842,11 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                                     _binding = 1
                                     break
                         _icands.append(
-                            (0 if _quoted_name(_s) else 1,
+                            (0 if _quoted_name(_s) else
+                             1 if _identity_referent_named(
+                                 query, _s) else
+                             2 if _identity_description(
+                                 query, _s) else 3,
                              -_binding,
                              -len(q & _dtoks(_s)), _hi, _s))
                 if _icands:
@@ -3526,6 +3534,12 @@ def _identity_referent_named(query: str, s: str) -> bool:
     if re.search(r"نام(ش| او| دارد|شان)|معروف به", s or ""):
         return True
     q = _anchor_tokens(query)
+    # v223 same-person equation: «یمانی و مهدی اول و اولین
+    # انصار، همگی شخصیت یکسانی هستند»
+    if re.search(r"(همگی|همه)[^.]{0,40}(شخصیت یکسان|یک شخصیت"
+                 r"|شخصیت واحد)", s or "") and \
+            q & {_frag_tok(x) for x in (s or "").split()}:
+        return True
     _toks_s = (s or "").split()
     for _ti, _tt in enumerate(_toks_s):
         if _frag_tok(_tt) == "همان" and _ti + 1 < len(_toks_s):
@@ -3534,12 +3548,20 @@ def _identity_referent_named(query: str, s: str) -> bool:
                          "صورت", "ترتیب", "نحو", "طور", "جا",
                          "وقت", "زمان", "روز", "شب"):
                 continue
+            # v223 group equation: «اصحاب الیمین که همان
+            # اصحاب یمانی هستند» binds two companion groups;
+            # topic is a modifier inside it, nobody named
+            if _name in ("اصحاب", "یاران", "پیروان",
+                         "انصار", "اهل") and any(
+                    _frag_tok(_x) in q
+                    for _x in _toks_s[_ti + 2:_ti + 5]):
+                continue
             if _token_df(_name) <= 3000 \
                     and not _is_verbish(_name) and any(
                     _frag_tok(_x) in (
                         "است", "بود", "هستند", "هست",
                         "می‌باشد", "میباشد", "می‌شود",
-                        "میشود", "نیست")
+                        "میشود")
                     for _x in _toks_s[_ti + 2:_ti + 5]):
                 return True
     _ct = [_frag_tok(x) for x in _toks_s]
@@ -3548,13 +3570,28 @@ def _identity_referent_named(query: str, s: str) -> bool:
             continue
         if _ti + 1 < len(_ct) and _ct[_ti + 1] in (
                 "است", "بود", "هستند", "می‌باشد", "میباشد",
-                "می‌شود", "میشود", "نیست"):
-            _before = [x for x in _ct[max(0, _ti - 4):_ti]
-                       if x not in q and len(x) >= 3
-                       and x not in ("آن", "این", "همان",
-                                     "مسیح", "حضرت", "امام")
-                       and _token_df(x) <= 20000
-                       and not _is_verbish(x)]
+                "می‌شود", "میشود"):
+            # v223 contiguous name phrase only: walk back
+            # from the topic, skipping honorifics/anchors,
+            # stop at a conjunction or common-noun subject
+            # («صفات مهدی اول میباشد» reached یمانی four
+            # tokens back across و; «امریکا آن مسیح دجال
+            # است» still binds)
+            _before = []
+            for x in reversed(_ct[max(0, _ti - 5):_ti]):
+                if x in q or x in ("آن", "این", "همان",
+                                   "مسیح", "حضرت", "امام"):
+                    continue
+                if x in ("و", "پرچم", "صفات", "امر", "حکم",
+                         "خدای", "کلمه", "علت", "خروج",
+                         "شکست", "نام", "اسم", "اصحاب",
+                         "یاران", "پیروان", "انصار", "اهل"):
+                    break
+                if len(x) >= 3 and _token_df(x) <= 20000 \
+                        and not _is_verbish(x):
+                    _before.append(x)
+                    break
+                break
             if _before:
                 return True
     return False
@@ -3592,6 +3629,169 @@ def _whois_meta_filler(query: str, s: str) -> bool:
     if not (_fame or _warn):
         return False
     return not _identity_referent_named(query, s)
+
+
+def _identity_description(query: str, s: str) -> bool:
+    """v223 predicate-description identity tier: the library
+    often says who a figure is by description, not equation
+    («سفیانی از فرزندان عتبه بن ابی سفیان است», «یمانی حجتی
+    است… زمینه‌ساز امام مهدی است»). Every who-is gate only
+    recognised equation shapes, so سفیانی headed with the
+    fragment «مگر با سفیانی!» while clean descriptions sat
+    at saturated mention score. Topic must stand in subject
+    position (sentence-initial modulo framing words) — never
+    as ezafe modifier («خدای سفیانی‌ها», «امر سفیانی»,
+    «کلمه دجال» all fail this one rule) — with a copula and
+    >=2 predicate tokens, or a nominal predicate right after
+    the topic («سفیانی نماد جبهه‌ی باطل…»). Ranking/recall/
+    prune currency only; deliberately NOT wired into the
+    qualifies/refusal door (رئیس جمهور آمریکا presupposition
+    shape, v182 diag)."""
+    if not _WHOIS_RE.search(query or ""):
+        return False
+    t = (s or "").replace("ك", "ک").replace("ي", "ی")
+    if "؟" in t or "کیست" in t:
+        return False
+    if _whois_meta_filler(query, s):
+        return False
+    prim = _primary_topic_anchor(query)
+    anchors = _anchor_tokens(query)
+    if not prim:
+        return False
+    toks = [_frag_tok(x) for x in t.split()]
+    toks = [x for x in toks if x]
+    _frame = {"و", "اما", "پس", "یعنی", "از", "جمله", "آنها",
+              "آن‌ها", "اینکه", "این", "آن", "همانا", "بدان",
+              "بر", "اساس", "منابع", ":", "：", "ـ"}
+    i = 0
+    while i < len(toks) and toks[i] in _frame:
+        i += 1
+    # subject phrase: prim first, optionally followed by the
+    # other query anchors («مهدی اول یمانی است»)
+    if i >= len(toks) or toks[i] != prim:
+        return False
+    j = i + 1
+    while j < len(toks) and toks[j] in anchors:
+        j += 1
+    rest = toks[j:]
+    if not rest:
+        return False
+    # nominal predicate immediately after the topic
+    if rest[0] in ("نماد", "نشانه", "علامت", "دشمن", "شخصیت",
+                   "مردی", "حجتی", "حجت", "زمینه‌ساز",
+                   "زمینهساز", "پرچم", "صاحب", "فرزند",
+                   "از", "یکی"):
+        return len(rest) >= 3
+    _cop = {"است", "بود", "هستند", "هست", "می‌باشد",
+            "میباشد"}
+    for k, x in enumerate(rest[:14]):
+        if x in _cop:
+            pred = [y for y in rest[:k]
+                    if len(y) >= 2 and y not in _frame]
+            return len(pred) >= 2
+        if x in ("نیست", "نمی‌باشد", "نمیباشد"):
+            return False
+    return False
+
+
+def _whois_body_filler(query: str, s: str) -> bool:
+    """v223 who-is body filler classes (یمانی/مهدی اول/سفیانی
+    prune survivors, v182 diag): numerology computation,
+    site-nav/profile splice, author-meta frame + generic
+    five-signs list, word-order garble debris, second-person
+    gloss tail, opponent polemic («خدای سفیانی‌ها…»),
+    bibliographic frame, asker-question echo, bare fragment.
+    Prune/supplement/restore/head level only, never
+    _secondary_sentence_raw (v214 عصر precedent). Referent
+    equations survive except furniture/debris classes."""
+    if not _WHOIS_RE.search(query or ""):
+        return False
+    q = query or ""
+    t = (s or "").replace("ك", "ک").replace("ي", "ی")
+    toks = [_frag_tok(x) for x in t.split()]
+    toks = [x for x in toks if x]
+    ref = _identity_referent_named(query, s)
+    # D site-nav / profile / announcement furniture
+    if re.search(r"(پروفایل|عکس مشترک|معرفی کامل قبلی"
+                 r"|مطلب قبلی|پست قبلی|در ساعت\s*[0-9۰-۹]+"
+                 r"\s*امشب|همچنین بخوانید)", t):
+        return True
+    # G detached-suffix debris («دوازده ها این», «مقرب ان»)
+    if sum(1 for x in toks if x in ("ها", "ان")) >= 1 and \
+            re.search(r"(دوازده ها|مقرب ان|مؤمن ان|ها این"
+                      r"|ان تسلیم|ها و زمان)", t):
+        return True
+    if ref:
+        return False
+    # C numerology / abjad computation
+    if not any(w in q for w in ("حساب", "ابجد", "عدد",
+                                "دلیل اثبات")) and (
+            re.search(r"=\s*[0-9۰-۹]+", t)
+            or re.search(r"(جمع کوچک|جمع بزرگ|حروف ابجد"
+                         r"|حساب کردن آن)", t)) and \
+            not _identity_named(query, s):
+        return True
+    # F generic five-signs enumeration: topic is one item
+    if not any(w in q for w in ("نشانه", "علائم", "علامات")) \
+            and re.search(
+                r"(خمس علامات|پنج نشانه حتمی|پنج علامت حتمی)",
+                t):
+        return True
+    # E author-meta frame whose remainder is the signs list
+    # or nothing (مهدی اول meta frame + named tail survives:
+    # named/referent check above and below)
+    if re.search(r"(بسنده می‌کنیم|بسنده میکنیم)", t) and \
+            not _identity_named(query, s):
+        return True
+    # E2 author-discourse meta («در بحث ما روایات دسته‌ی
+    # دوم‌اند…», «لذا تمرکز ما بر نقل و تحلیل همین روایات
+    # است» headed یمانی local v223)
+    if re.search(r"(در بحث ما|تمرکز ما بر|روایات دسته‌ی"
+                 r"|روایات دسته ی|معناشناسی اوصاف)", t) and \
+            not _identity_named(query, s):
+        return True
+    # G word-order garble shapes
+    if re.search(r"(بنابراین|درنتیجه)\s+است\s*[.؛]?\s*"
+                 r"(\[[0-9۰-۹]+\])?\s*$", t.strip()):
+        return True
+    # reversed-OCR fragment tail («…خروج مدت که باید» headed
+    # سفیانی local v223, no identity shape)
+    if re.search(r"که\s+باید\s*[.؛]?\s*"
+                 r"(\[[0-9۰-۹]+\])?\s*$", t.strip()) and \
+            not _identity_named(query, s) and \
+            not _identity_description(query, s):
+        return True
+    # E3 first-person author voice («درنتیجه ما نیز … هیچ
+    # تکلیفی برای شناختن یا کمک به یمانی نداریم» headed
+    # یمانی local v223)
+    if re.search(r"(ما نیز|ما هم|تکلیفی برای شناختن)", t) \
+            and not _identity_named(query, s) \
+            and not _identity_description(query, s):
+        return True
+    # H second-person gloss tail / asker echo
+    if not any(w in q for w in ("شما", "وظیفه")) and (
+            re.match(r"\s*(یعنی\s+)?شما\b", t)
+            or re.match(r"\s*اگر\s+شما\b", t)):
+        return True
+    if "کیست" in t and "؟" in t:
+        return True
+    # I opponent polemic: خدای {topic}ها + predicate
+    if not any(w in q for w in ("خدا", "عقیده", "توحید")):
+        prim = _primary_topic_anchor(query)
+        if prim and re.search(
+                r"خدای\s+" + re.escape(prim) + r"[‌\s]?ها\b", t):
+            return True
+    # bibliographic frame opening, no identity predicate
+    if re.match(r"\s*\(\s*کتاب\b[^)]{0,80}ص\s*[0-9۰-۹]",
+                t) and not _identity_named(query, s) \
+            and not _identity_description(query, s):
+        return True
+    # bare fragment head («مگر با سفیانی!»): short, no
+    # identity shape at all
+    if len(t) <= 40 and not _identity_shaped(s) and \
+            not _identity_description(query, s):
+        return True
+    return False
 
 
 _QUALIFIES_CACHE: dict[tuple, bool] = {}
@@ -6218,6 +6418,18 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     if _WHOIS_RE.search(query or "") and \
             _identity_referent_named(query, s):
         sc += 8.0
+    elif _WHOIS_RE.search(query or "") and \
+            _identity_description(query, s):
+        # v223 description tier below referent equation
+        # (سفیانی clean descriptions 12->16, above saturated
+        # mention/fragment/polemic, below دجال head 19)
+        sc += 4.0
+    if _WHOIS_RE.search(query or "") and (
+            _whois_meta_filler(query, s)
+            or _whois_body_filler(query, s)):
+        # v223 filler must never head (دجال fame re-headed
+        # through collapse restore on v222)
+        sc -= 20.0
     # v210 definition question headed by anecdote/answer-
     # list furniture («سپس عیسی(ع) فرمود: نهال حکمت…»,
     # «پاسخ ۳ – تشویق کردن به تواضع…» for معنای تواضع):
@@ -8366,7 +8578,13 @@ def _synonym_expansions(query: str) -> list[str]:
         _prim_w = _primary_topic_anchor(query)
         if _prim_w:
             out = [f"{_prim_w} همان است",
-                   f"آن {_prim_w} است"] + out
+                   f"آن {_prim_w} است",
+                   # v223 description recall: clean identity
+                   # sits under «شخصیت سفیانی/یمانی/دجال»
+                   # chapter phrasing, equation phrasings
+                   # retrieved garble/polemic only
+                   f"شخصیت {_prim_w}",
+                   f"و اما {_prim_w}"] + out
     # v209 marriage-contract conditions recall: the list
     # sits scattered (ایجاب و قبول، شاهد، صیغه عربی، تمایز
     # زن) in شرح شرایع کتاب نکاح; name those facets
@@ -18238,7 +18456,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 290  # v222 enumeration block, surah supplement, whois filler (was 289 v221)  # v221: referent identity, ritual-use secondary, facet recall خمس/اخلاص
+_ANSWER_LOGIC_VERSION = 291  # v222 enumeration block, surah supplement, whois filler (was 289 v221)  # v221: referent identity, ritual-use secondary, facet recall خمس/اخلاص
 
 _CACHE_PURGED = [False]
 
@@ -18996,6 +19214,16 @@ def _substance_score(query: str, result: dict,
         if any(_identity_named(query, s) for s in ev_sents) \
                 and not any(_identity_named(query, s)
                             for s in _ans_sents):
+            failures.append("identity_missing")
+        elif any(_identity_referent_named(query, s)
+                 or _identity_description(query, s)
+                 for s in ev_sents) and not any(
+                _identity_referent_named(query, s)
+                or _identity_description(query, s)
+                for s in _ans_sents):
+            # v223 bare-named false positives («امر سفیانی…
+            # حتمی است») satisfied identity completeness
+            # while no description/referent stood in answer
             failures.append("identity_missing")
     # quantity completeness: evidence states an amount, the
     # answer must state one too (زکات صاع, 2026-12-20)
@@ -20907,8 +21135,27 @@ def _prune_secondary(query: str, ans: str) -> str:
         # survivors «کلمه دجال را کمتر کسی…» / warning twin):
         # drop only when a non-filler identity piece remains
         if _WHOIS_RE.search(query or "") and kept:
+            # v223 meta-frame strip: «نگاهی گذرا… می‌پردازیم:
+            # اول: … امام مهدی محمد بن حسن… مهدی است» frame
+            # is meta, tail carries identity — strip frame,
+            # never drop the piece whole
+            _stripped = []
+            for p in kept:
+                _fm = re.match(
+                    r"\s*[^:：]{0,160}?(?:نگاهی گذرا|بسنده"
+                    r"|می‌پردازیم|میپردازیم)[^:：]{0,80}[:：]\s*",
+                    p)
+                if _fm and len(p[_fm.end():]) >= 40 and (
+                        _identity_named(query, p[_fm.end():])
+                        or _identity_description(
+                            query, p[_fm.end():])):
+                    _stripped.append(p[_fm.end():])
+                else:
+                    _stripped.append(p)
+            kept = _stripped
             _kept_w = [p for p in kept
-                       if not _whois_meta_filler(query, p)]
+                       if not _whois_meta_filler(query, p)
+                       and not _whois_body_filler(query, p)]
             # identity may arrive only by thin supplement
             # after prune (دجال head امریکا…), so requiring
             # an identity piece here kept the filler; any
@@ -20956,9 +21203,33 @@ def _prune_secondary(query: str, ans: str) -> str:
         # items share far less and stand
         _ddn = []
         for _p in kept:
-            if _near_dup_of(_p, _ddn):
+            _dup_i = None
+            for _i2, _q2 in enumerate(_ddn):
+                if _near_dup_of(_p, [_q2]):
+                    _dup_i = _i2
+                    break
+            if _dup_i is None:
+                _ddn.append(_p)
                 continue
-            _ddn.append(_p)
+            # v223 keep the better twin, not the first: clean
+            # وصیت identity died to short «اسم مهدی احمد
+            # است» while its reversed garble twin lived
+            def _twin_q(_x):
+                return (
+                    2 if _identity_referent_named(query, _x)
+                    else 1 if _identity_named(query, _x)
+                    or _identity_description(query, _x)
+                    else 0,
+                    0 if _whois_body_filler(query, _x) else 1,
+                    _direct_head_score(query, _x),
+                    len(_x))
+            if _twin_q(_p) > _twin_q(_ddn[_dup_i]):
+                _cite_t = re.findall(
+                    r"\[[0-9۰-۹٠-٩]+\]", _ddn[_dup_i])
+                if _cite_t and not re.search(
+                        r"\[[0-9۰-۹٠-٩]+\]", _p):
+                    _p = _p.rstrip(" .؛") + f" {_cite_t[-1]}."
+                _ddn[_dup_i] = _p
         if _ddn:
             kept = _ddn
         _seen0, _dd0 = set(), []
@@ -20993,6 +21264,8 @@ def _prune_secondary(query: str, ans: str) -> str:
                 r"\[[0-9۰-۹٠-٩]+\]", "", " ".join(kept)))
             _dropped = [p for p in pieces if p not in kept
                         and not _generic_only(query, p)
+                        and not _whois_meta_filler(query, p)
+                        and not _whois_body_filler(query, p)
                         and not _secondary_sentence(query, p)
                         and not _near_dup_of(p, kept)
                         and _direct_head_score(query, p) >= 8
@@ -21314,7 +21587,7 @@ def _thin_supplement(query: str, result: dict, final: str,
                 _prim_forms |= _anchor_forms(_bt)
         if whois_q and not cond_q and not ruling_q:
             specs = [(e, 12) for e in
-                     _synonym_expansions(query)[:2]]
+                     _synonym_expansions(query)[:3]]
         elif interp_q and not cond_q and not ruling_q:
             # tafsir thin body (کوثر pruned to the نهر sentence
             # alone): search the meaning phrasings themselves;
@@ -21742,8 +22015,11 @@ def _thin_supplement(query: str, result: dict, final: str,
                                     "نیت"}):
                         continue
                 elif whois_q and not cond_q and not ruling_q:
-                    if not _identity_named(query, s) \
-                            or _whois_meta_filler(query, s):
+                    if not (_identity_named(query, s)
+                            or _identity_description(
+                                query, s)) \
+                            or _whois_meta_filler(query, s) \
+                            or _whois_body_filler(query, s):
                         continue
                 elif cond_q:
                     # v221 ordinal enumeration item / facet
@@ -22961,8 +23237,41 @@ def answer_question(query: str, mode: str = "fast",
                 _stats = result.pop("_ground_stats", {})
                 _score, _fail = _substance_score(query, result,
                                                  _stats)
+                # v223 prune-preview / final-gate equivalence
+                # (عصر): soft fails only, and the final gate's
+                # own prune already yields a non-empty thin
+                # body its thin supplement will rebuild — the
+                # substance facet scan (31-46s cold, candidate
+                # rejected every time) + rescue + wide bought
+                # a byte-identical final answer. Hard fails
+                # (conditions/identity/ruling/no-evidence…)
+                # never enter: whitelist by construction.
+                _fg_equiv = False
+                if _fail and result.get("found") and set(
+                        _fail) <= {
+                        "specific_coverage",
+                        "interpretation_thin", "thin_answer",
+                        "head_missing", "head_offtopic",
+                        "unclean_head", "unclean_tail"}:
+                    try:
+                        _pv = _head_direct_first(
+                            query, _prune_secondary(
+                                query, _clean_answer_text(
+                                    result.get("answer")
+                                    or "")))
+                        _fg_equiv = bool(_pv.strip()) and (
+                            len(_pv) < 650
+                            or _final_head_direct(query, _pv))
+                    except Exception:
+                        _fg_equiv = False
+                    if _fg_equiv:
+                        print("substance: facet/rescue/wide "
+                              "skipped final-gate "
+                              "equivalence", flush=True)
                 _supp_seen = set()
                 for _supp_try in range(3):
+                    if _fg_equiv:
+                        break
                     # v190 speed: head-only failure on a
                     # substantial body is fixed by prune/head
                     # reorder + head supplement at the final
@@ -23099,7 +23408,7 @@ def answer_question(query: str, mode: str = "fast",
                                      _clean_answer_text(
                                          result.get("answer")
                                          or "")) if x.strip()]
-                    _skip_rescue = (
+                    _skip_rescue = _fg_equiv or (
                         set(_fail) <= {"head_missing",
                                        "head_offtopic",
                                        "unclean_head"}
@@ -23170,7 +23479,7 @@ def answer_question(query: str, mode: str = "fast",
                       f"len={len(result.get('answer') or '')} "
                       f"cleanlen={len(_clean_answer_text(result.get('answer') or ''))}",
                       flush=True)
-                if result.get("found") and (
+                if result.get("found") and not _fg_equiv and (
                         not _deadline_past(0.30) or (
                             any(f in _fail for f in (
                                 "conditions_missing",
@@ -23487,6 +23796,8 @@ def answer_question(query: str, mode: str = "fast",
                             and not _AUTHOR_META_RE.search(x)
                             and _sent_key(x) not in _have
                             and not _generic_only(query, x)
+                            and not _whois_meta_filler(query, x)
+                            and not _whois_body_filler(query, x)
                             and not _secondary_sentence(query, x)
                             and not _near_dup_of(
                                 x, split_sentences(_final))
