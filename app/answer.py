@@ -3542,7 +3542,8 @@ _MEANING_VOCAB = {"یعنی", "مراد", "مقصود", "تفسیر", "آیه",
                   "یتیم", "مسکین", "فتح", "پیروزی", "زلزله",
                   "حطمه", "عیب", "طعن", "مال", "ثروت",
                   "تکاثر", "قبر", "همان", "محافظت", "حفظ",
-                  "حسادت", "معوذتین", "اعوذ", "وسواس"}
+                  "حسادت", "معوذتین", "اعوذ", "وسواس", "نزول",
+                  "سبب", "علت"}
 
 
 def _interpretation_intent(query: str) -> bool:
@@ -4045,6 +4046,18 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
             or "مباحث این فصل" in (s or ""):
         return True
     if _other_kafara_sentence(query, s):
+        return True
+    # v197: a kafara ruling for another act («کفارۀ کشتن
+    # روباه و خرگوش… گندم بخرد») inside a tax/quantity
+    # answer that never asked kafara is neighbour material,
+    # however strongly it binds the asked commodity
+    if "کفاره" not in (query or "") and any(
+            w in (query or "") for w in (
+                "زکات", "خمس", "چقدر")) and (
+            _stoks_early := _stem_forms(
+                set(content_tokens(s or "")))) and (
+            _stoks_early & {"کفاره", "کفارۀ"}) and not (
+            _stoks_early & {"زکات", "خمس"}):
         return True
     # the invalid-case ruling («اما کفاره ای ندارد و اگر به
     # باطل قسم بخورد استغفار کافی است») is secondary when the
@@ -5873,6 +5886,118 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         if any(x in _s for x in ("به یاد دارم", "یادم هست",
                                  "یک بار برای ما")):
             sc -= 8.0
+    # v197 fresh12 heads: recipient-conditions, other-subtype
+    # tax, person-bound قضا, historical narrative, specific-
+    # case definition and market/product material all headed
+    # answers while the direct sentence sat in the body.
+    # Ordinal item opening is mid-list furniture even under
+    # شرایط, unless it is the enumeration itself («ششم: یکی
+    # از شروط استحقاق خمس…» headed شرایط وجوب خمس).
+    if re.match(r"\s*(و\s+)?(اول|دوم|سوم|چهارم|پنجم|ششم|"
+                r"هفتم|هشتم|نهم|دهم)\s*[:：]", _s) and not \
+            _conditions_enumeration(query, s) and not (
+            toks & {"مقدار", "نصاب"} and toks & {
+                "محاسبه", "کم کردن", "کسر"}):
+        sc -= 16.0
+    # شرایط وجوب ≠ شرایط استحقاق: who may receive is not
+    # when it becomes obligatory
+    if "وجوب" in q and "استحقاق" not in q and (
+            toks & {"استحقاق", "مستحق", "مستحقین"}) and not (
+            toks & {"واجب", "وجوب"}):
+        sc -= 18.0
+    # tax subtype binding: «زکات گندم چقدر است» headed by
+    # the camel nisab; a sentence naming another subtype
+    # (شتر/گاو/طلا…) without the asked subtype is neighbour
+    # material, the asked subtype + نصاب/مقدار is the head
+    if toks & {"زکات", "خمس"} or any(
+            w in q for w in ("زکات", "خمس")):
+        _sub_q = [t for t, _w in _binding_anchors(query)
+                  if t not in ("زکات", "خمس")]
+        _subtypes = {"شتر", "گاو", "گوسفند", "طلا", "نقره",
+                     "گندم", "جو", "خرما", "کشمش", "معدن",
+                     "گنج", "غنیمت", "سود", "تجارت"}
+        if _sub_q and not any(
+                toks & _anchor_forms(t) or t in _s
+                for t in _sub_q):
+            if toks & (_subtypes - set(_sub_q)):
+                sc -= 16.0
+        elif _sub_q and toks & {"نصاب", "مقدار", "واجب",
+                                "غلات", "حدنصاب"}:
+            sc += 10.0
+    # person-bound قضا: «نماز قضای پدر بر پسر بزرگ» headed
+    # by generic قضا obligation; the sentence naming the
+    # parent/eldest son is the direct head
+    if "قضا" in q and any(w in q for w in (
+            "پدر", "مادر", "والدین")):
+        if toks & {"پسر", "والدین", "پدر", "مادر",
+                   "بزرگتر", "بزرگ‌ترین"} and (
+                toks & {"قضا", "واجب", "باید", "مستحب"}):
+            sc += 16.0
+        elif "قضا" in toks and not (
+                toks & {"پسر", "والدین", "پدر", "مادر"}):
+            sc -= 10.0
+    # historical narrative is not a ruling head («پوشیدن
+    # لباس سیاه (رنگ رسمی عباسیان) را کنار گذاشت و با لباس
+    # سبز جایگزین کرد» headed حکم لباس سیاه, direct ruling
+    # «نه مستحب است و نه مکروه» fourth)
+    if "حکم" in q and not (toks & _RULING_WORDS) and any(
+            x in _s for x in ("کنار گذاشت", "جایگزین کرد",
+                              "رنگ رسمی", "در آن زمان",
+                              "به حکومت رسید")):
+        sc -= 16.0
+    # specific-case head under a general حکم/چیست: the
+    # pregnant/bleeding/travelling case («خلع کردن زن
+    # حامله‌ای که خون می‌بیند صحیح است») or the emergency
+    # measure («نمی‌توان میزان آب کر را با کیلوگرم تعیین
+    # نمود اما در حال اضطرار…») states one case, not the
+    # ruling/definition asked
+    if any(w in q for w in ("حکم", "چیست")) and not (
+            toks & {"عبارت", "یعنی", "مراد"}) and (
+            toks & {"حامله", "باردار"} - set(
+                content_tokens(q))
+            or ("اضطرار" in toks and "اضطرار" not in q
+                and toks & {"کیلوگرم", "اختیار"})):
+        sc -= 12.0
+    # definition by measure («آب کر چیست»): amount/volume
+    # sentence is the definition head
+    if "چیست" in q and has_rare and toks & {
+            "مقدار", "اندازه", "حجم", "وزن", "وجب",
+            "مثقال", "رطل"} and not (
+            toks & {"کیلوگرم", "اضطرار"}):
+        sc += 12.0
+    # شرایط ذبح: slaughter-condition vocabulary (قبله/بسم/
+    # رگ/ذابح) is the enumeration; market/country/product
+    # material without it is neighbour discussion
+    if "ذبح" in q and (_COND_Q_WORDS & set(
+            content_tokens(q))):
+        if toks & {"قبله", "بسم", "رگ", "بریدن", "ذابح",
+                   "مسلمان", "آهن", "تذکیه"} and (
+                toks & {"شرط", "شرایط", "شروط", "صحیح",
+                        "باید", "رعایت"}):
+            sc += 12.0
+        elif toks & {"محصولات", "کشور", "بازار", "وارداتی",
+                     "کشتارگاه"} and not (
+                toks & {"قبله", "رگ", "بریدن", "ذابح"}):
+            sc -= 14.0
+    # conditional-case opening («اگر فدیه از چیزهایی باشد
+    # که مسلمان نمی‌تواند مالکش شود خلع باطل است» headed
+    # حکم خلع) states one case's outcome, not the ruling
+    if "حکم" in q and re.match(r"\s*اگر\b", _s) and (
+            toks & {"باطل", "صحیح"}) and not (
+            toks & {"عبارت", "یعنی", "مراد"}):
+        sc -= 10.0
+    # impurity-outcome case is not a definition («اگر مقدار
+    # آب نجس شده را به حد کر برسانیم پاک نمی‌شود» headed
+    # آب کر چیست)
+    if "چیست" in q and toks & {"نجس", "نجاست"} and not (
+            toks & {"اندازه", "حجم", "وجب", "مقدار معین"}):
+        sc -= 10.0
+    # interrogative fragment head («قبله و با شرایط ذبح
+    # شرعی ذبح شده‌اند یا خیر!» headed شرایط ذبح): a cut
+    # question tail is never the direct head
+    if "یا خیر" in _s and _s.rstrip(" [۱۲۳۴۵۶۷۸۹۰]").endswith(
+            ("!", "؟", "?")):
+        sc -= 16.0
     # identity-recognition head (v182): the sentence naming
     # the asked figure's recognition signs (قانون معرفت
     # حجت، وصیت/پرچم یمانی) is the direct head; generic
@@ -6724,6 +6849,14 @@ _SYNONYMS = {
     "دختر": ["بنت", "دختران"],
     "نذر": ["ناذر", "منذور"],
     "نصر": ["فتح", "پیروزی", "فسبح بحمد ربك"],
+    # v197 fresh: ruling stated as لباس مشکی, question asks
+    # لباس سیاه — synonym coverage or the direct sentence
+    # («نه مستحب است و نه مکروه») never binds the topic
+    "سیاه": ["مشکی", "الاسود", "أسود"],
+    "مشکی": ["سیاه"],
+    # سوره مسد material sits under ابولهب/ام جمیل/تبت یدا
+    # (دفاع از قرآن سبب نزول), never «تفسیر سوره مسد»
+    "مسد": ["ابولهب", "ام جمیل", "تبت یدا", "حمالة الحطب"],
 }
 
 # Facet vocabulary: the word(s) the sources use for the very
@@ -16528,7 +16661,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 255  # v196: surah synonym expansions front (فلق دفع حسد pool), surah-narrative + مسئلۀ-split secondary, extractive Arabic translated in place
+_ANSWER_LOGIC_VERSION = 256  # v197: fresh12 heads — recipient/other-subtype/person-qada/historical/specific-case/measure/slaughter, سیاه=مشکی + مسد synonyms
 
 _CACHE_PURGED = [False]
 
@@ -17497,7 +17630,8 @@ def _substance_score(query: str, result: dict,
                      and (set(content_tokens(_s)) & {
                          "یعنی", "مراد", "مقصود", "تفسیر",
                          "آیه", "فاطمه", "نهر", "خیر",
-                         "عطا", "بخشید", "پناه", "شر"})
+                         "عطا", "بخشید", "پناه", "شر",
+                         "نزول", "سبب", "علت"})
                      for _s in _ans_sents):
             failures.append("surah_tafsir_missing")
     # surah meaning bound: «همزه و لمزه یعنی چه» answered by
@@ -20318,24 +20452,33 @@ def answer_question(query: str, mode: str = "fast",
                     _fin_c = _final_topic_guard(
                         query, _pre_c, _fin_c)
                     if _fin_c == NOT_FOUND:
-                        cached["found"] = False
-                        cached["hits"] = []
+                        # v197: a cached answer pruned/refused
+                        # by today's gates must rebuild fresh,
+                        # never ship the refusal (زکات گندم
+                        # cache replay refused after the
+                        # foreign-kafara prune, although the
+                        # fresh pipeline answers it)
+                        cached = None
                     # never restore the unpruned body: it
                     # re-ships secondary filler (v164)
                     cached["answer"], cached["hits"] = \
                         _renumber_citations_first_cited(
                             _fin_c, cached.get("hits") or [])
-                _rel_before = [ch.id for ch, _ in
-                               cached.get("related") or []]
-                _tcr = _time.perf_counter()
-                cached = _ensure_related(query, cached)
-                print(f"timing post cache "
-                      f"related={_time.perf_counter() - _tcr:.2f}s",
-                      flush=True)
-                if [ch.id for ch, _ in cached.get("related")
-                        or []] != _rel_before:
-                    _to_cache(query, mode, cached)
-                return cached
+                if cached is not None:
+                    _rel_before = [ch.id for ch, _ in
+                                   cached.get("related") or []]
+                    _tcr = _time.perf_counter()
+                    cached = _ensure_related(query, cached)
+                    print(f"timing post cache "
+                          f"related={_time.perf_counter() - _tcr:.2f}s",
+                          flush=True)
+                else:
+                    _rel_before = []
+                if cached is not None:
+                    if [ch.id for ch, _ in cached.get("related")
+                            or []] != _rel_before:
+                        _to_cache(query, mode, cached)
+                    return cached
         # First cache-miss after boot waits for retrieval warm-up (FTS
         # build + dummy searches) instead of paying those costs inside
         # its own search stage; later questions pass straight through.
