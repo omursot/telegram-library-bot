@@ -4326,6 +4326,46 @@ def _stem_forms(toks: set) -> set:
     return out
 
 
+_NEIGHBOUR_ACTS = {"نیابت", "نذر", "قربانی", "طلاق", "ذبح",
+                   "زکات", "خمس", "اعتکاف", "احرام", "عمره",
+                   "سفر", "مسافر", "عید", "جمعه", "جماعت"}
+
+
+def _enum_subject_unasked(query: str, s: str) -> bool:
+    """v232 elided-subject neighbour enumeration: «دو شرط
+    دارد: شرط اول: کامل بودن عقل؛ پس نذر کودک…؛ شرط دوم:
+    آزاد بودن؛ پس نذر برده…» sat in شرایط وجوب حج — opener
+    names no topic, items predicate نذر, حج only mentioned
+    downstream in the mega-block. Subject resolves from
+    opener + governing act, never downstream mentions
+    (diag v191-hajj)."""
+    try:
+        toks = set(content_tokens(s or ""))
+        unasked = (toks & _NEIGHBOUR_ACTS) - set(
+            content_tokens(query or ""))
+        if not unasked:
+            return False
+        opener = re.split(
+            r"(?:شرط|رکن)?\s*(?:اول|اوّل)\s*[:：]", s or "",
+            maxsplit=1)[0]
+        forms = _topic_forms_of(query, drop=_COND_Q_WORDS)
+        if any(f in opener for f in forms if len(f) >= 3):
+            return False
+        for act in unasked:
+            if len(re.findall(
+                    rf"(?<![\u0600-\u06FF]){act}"
+                    rf"(?![\u0600-\u06FF])", s or "")) >= 2 \
+                    and re.search(
+                        rf"(?:پس|بنابراین)\s+{act}\b|"
+                        rf"(?<![\u0600-\u06FF]){act}\s+"
+                        rf"[\u0600-\u06FF]+(?:\s|؛|،)",
+                        s or ""):
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def _conditions_enumeration(query: str, s: str) -> bool:
     """An enumerating fiqh passage («حجةالاسلام با وجود پنج
     شرط واجب می‌شود: اول: بلوغ…») IS the answer to a
@@ -4414,15 +4454,16 @@ def _conditions_enumeration(query: str, s: str) -> bool:
     # مسلمان‌بودن، کامل‌بودن عقل، حج واجب بر ذمه نداشتن») is
     # not the asked topic's conditions, however many topic
     # words its items mention (v122 حج head)
-    _neighbour = {"نیابت", "نذر", "قربانی", "طلاق", "ذبح",
-                  "زکات", "خمس", "اعتکاف", "احرام", "عمره",
-                  "سفر", "مسافر", "عید", "جمعه", "جماعت"}
-    if (toks & _neighbour) - set(content_tokens(query or "")):
+    _neigh_unasked = (toks & _NEIGHBOUR_ACTS) - set(
+        content_tokens(query or ""))
+    if _neigh_unasked:
         # only when the neighbour is the enumeration's subject
         # (early in the sentence), not a passing mention
         _head_toks = set(content_tokens(
             " ".join((s or "").split()[:6])))
-        if _head_toks & _neighbour:
+        if _head_toks & _NEIGHBOUR_ACTS:
+            return False
+        if _enum_subject_unasked(query, s):
             return False
     forms = _topic_forms_of(query, drop=_COND_Q_WORDS)
     # morph binding: حجةالاسلام carries حج, واجب carries وجوب
@@ -5839,6 +5880,15 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                           "ندامت", "استغفار", "گناه", "عزم",
                           "ترک", "بازگشت", "بازگردند"}):
             return True
+    # v232 neighbour enumeration body: elided-subject list
+    # whose items predicate an unasked act is secondary
+    # under a conditions question even when the asked topic
+    # is mentioned downstream (نذر list in حج body)
+    if any(w in (query or "") for w in ("شرایط", "شروط")) \
+            and re.search(r"(?:شرط|رکن)\s+(?:اول|دوم)\s*[:：]",
+                          s or "") \
+            and _enum_subject_unasked(query, s):
+        return True
     # v230 other-act-governed anchor: the asked act occurs
     # only inside another act's compound/list («غسل توبه را
     # به‌جا نیاورده… عباداتش صحیح», «غسل جمعه و توبه را هم
@@ -18978,7 +19028,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 299  # v231 complete-inline-enum no-pad + ordinal-restart drop, prefixed ordinal-item head penalty, parenthesised list-marker head, book-structure/ر.ک/splice furniture secondary, heading-fusion strip, thin exemption word-order guard, آنچه-tail prune drop (was 298 v230)
+_ANSWER_LOGIC_VERSION = 300  # v232 elided-subject neighbour enumeration subject resolution, promotion replaces near-dup twin + final near-dup dedupe last (fresh+cache), prune ordinal sequence symmetry (was 299 v231)
 
 _CACHE_PURGED = [False]
 
@@ -21312,7 +21362,7 @@ _ENUM_NUMERAL_V = {"یک": 1, "دو": 2, "سه": 3, "چهار": 4,
 _ENUM_OPENER_RE = re.compile(
     r"(دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|[0-9۰-۹٠-٩]+)\s*"
     r"(?:شرط|مورد|چیز|قسم|رکن)\s*"
-    r"(?:دارد|است|هستند|می‌باشد|میباشد)?\s*"
+    r"(?:دارد|است|هستند|می‌باشد|میباشد|واجب می‌شود|می‌شود)?\s*"
     r"(?:\[[0-9۰-۹٠-٩]+\]\s*)?[:：]")
 _ENUM_ITEM_START_RE = re.compile(
     r"\s*(?:شرط\s+|رکن\s+)?"
@@ -21716,14 +21766,22 @@ def _prune_secondary(query: str, ans: str) -> str:
                         "پنجم": 5, "ششم": 6, "هفتم": 7,
                         "هشتم": 8, "نهم": 9, "دهم": 10}
             def _ord_num(p):
-                m = re.match(r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
-                             r"هفتم|هشتم|نهم|دهم)\s*[:：]", p)
+                m = re.match(
+                    r"\s*(?:شرط\s+|رکن\s+)?"
+                    r"(اول|دوم|سوم|چهارم|پنجم|ششم|"
+                    r"هفتم|هشتم|نهم|دهم)\s*[:：]", p)
                 return _ord_map[m.group(1)] if m else None
-            _ords = [(_ord_num(p), p) for p in kept
-                     if _ord_num(p) is not None
-                     and not _is_enum_unit(p)
-                     and not _conditions_enumeration(query, p)]
-            _nums = [n for n, _ in _ords]
+            # v232 sequence counts every ordinal item: bare
+            # «اول: عاقل بودن» (extractive lost «شرط») beside
+            # «شرط دوم: ایمان…» is one list, not a scattered
+            # ordinal — dropping اول headed شرایط صحت روزه
+            # with شرط دوم (diag v191-roze)
+            _ords_all = [(_ord_num(p), p) for p in kept
+                         if _ord_num(p) is not None
+                         and not _is_enum_unit(p)]
+            _ords = [(n, p) for n, p in _ords_all
+                     if not _conditions_enumeration(query, p)]
+            _nums = [n for n, _ in _ords_all]
             _consecutive = len(_nums) >= 2 and _nums == list(
                 range(_nums[0], _nums[0] + len(_nums)))
             _has_direct = any(
@@ -23779,9 +23837,15 @@ def _thin_supplement(query: str, result: dict, final: str,
                     _added_sents.append(sent_c)
                     _added_scores.append(_score_c)
                     added += 1
+                # v232 promotion replaces its near-duplicate
+                # twin, never duplicates it (شرط دوم fuller
+                # copy prepended over truncated twin shipped
+                # both, diag v191-roze)
                 _keep_h = [x for x in _pieces_h
                            if not _secondary_sentence(
-                               query, x)]
+                               query, x)
+                           and not _near_dup_of(
+                               x, _added_sents)]
                 out = ("بر اساس منابع: "
                        + " ".join(_added_sents + _keep_h))
                 print(f"thin supplement: +{added} sentences "
@@ -23883,7 +23947,8 @@ def _thin_supplement(query: str, result: dict, final: str,
                     or _direct_head_score(
                         query, _pieces_t[0]) < 8)):
             _keep_t = [x for x in _pieces_t
-                       if not _secondary_sentence(query, x)]
+                       if not _secondary_sentence(query, x)
+                       and not _near_dup_of(x, _added_sents)]
             # v189: remedy principle is body, never head —
             # definition/ruling opens, برائت ذمه follows
             _added_sents.sort(
@@ -23918,6 +23983,30 @@ def _head_direct_first(query: str, ans: str) -> str:
         pieces = _atomic_enum_pieces(pieces)
         if len(pieces) < 2:
             return ans
+        # v232 ordinal run opens at its first item: شرط دوم
+        # (direct 48) headed شرایط صحت روزه over «اول: عاقل
+        # بودن» (-19, extractive lost «شرط») although both
+        # items of one list were present — a conditions
+        # answer never opens mid-list when item 1 is there
+        if any(w in (query or "") for w in ("شرایط", "شروط")):
+            def _ord_head(p):
+                m = re.match(
+                    r"\s*(?:شرط\s+|رکن\s+)?"
+                    r"(اول|دوم|سوم|چهارم|پنجم|ششم|هفتم|"
+                    r"هشتم|نهم|دهم)\s*[:：]", p or "")
+                return _ENUM_ORDINAL_V[m.group(1)] \
+                    if m else None
+            _h_ord = _ord_head(pieces[0])
+            if _h_ord == 1:
+                return ans
+            if _h_ord and _h_ord > 1:
+                _first_i = next(
+                    (i for i, p in enumerate(pieces)
+                     if _ord_head(p) == 1), None)
+                if _first_i:
+                    pieces.insert(
+                        0, pieces.pop(_first_i))
+                    return _prefix + " ".join(pieces)
         # v218 conditional-announcement head: «اگر فکر می‌کند
         # کسی با شرط بندی بازی می‌کند، بر او است که اعلامیه‌ای
         # نصب کند و در آن بیان کند شرط بندی از نظر شرعی جایز
@@ -24446,6 +24535,16 @@ def _dedupe_final_sentences(final: str) -> str:
                 r"\[[0-9۰-۹٠-٩]+\]", "", _p)).strip(" .؛")
             if _k and _k in _seen:
                 continue
+            # v232 near-duplicate twin (fuller شرط دوم +
+            # truncated copy, overlap 1.0) — exact match
+            # missed it; keep the longer twin in place
+            _dup_i = next(
+                (i for i, _o in enumerate(_out)
+                 if _near_dup_of(_p, [_o])), None)
+            if _dup_i is not None:
+                if len(_p) > len(_out[_dup_i]):
+                    _out[_dup_i] = _p
+                continue
             _seen.add(_k)
             _out.append(_p)
         if len(_out) == len(_pieces):
@@ -24825,6 +24924,9 @@ def answer_question(query: str, mode: str = "fast",
                             _fin_c, cached["hits"] = _head_c
                     _fin_c = _final_topic_guard(
                         query, _pre_c, _fin_c)
+                    if _fin_c != NOT_FOUND:
+                        _fin_c = _dedupe_final_sentences(
+                            _fin_c)
                     if _fin_c == NOT_FOUND:
                         # v197: a cached answer pruned/refused
                         # by today's gates must rebuild fresh,
@@ -25629,10 +25731,13 @@ def answer_question(query: str, mode: str = "fast",
             # 283->475); re-run head repair on the shipped
             # text
             _final = _head_direct_first(query, _final)
-            _final = _dedupe_final_sentences(_final)
             _final = _drop_author_meta_sentences(_final)
             _final = _final_topic_guard(
                 query, _pre_final, _final)
+            # v232 dedupe LAST: guard/supplement re-adds
+            # must not ship a twin past it
+            if _final != NOT_FOUND:
+                _final = _dedupe_final_sentences(_final)
             if _final == NOT_FOUND and len(_pre_final) >= 300:
                 # junk-guard refusal rescue (v186, generalized
                 # v188): prune can leave a junk body the thin
