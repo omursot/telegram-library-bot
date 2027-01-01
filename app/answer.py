@@ -10785,17 +10785,30 @@ def _suffix_candidates(t0: str) -> list:
         # question (2026-12-18 profile)
         global _SUFFIX_INDEX
         if _SUFFIX_INDEX is None and _VOCAB200:
-            _SUFFIX_INDEX = {}
+            # build locally, publish once: assigning the empty
+            # dict first let parallel cleaning threads see a
+            # half-built index and re-sort the whole vocabulary
+            # per fragment (profile 2027-01-01)
+            _idx: dict = {}
             for _t in _VOCAB200:
                 if len(_t) >= 2:
-                    _SUFFIX_INDEX.setdefault(_t[-2:], []).append(_t)
+                    _idx.setdefault(_t[-2:], []).append(_t)
+            # presort each bucket by df once: collecting the
+            # first 12 matches in bucket order equals sorting
+            # all matches per fragment
+            for _b in _idx.values():
+                _b.sort(key=lambda _t: -_VOCAB200[_t])
+            _SUFFIX_INDEX = _idx
         _pool = (_SUFFIX_INDEX.get(nt0[-2:], []) if _SUFFIX_INDEX
-                 else _VOCAB200)
-        out = sorted(
-            (t for t in _pool
-             if t != nt0 and t.endswith(nt0)
-             and len(t) <= len(nt0) + 4),
-            key=lambda t: -_VOCAB200[t])[:12]
+                 else sorted(_VOCAB200,
+                             key=lambda _t: -_VOCAB200[_t]))
+        out = []
+        for t in _pool:
+            if t != nt0 and t.endswith(nt0) \
+                    and len(t) <= len(nt0) + 4:
+                out.append(t)
+                if len(out) >= 12:
+                    break
     except Exception:
         out = []
     if len(_SUFFIX_CANDS) > 4096:
@@ -15481,7 +15494,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 241  # v184: thin-supplement exception shape + repair-before-drop + scan dedupe
+_ANSWER_LOGIC_VERSION = 242  # v185: suffix-index presort + atomic publish (speed)
 
 _CACHE_PURGED = [False]
 
