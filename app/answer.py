@@ -1880,8 +1880,13 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
             b += 3.0
         # direct-shape sentences (rare topic bound to its
         # ruling/definition/narrative) outrank neighbouring
-        # rulings in the global ranking, not only at head time
-        b += 0.35 * max(0.0, _direct_head_score(query, s))
+        # rulings in the global ranking, not only at head time;
+        # v193 signed: a negative direct score (generic-only
+        # or incidental binding) must demote at pick time too,
+        # or the generic sentence enters the pool and no head
+        # reorder can remove it from the body
+        b += 0.35 * max(-20.0, min(20.0,
+                                   _direct_head_score(query, s)))
         return b
     # v182: owner priority (Persian, books before articles,
     # Ahmed/Ansar books first) weighs sentence selection itself,
@@ -2028,9 +2033,19 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                       f"«{_qt}» sentence", flush=True)
         for _qt in sorted(q - _qcovered):
             _want = {_qt} | set(_SYNONYMS.get(_qt, []))
+            # v193: covering a generic/act anchor (مرد/پوشیدن)
+            # never resurrects a sentence binding no specific
+            # noun anchor
+            _bind_u = [t for t, w in _binding_anchors(query)
+                       if w >= 1.0]
             _cand = next((p for p in _by_score
                           if _sent_key(p[0]) not in _kept_keys
-                          and _dtoks(p[0]) & _want), None)
+                          and _dtoks(p[0]) & _want
+                          and (not _bind_u or any(
+                              _dtoks(p[0]) & _anchor_forms(t)
+                              or t in p[0] for t in _bind_u)
+                              or _facet_carrying(query, p[0]))),
+                         None)
             if _cand is not None:
                 uniq.append((_cand[0], _cand[1]))
                 _kept_keys.add(_sent_key(_cand[0]))
@@ -2164,6 +2179,22 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                     if _ft not in _dt:
                         continue
                     if _secondary_sentence(query, _s):
+                        continue
+                    # v193: a facet append binding none of
+                    # the specific noun anchors is generic
+                    # filler (گردنبند/شلوار appended under
+                    # طلا on جایز/پوشیدن alone); facet terms
+                    # that are anchor synonyms (دینار) bind
+                    # through their forms and stand
+                    _bind_f = [t for t, w in
+                               _binding_anchors(query)
+                               if w >= 1.0]
+                    if _bind_f and not any(
+                            _dt & _anchor_forms(t)
+                            or t in _s for t in _bind_f) \
+                            and not _facet_carrying(query, _s) \
+                            and not _facet_principle(
+                                query, set(content_tokens(_s))):
                         continue
                     # a generic facet word (شرایط/شروط/صحت)
                     # must bind the asked topic in the same
@@ -3490,7 +3521,8 @@ _MEANING_VOCAB = {"یعنی", "مراد", "مقصود", "تفسیر", "آیه",
                   "عطا", "هلاکت", "ابابیل", "پناه", "شر",
                   "یتیم", "مسکین", "فتح", "پیروزی", "زلزله",
                   "حطمه", "عیب", "طعن", "مال", "ثروت",
-                  "تکاثر", "قبر", "همان"}
+                  "تکاثر", "قبر", "همان", "محافظت", "حفظ",
+                  "حسادت", "معوذتین", "اعوذ", "وسواس"}
 
 
 def _interpretation_intent(query: str) -> bool:
@@ -4891,6 +4923,171 @@ def _rarest_anchor(query: str) -> str | None:
     return out
 
 
+# --- v193 binding anchors -----------------------------------
+# Fresh set v153: heads/bodies bound only the question's
+# common or act words (پوشیدن/مرد headed طلا, ارث alone headed
+# ارث دختر, خوابیدن+صبح headed by a روزه ruling, تقیه mentioned
+# only concessively in a ریش ruling, اخلاص-as-concept headed
+# سوره اخلاص) while sentences binding the specific topic
+# anchor sat in the pool or library. One general mechanism:
+# the question's specific noun anchors (not facet/shape/
+# ruling words, not library-common words, act infinitives
+# only weakly when a noun anchor exists) are the binding
+# anchors; a sentence's directness, evidence qualification,
+# body retention and supplement candidacy all judge coverage
+# of those anchors (in literal/base/synonym forms), never
+# coverage of the generic words alone. No binding anchors
+# (وصیت پیامبر, شرایط نماز: every anchor library-common)
+# means no constraint, so those answers stand as before.
+_BINDING_CACHE: dict[str, list] = {}
+
+_GENERIC_ANCHORS = (
+    _TOPIC_FACET_WORDS | _COND_Q_WORDS | _RULING_WORDS | {
+        "سوره", "تفسیر", "حکم", "حکمی", "معنای", "معنی",
+        "مراد", "تعریف", "فضیلت", "ثواب", "خواص", "کتاب",
+        "قرآن", "حضرت", "امام", "اسلام", "الإسلام", "شرائع",
+        "چیست", "چگونه", "چطور", "کجا", "کجاست", "چرا",
+        "کدام", "چند", "چه", "آیا", "برای", "بعد", "قبل",
+        "هنگام", "مورد", "درباره", "موضوع", "مسئله", "مسأله",
+    })
+
+
+def _is_act_infinitive(t: str) -> bool:
+    """Persian infinitive act word (پوشیدن/خوابیدن/تراشیدن/
+    خواندن): the act facet of a ruling question, not its
+    topic when a noun anchor names the thing ruled on."""
+    return len(t or "") >= 5 and (t or "").endswith(
+        ("یدن", "تن", "دن"))
+
+
+def _binding_anchors(query: str) -> list:
+    """[(anchor, weight)] specific topic anchors, rarest
+    first. Noun anchors weigh 1; an act infinitive weighs
+    0.35 when a noun anchor exists (پوشیدن beside طلا),
+    else 1 (the act itself is the topic)."""
+    if query in _BINDING_CACHE:
+        return _BINDING_CACHE[query]
+    _df0 = _DF_TRANSIENT_COUNT[0]
+    _nb_b = _named_book(query)
+    _title_b = set(_nb_b[0].split()) if _nb_b else set()
+    cands = []
+    for t in _anchor_tokens(query):
+        if t in _GENERIC_ANCHORS or t in _title_b:
+            continue
+        _df_t = _token_df(t)
+        if _DF_TRANSIENT_COUNT[0] != _df0:
+            cands.append(t)  # unknown DF: syntactic topic
+        elif 0 < _df_t <= 10000:
+            cands.append(t)
+    if _primary_topic_anchor(query) == "مصافحه" \
+            and "مصافحه" not in cands:
+        cands = ["مصافحه"]
+    nouns = [t for t in cands if not _is_act_infinitive(t)]
+    out = [(t, 1.0 if (not nouns or t in nouns) else 0.35)
+           for t in cands]
+    out.sort(key=lambda x: _token_df(x[0]))
+    if _DF_TRANSIENT_COUNT[0] == _df0:
+        if len(_BINDING_CACHE) > 256:
+            _BINDING_CACHE.clear()
+        _BINDING_CACHE[query] = out
+    return out
+
+
+def _anchor_forms(t: str) -> set:
+    forms = {t, "ال" + t}
+    if t.endswith("ی") and len(t) >= 4:
+        forms.add(t[:-1])
+        forms |= {x for x in _SYNONYMS.get(t[:-1], [])
+                  if " " not in x}
+    forms |= {x for x in _SYNONYMS.get(t, []) if " " not in x}
+    if t == "مصافحه":
+        forms |= {"لمس", "دست"}
+    return forms
+
+
+def _binding_coverage(query: str, s: str,
+                      toks: set | None = None) -> tuple:
+    """(covered_weight, total_weight, covered_anchors):
+    how much of the question's specific topic this sentence
+    actually binds, in any source form."""
+    bind = _binding_anchors(query)
+    if not bind:
+        return (0.0, 0.0, [])
+    if toks is None:
+        toks = _stem_forms(set(content_tokens(
+            re.sub(r"\[[0-9۰-۹٠-٩]+\]", " ", s or ""))))
+    covered, cov_w = [], 0.0
+    for t, w in bind:
+        if toks & _anchor_forms(t) or t in (s or ""):
+            covered.append(t)
+            cov_w += w
+    return (cov_w, sum(w for _, w in bind), covered)
+
+
+def _incidental_only(query: str, s: str,
+                     covered: list) -> bool:
+    """Every covered binding anchor is mentioned only
+    concessively/subordinately («با تیغ جایز نیست حتی اگر از
+    روی تقیه باشد» headed حکم تقیه: the ruling is about ریش,
+    تقیه is the conceded circumstance, not the subject).
+    A conditional subject («اگر نذر کند…») is not incidental:
+    only concessive frames count."""
+    if not covered:
+        return False
+    _s = s or ""
+    for t in covered:
+        _forms = [re.escape(f) for f in _anchor_forms(t)
+                  if len(f) >= 3]
+        if not _forms:
+            return False
+        _alt = "(?:" + "|".join(_forms) + ")"
+        # a non-concessive mention anywhere stands
+        _mentions = list(re.finditer(_alt, _s))
+        if not _mentions:
+            return False
+        for _m in _mentions:
+            _pre = _s[max(0, _m.start() - 40):_m.start()]
+            if not re.search(
+                    r"(حتی اگر|اگرچه|از روی|به خاطر|به‌سبب|"
+                    r"به سبب|به‌خاطر|در حال|در حالت)\s*"
+                    r"[^.؛،]{0,24}$", _pre):
+                return False
+    return True
+
+
+def _generic_only(query: str, s: str) -> bool:
+    """Sentence binds none of the specific noun anchors and
+    carries no facet/principle shape: generic material that
+    must not head, fill or be restored into the body when
+    anchor-bound sentences exist (v193)."""
+    bind = [t for t, w in _binding_anchors(query) if w >= 1.0]
+    if not bind:
+        return False
+    _cov, _tot, covered = _binding_coverage(query, s)
+    if any(t in covered for t in bind):
+        return False
+    toks = set(content_tokens(s or ""))
+    return not _facet_carrying(query, s) and not (
+        toks & {"یاری", "معاونت", "کمک"}
+        and toks & {"ظالم", "گناه"})
+
+
+# fiqh chapters: a ruling sentence whose ruling subject is
+# another chapter (روزه‌اش باطل headed خوابیدن بعد از نماز
+# صبح) is neighbouring material however many anchors it
+# shares with the question
+_FIQH_CHAPTERS = {
+    "روزه", "حج", "خمس", "زکات", "اعتکاف", "طلاق", "ارث",
+    "نذر", "قسم", "کفاره", "رضاع", "ظهار", "نیابت",
+    "قربانی", "ذبح", "وضو", "غسل", "تیمم", "ازدواج",
+    "مهریه", "نفقه", "حضانت", "قصاص", "دیه", "وقف",
+    "هبه", "رهن", "ضمان", "وکالت", "شرکت", "مضاربه",
+    "شفعه", "اقرار", "جهاد", "امربه‌معروف", "نهی‌ازمنکر",
+    "احرام", "عمره", "طواف", "سعی", "رمی", "حلق",
+    "حیض", "نفاس", "جنابت", "استحاضه", "ربا",
+}
+
+
 _DIRECT_CACHE: dict[tuple, float] = {}
 
 
@@ -4934,6 +5131,44 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     if has_rare:
         sc += 4.0
     q = query or ""
+    # v193 binding coverage: generic-shape sentences carrying
+    # only common/act anchors (پوشیدن گردنبند برای مردان) must
+    # not outscore sentences binding the specific topic
+    # (طلا/دختر+ارث); partial coverage is demoted in
+    # proportion, full coverage rewarded, an incidental
+    # concessive mention (از روی تقیه) is not the subject,
+    # and another chapter's ruling subject (روزه‌اش باطل)
+    # is neighbouring material. Facet-principle sentences
+    # (یاری ظالم, لمس نامحرم, پشیمانی توبه) stand by shape.
+    _cov_w, _tot_w, _covered_b = _binding_coverage(
+        query, s, toks)
+    if _tot_w:
+        _frac_b = _cov_w / _tot_w
+        _principle_b = _facet_carrying(query, s) or (
+            toks & {"یاری", "معاونت", "کمک"}
+            and toks & {"ظالم", "گناه"})
+        if _frac_b >= 0.99:
+            sc += 4.0
+        elif not _principle_b and not _scope_intent(query):
+            sc -= 10.0 if _frac_b == 0 else 7.0 * (1 - _frac_b)
+        if _covered_b and _incidental_only(
+                query, s, _covered_b):
+            sc -= 18.0
+        # definitional statement of the binding anchor is a
+        # direct head for حکم/چیست alike («تقیه به معنی انجام
+        # کار با احتیاط می‌باشد» under حکم تقیه, v193)
+        if _covered_b and any(
+                re.search(re.escape(_f)
+                          + r"[^.؛]{0,30}(به معنی|یعنی|"
+                          r"عبارت است از|مراد از)", s or "")
+                for _t in _covered_b
+                for _f in _anchor_forms(_t) if len(_f) >= 3):
+            sc += 8.0
+        _other_ch = (_FIQH_CHAPTERS & toks) - set(
+            content_tokens(q))
+        if _other_ch and toks & _RULING_WORDS \
+                and not _principle_b:
+            sc -= 8.0
     if any(w in q for w in ("حکم", "خوردن", "کفاره")):
         if has_rare and toks & _RULING_WORDS:
             sc += 6.0
@@ -4995,12 +5230,46 @@ def _direct_head_score_raw(query: str, s: str) -> float:
             sc -= 8.0
         elif toks & _forms_c and (
                 toks & {"شرط", "شرایط", "شروط", "ارکان",
-                        "مبطلات", "مقدمات", "مقدمه"}
+                        "مبطلات", "مقدمات", "مقدمه", "صفات",
+                        "ویژگی", "عدالت", "اجتهاد", "فقاهت"}
                 or len(toks & {"نیت", "استطاعت", "وضو", "قبله",
-                               "ستر", "وقت", "طهارت"}) >= 2):
+                               "ستر", "وقت", "طهارت", "بلوغ",
+                               "عقل", "ایمان", "قصد", "اختیار",
+                               "پشیمانی", "ندامت", "عزم"}) >= 2):
             # واجب/صحیح/باطل alone made قضای نماز head score
-            # 12 like a conditions enumeration (v171)
-            sc += 5.0
+            # 12 like a conditions enumeration (v171).
+            # v193 proximity: the condition shape must bind
+            # the topic (شرایط قضاوت / نذر شرط کند), not merely
+            # co-occur in a narrative («قضاوت ننمود… شرایط
+            # اقامه عدل فراهم نشد» headed شرایط قضاوت)
+            _words_c = content_tokens(s or "")
+            _shape_i = [i for i, w in enumerate(_words_c)
+                        if w in {"شرط", "شرایط", "شروط",
+                                 "ارکان", "مبطلات", "مقدمات",
+                                 "مقدمه", "صفات"}]
+            _topic_i = [i for i, w in enumerate(_words_c)
+                        if w in _forms_c]
+            _cond_n = len(toks & {
+                "نیت", "استطاعت", "وضو", "قبله", "ستر",
+                "وقت", "طهارت", "بلوغ", "عقل", "ایمان",
+                "قصد", "اختیار", "پشیمانی", "ندامت", "عزم",
+                "عدالت", "اجتهاد", "فقاهت", "علم", "صیغه",
+                "قربت", "رجحان"})
+            if not _shape_i or _cond_n >= 1 or any(
+                    abs(i - j) <= 2
+                    for i in _shape_i for j in _topic_i):
+                sc += 5.0
+            else:
+                sc -= 6.0
+        elif toks & _forms_c and not (
+                toks & {"شرط", "شرایط", "شروط", "ارکان",
+                        "مبطلات", "مقدمات", "صفات", "باید",
+                        "لازم", "واجب", "صحیح", "باطل",
+                        "منعقد", "متوقف", "منوط"}):
+            # v193: a شرایط question headed by narrative
+            # mentioning the topic with no condition shape at
+            # all (عیسی قضاوت ننمود headed شرایط قضاوت)
+            sc -= 6.0
     # names-list question («به چه کسانی اشاره دارد و نام چه
     # کسانی آمده»): a sentence naming several of the people
     # is the direct head, a chapter listing is not (وصیت
@@ -5112,8 +5381,28 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         if re.search(r"سوره[\s\u200cی]*" + re.escape(_sn_h),
                      _s) and toks & {
                 "تفسیر", "یعنی", "مراد", "مقصود", "معنا",
-                "معنی", "فرموده", "آیه"}:
+                "معنی", "فرموده", "آیه", "پناه", "محافظت",
+                "حفظ", "شر", "حسادت", "معوذتین", "اعوذ"}:
             sc += 10.0
+        elif re.search(r"سوره[\s\u200cی]*" + re.escape(_sn_h),
+                       _s) or "معوذتین" in _s:
+            sc += 4.0
+        # v193: recitation instruction (بخوان/بنویس سه بار)
+        # and concept collocation (اخلاص در عبادت / اخلاص
+        # داشته باشد) name the surah/concept without stating
+        # its tafsir; neither heads a تفسیر سوره answer when
+        # سوره+name or verse/معوذتین material exists
+        if re.search(r"(بخوان|بنویس|تکرار کن|خواندن|نوشتن)",
+                     _s) and not (
+                toks & {"یعنی", "مراد", "مقصود", "تفسیر",
+                        "پناه", "محافظت", "شر"}):
+            sc -= 10.0
+        if not re.search(r"سوره[\s\u200cی]*"
+                         + re.escape(_sn_h), _s) and (
+                re.search(re.escape(_sn_h)
+                          + r"\s+(در|داشته|داشتن|دارد)\b", _s)
+                or re.search(r"(مخلصان|مخلصین)", _s)):
+            sc -= 22.0
         elif not re.search(
                 r"سوره[\s\u200cی]*" + re.escape(_sn_h),
                 _s) and any(x in _s for x in (
@@ -5292,7 +5581,12 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # is about اعتکاف, however direct its قضا tail sounds
     _subj_h = set(content_tokens(" ".join(_s.split()[:8])))
     _chapters_h = {"خمس", "زکات", "اعتکاف", "طلاق", "رضاع",
-                   "ربا", "نیابت", "قربانی", "ظهار", "ارث"}
+                   "ربا", "نیابت", "قربانی", "ظهار", "ارث",
+                   # v193 neighbouring chapter subject
+                   # («کفارۀ آن… دینار طلا» headed طلا)
+                   "کفاره", "حیض", "نفاس", "جنابت", "استحاضه",
+                   "روزه", "حج", "نذر", "قسم", "ازدواج",
+                   "مهریه", "وقف", "قصاص", "دیه"}
     if (_chapters_h & _subj_h) - set(content_tokens(q)):
         sc -= 10.0
     # v162 heads (live v161): salutation preamble, promo,
@@ -5524,6 +5818,27 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
         or (shared & rare and len(q) <= 2) \
         or (len(q) == 1 and len(shared) >= 1) \
         or specific_covered
+    # v193 binding gate: a ruling/conditions sentence binding
+    # none of the question's specific noun anchors is generic
+    # material (پوشیدن گردنبند برای مردان جایز است qualified
+    # حکم پوشیدن طلا on پوشیدن+مرد alone and filled the body
+    # while طلا sentences existed). Facet-principle,
+    # enumeration, scope and facet-carrying sentences stand
+    # by their shape; interpretation keeps its own gates.
+    if any(w in (query or "") for w in (
+            "حکم", "شرایط", "شروط", "کفاره")):
+        _bind_q = [(t, w) for t, w in _binding_anchors(query)
+                   if w >= 1.0]
+        if _bind_q and not any(
+                _stem_forms(toks) & _anchor_forms(t)
+                or t in (s or "") for t, _w in _bind_q) \
+                and not _facet_principle(query, toks) \
+                and not _facet_carrying(query, s) \
+                and not _conditions_enumeration(query, s) \
+                and not _scope_intent(query) \
+                and not (toks & {"یاری", "معاونت"}
+                         and toks & {"ظالم", "گناه"}):
+            return False
     # facet-principle shape qualifies outright (v180, see
     # below): token_ok may pass yet the sim floor refuse it
     if _facet_principle(query, toks) and not \
@@ -6201,6 +6516,12 @@ _SYNONYMS = {
     "ناس": ["معوذتین", "اعوذ", "وسواس"],
     "فلق": ["معوذتین", "اعوذ"],
     "پناه": ["معوذتین", "اعوذ"],
+    # v193 source vocabulary: conditions of قضاوت are stated
+    # as صفات قاضی, daughter's share as میراث/بنت
+    "قضاوت": ["قاضی", "قضا"],
+    "ارث": ["میراث", "ورثه", "ترکه"],
+    "دختر": ["بنت", "دختران"],
+    "نذر": ["ناذر", "منذور"],
 }
 
 # Facet vocabulary: the word(s) the sources use for the very
@@ -15997,7 +16318,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 249  # v192: کجاست question word, method/location shape qualifies, rare-topic final guard (بیت کوین)
+_ANSWER_LOGIC_VERSION = 250  # v193: binding anchors (specific noun coverage in head/body/evidence/supplement, incidental mention, surah concept/recitation, معوذتین guard)
 
 _CACHE_PURGED = [False]
 
@@ -18332,6 +18653,48 @@ def _prune_secondary(query: str, ans: str) -> str:
                             r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
                             r"هفتم|هشتم|نهم|دهم)\s*[:：]", p)
                         or _direct_head_score(query, p) > 6]
+        # v193 body binding: when anchor-bound sentences
+        # exist in the body, generic-only pieces (binding no
+        # specific noun anchor: گردنبند/صلیب/شلوار under طلا,
+        # نهی‌ازمنکر tail under نذر) are filler, not body.
+        # Facet/enumeration/ordinal continuations and clearly
+        # direct pieces stay; never empties the body.
+        _bind_p = [(t, w) for t, w in
+                   _binding_anchors(query) if w >= 1.0]
+        if _bind_p and len(kept) >= 3:
+            def _binds_noun(p):
+                _cov, _tot, _cov_a = _binding_coverage(
+                    query, p)
+                return any(t in _cov_a for t, _w in _bind_p)
+            if any(_binds_noun(p) for p in kept):
+                _kept_bn = [p for p in kept
+                            if _binds_noun(p)
+                            or _facet_carrying(query, p)
+                            # enumeration continuation item
+                            # («شرط دوم: ایمان…» under شرایط
+                            # روزه binds no روزه itself)
+                            or (set(content_tokens(p)) & {
+                                "شرط", "شرایط", "شروط"}
+                                and set(content_tokens(p)) & {
+                                    "ایمان", "عقل", "بلوغ",
+                                    "طهارت", "نیت", "قصد",
+                                    "اختیار", "عدالت",
+                                    "اجتهاد", "پشیمانی",
+                                    "ندامت", "عزم", "قربت",
+                                    "صیغه", "استطاعت"})
+                            or _conditions_enumeration(query, p)
+                            or (re.match(
+                                r"\s*(اول|دوم|سوم|چهارم|پنجم|"
+                                r"ششم|هفتم|هشتم|نهم|دهم)\s*[:：]",
+                                p) and set(content_tokens(p)) & {
+                                    "شرط", "شرایط", "شروط",
+                                    "طهارت", "قبله", "ستر",
+                                    "نیت", "وقت", "وضو",
+                                    "پشیمانی", "ندامت", "عزم",
+                                    "عدالت", "اجتهاد", "بلوغ",
+                                    "عقل", "ایمان", "قصد"})]
+                if _kept_bn:
+                    kept = _kept_bn
         # kafara body binding (غیبت local v176): کفاره of a
         # topic with no known subtype and no medium in the
         # library — body pieces naming neither the topic nor
@@ -18449,6 +18812,7 @@ def _prune_secondary(query: str, ans: str) -> str:
             _kept_norm = re.sub(r"\s+", " ", re.sub(
                 r"\[[0-9۰-۹٠-٩]+\]", "", " ".join(kept)))
             _dropped = [p for p in pieces if p not in kept
+                        and not _generic_only(query, p)
                         and not _secondary_sentence(query, p)
                         and not _near_dup_of(p, kept)
                         and _direct_head_score(query, p) >= 8
@@ -18570,6 +18934,12 @@ def _thin_supplement(query: str, result: dict, final: str,
             x for x in _SYNONYMS.get(prim, []) if " " not in x}
         if prim == "مصافحه":
             _prim_forms |= {"لمس"}
+        # v193: a supplement candidate binding a specific
+        # noun anchor (طلا, دختر) qualifies even when prim is
+        # the act word (پوشیدن) it never mentions
+        for _bt, _bw in _binding_anchors(query):
+            if _bw >= 1.0:
+                _prim_forms |= _anchor_forms(_bt)
         if interp_q and not cond_q and not ruling_q:
             # tafsir thin body (کوثر pruned to the نهر sentence
             # alone): search the meaning phrasings themselves;
@@ -18623,6 +18993,36 @@ def _thin_supplement(query: str, result: dict, final: str,
             for _o in _others:
                 specs.append((f"{prim} {_o} جایز نیست", 12))
                 specs.append((f"{prim} {_o} حرام", 12))
+        # v193: search the specific binding anchors too, not
+        # only prim (prim پوشیدن searched گردنبند rulings for
+        # طلا; prim ارث never searched دختر's share). Binding
+        # anchors together retrieve the sentence binding both.
+        _bind_s = [t for t, w in _binding_anchors(query)
+                   if w >= 1.0]
+        for _ba in _bind_s:
+            if _ba == prim:
+                continue
+            if cond_q:
+                specs += [(f"شرایط {_ba}", 12),
+                          (f"صفات {_ba} شرط", 12)]
+            elif interp_q and not ruling_q:
+                specs += [(f"سوره {_ba} یعنی مراد", 12),
+                          (f"{_ba} پناه محافظت شر", 12)]
+            else:
+                specs += [(f"{_ba} حرام است", 12),
+                          (f"حکم {_ba} جایز نیست", 12),
+                          (f"{_ba} سهم نصف ثلث", 12)]
+        if len(_bind_s) >= 2:
+            specs.append((" ".join(_bind_s[:3])
+                          + " حکم سهم شرط", 12))
+        for _ba in _bind_s:
+            for _syn_b in _SYNONYMS.get(_ba, []):
+                if " " in _syn_b:
+                    continue
+                if cond_q:
+                    specs.append((f"صفات {_syn_b} شرط عدالت", 12))
+                elif not (interp_q and not ruling_q):
+                    specs.append((f"{_syn_b} سهم حکم", 12))
         pool, seen = [], set()
         for ch, sc in list(result.get("hits") or []) + \
                 list(result.get("related") or []):
@@ -18643,7 +19043,8 @@ def _thin_supplement(query: str, result: dict, final: str,
                 and not _is_title_toc_chunk(ch)][:72]
         _shape = {"شرط", "شروط", "شرایط", "صحت", "مقدمات",
                   "مقدمه", "ارکان", "وجوب", "متوقف",
-                  "یعنی", "عبارت"}
+                  "یعنی", "عبارت", "صفات", "ویژگی", "باید",
+                  "لازم", "منعقد", "باطل", "صحیح"}
         # conditions vocabulary is topic-general, not only
         # prayer: توبه conditions are پشیمانی/ندامت/عزم/ترک
         # گناه (thin 259 chars, local v179) and حج/روزه/طلاق
@@ -18656,11 +19057,23 @@ def _thin_supplement(query: str, result: dict, final: str,
                        "ندامت", "عزم", "ترک", "گناه",
                        "بازگشت", "استغفار", "استطاعت",
                        "بلوغ", "قصد", "اختیار", "توانایی",
-                       "سلامت", "مریض", "حیض", "نفاس"}
+                       "سلامت", "مریض", "حیض", "نفاس",
+                       # v193 topic-general condition nouns
+                       # (قضاوت: عدالت/اجتهاد/علم; نذر:
+                       # صیغه/قصد قربت/رجحان)
+                       "عدالت", "اجتهاد", "فقاهت", "علم",
+                       "صیغه", "قربت", "رجحان", "مرد", "زن",
+                       "مسلمان", "شیعه", "حریت", "بینایی",
+                       "شنوایی", "گویایی", "کتابت", "حافظه"}
         _ruling_vocab = {"حرام", "حرمت", "حلال", "جایز",
                          "واجب", "مکروه", "مستحب", "گناه",
                          "توبه", "استغفار", "حلالیت",
-                         "نهی", "باطل"}
+                         "نهی", "باطل",
+                         # share/quantity ruling shape
+                         # (سهم دختر نصف ترکه states the
+                         # ruling with no ruling word, v193)
+                         "سهم", "نصف", "ثلث", "ربع", "سدس",
+                         "ثمن", "ترکه", "مقدار", "نصاب"}
         _qty_vocab = {"مقدار", "نصاب", "هزینه", "واجب", "خمس",
                       "زکات", "پنج", "یکم", "درصد", "معین",
                       "محاسبه", "کسر", "اضافه"}
@@ -18753,6 +19166,21 @@ def _thin_supplement(query: str, result: dict, final: str,
                             r"(جایز|می‌توان|میتوان|مشقت|"
                             r"اضطرار|ضرورت|مگر|دستکش|نباشد)",
                             s)))
+                # v193: binding prim alone (پوشیدن) is not
+                # enough when a specific noun anchor exists
+                # (طلا): the candidate must bind the noun
+                _bind_c = [t for t, w in
+                           _binding_anchors(query) if w >= 1.0]
+                if _bind_c and not any(
+                        _stem_forms(toks) & _anchor_forms(t)
+                        or t in s for t in _bind_c) \
+                        and not _remedy \
+                        and not _facet_carrying(query, s) \
+                        and not (_exc and prim in (
+                            ch.title or "")
+                            and any(t in (ch.title or "")
+                                    for t in _bind_c)):
+                    continue
                 if not (_stem_forms(toks) & _prim_forms) \
                         and prim not in s \
                         and not (prim == "مصافحه"
@@ -18858,6 +19286,12 @@ def _thin_supplement(query: str, result: dict, final: str,
                             else _qty_vocab if quantity_q
                             and not ruling_q
                             else _ruling_vocab))
+                # v193: full binding coverage outranks partial
+                # (دختر+ارث share over ارث-only وصیت material)
+                _cov_r, _tot_r, _ = _binding_coverage(
+                    query, s, _stem_forms(toks))
+                if _tot_r:
+                    rank += 12.0 * (_cov_r / _tot_r)
                 if re.search(r"(باطل|صحیح نیست|شرط است|"
                              r"شرط هست|حرام است|جایز نیست|"
                              r"متوقف)", s):
@@ -18891,7 +19325,7 @@ def _thin_supplement(query: str, result: dict, final: str,
             _head_sc_h = _direct_head_score(
                 query, _pieces_h[0]) if _pieces_h else -99
             _best_h = max(cands, key=lambda x: x[4])
-            if _best_h[4] < 15 or _best_h[4] < _head_sc_h + 3:
+            if _best_h[4] < 12 or _best_h[4] < _head_sc_h + 3:
                 return None
             cands = [_best_h]
         hits = list(result.get("hits") or [])
@@ -18948,8 +19382,8 @@ def _thin_supplement(query: str, result: dict, final: str,
         _head_sc_t = _direct_head_score(
             query, _pieces_t[0]) if _pieces_t else -99
         _promote_head = bool(_added_scores) and \
-            max(_added_scores) >= 15 and \
-            max(_added_scores) >= _head_sc_t + 3
+            max(_added_scores) >= 10 and \
+            max(_added_scores) >= _head_sc_t + 5
         if head_only or _promote_head or any(
                 _remedy_principle_sentence(query, x)
                 for x in _added_sents) or (
@@ -19440,7 +19874,14 @@ def _final_topic_guard(query: str, pre_final: str,
                         "مال", "حطمه", "نهر", "فاطمه", "خیر",
                         "هلاکت", "ابابیل", "پناه", "شر", "یتیم",
                         "مسکین", "فتح", "پیروزی", "زلزله",
-                        "زمین", "قبر", "تکاثر", "ثروت"}
+                        "زمین", "قبر", "تکاثر", "ثروت",
+                        # v193 معوذتین refuge material: the
+                        # library files فلق/ناس under معوذتین
+                        # protection, not «تفسیر سوره فلق»;
+                        # thin-collapse turned that found
+                        # material into a false refusal
+                        "محافظت", "حفظ", "حسادت", "معوذتین",
+                        "اعوذ", "وسواس", "جن", "صمد", "احد"}
             # explicit «در تفسیر سوره‌ی عصر فرموده‌ای: (انسان،
             # علی بن ابی‌طالب است و در زیان و خسران…)» binds
             # the surah to its tafsir without a listed meaning
@@ -19454,7 +19895,10 @@ def _final_topic_guard(query: str, pre_final: str,
                     and set(content_tokens(_x)) & {
                         "تفسیر", "معنا", "معنی", "فرموده",
                         "یعنی", "مراد", "مقصود", "خسران",
-                        "زیان"})
+                        "زیان", "پناه", "محافظت", "حفظ",
+                        "شر", "حسادت", "معوذتین"})
+                or ("معوذتین" in _x and _sn_g in _x
+                    and set(content_tokens(_x)) & _meaning)
                 for _x in split_sentences(final or ""))
             _facet_g = {t for grp in _FACET_TERMS.get(_sn_g, [])
                         for t in grp}
@@ -20204,6 +20648,7 @@ def answer_question(query: str, mode: str = "fast",
                             split_sentences(_pre_final)
                             if x.strip() and _sent_key(x)
                             not in _have
+                            and not _generic_only(query, x)
                             and not _secondary_sentence(query, x)
                             and not _near_dup_of(
                                 x, split_sentences(_final))

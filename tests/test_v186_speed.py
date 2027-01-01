@@ -60,4 +60,4 @@ def test_normalize_and_clean_tok_unchanged():
 
 
 def test_logic_version_bumped():
-    assert A._ANSWER_LOGIC_VERSION == 249
+    assert A._ANSWER_LOGIC_VERSION == 250

@@ -19,4 +19,4 @@ def test_generic_istighfar_other_kafara():
         q, "مسئلة دوم: کفاره غیبت استغفار برای غیبت‌شونده است.")
 
 def test_logic_version_bumped():
-    assert A._ANSWER_LOGIC_VERSION == 249
+    assert A._ANSWER_LOGIC_VERSION == 250
