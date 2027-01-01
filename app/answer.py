@@ -3478,6 +3478,17 @@ def _other_kafara_sentence(query: str, s: str) -> bool:
         if _present0 and _topic0 and not (_topic0 & toks) \
                 and not any(t in (s or "") for t in _topic0):
             return True
+        # sixty-poor / free-a-slave / two-months shape is the
+        # روزه/ظهار expiation even when روزه is glyph-split
+        # («دو ماه روز ۀ پیاپی… اطعام شصت مسکین» headed غیبت,
+        # v171 local) and no subtype token survives
+        if _topic0 and not (_topic0 & toks) \
+                and not any(t in (s or "") for t in _topic0) \
+                and (toks & {"شصت", "۶۰", "60"}) \
+                and (toks & {"مسکین", "مساکین", "فقیر", "فقرا"}) \
+                and ("آزاد کردن بنده" in (s or "")
+                     or "دو ماه" in (s or "")):
+            return True
         return False
     if asked & {"قسم", "نذر"}:
         asked |= {"قسم", "نذر"}
@@ -3705,7 +3716,9 @@ def _secondary_sentence(query: str, s: str) -> bool:
     # named surah, asked surah absent, is not this tafsir
     _sm_s = re.search(r"سوره[\s\u200c]*([\u0600-\u06FF]+)",
                       query or "")
-    if _sm_s and "تفسیر" in (query or ""):
+    if _sm_s and any(w in (query or "") for w in (
+            "تفسیر", "معنای", "معنی", "درباره چه", "چه حادثه",
+            "یعنی")):
         _other_surahs = set(re.findall(
             r"سوره[\s\u200c\u0640]*([\u0600-\u06FF]+)",
             s or "")) - {_sm_s.group(1)}
@@ -3730,11 +3743,22 @@ def _secondary_sentence(query: str, s: str) -> bool:
     _pm_s = [w.strip("،,.:؛؟") for w in re.findall(
         r"نماز\s+([^\s،,.:؛؟]+)", s or "")]
     _pm_s = [w for w in _pm_s if w in _prayers]
+    if "قضای نماز" in (s or "") or "نماز قضا" in (s or ""):
+        _pm_s.append("قضا")
     _pm_q = {w.strip("،,.:؛؟") for w in re.findall(
         r"نماز\s+([^\s،,.:؛؟]+)", query or "")}
     _pm_q = {w for w in _pm_q if w in _prayers}
     if _pm_q and _pm_s and not (set(_pm_s) & _pm_q) and not (
             _stoks & _pm_q):
+        return True
+    # generic prayer-conditions question («شرایط صحت نماز»):
+    # a named-prayer ruling (قضای نماز/نماز جمعه) with no
+    # conditions vocabulary is not the enumeration (v171)
+    if not _pm_q and _pm_s and "شرایط" in (query or "") \
+            and "نماز" in (query or "") and not (
+            _stoks & {"طهارت", "قبله", "ستر", "نیت", "شروط",
+                      "ارکان", "شرایط", "وقت", "وضو", "غسل",
+                      "تیمم", "لباس", "مکان"}):
         return True
     # example / opinion-survey openings («بهعنوان مثال اگر
     # سرمایه گذاری… سهام» headed توبه; «نظر دوم: تعدادی از
@@ -3872,7 +3896,9 @@ def _secondary_sentence(query: str, s: str) -> bool:
     # و الم نشرح، و سوره‌ی فیل و لایلاف» / «خواندن بسم الله
     # بین این دو واجب است» filled فیل body, v168): pairing
     # partners named, no tafsir meaning stated
-    if "تفسیر" in (query or "") and "سوره" in (query or "") \
+    if "سوره" in (query or "") and any(w in (query or "")
+            for w in ("تفسیر", "معنای", "معنی", "درباره چه",
+                      "چه حادثه", "یعنی")) \
             and any(x in (s or "") for x in (
                 "دو سوره", "بسم الله بین", "یک سوره است",
                 "یک سوره هستند", "متصل است")) and not (
@@ -4424,6 +4450,16 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
     for parts in compound_parts(query):
         if not parts <= toks:
             shared -= parts
+    # quoted verse words («إنا عرضنا الأمانة») are citation,
+    # not topic: demanding عرضنا/الامانه in the definition
+    # sentence false-refused امانت (v171 local) although
+    # «امانت، امامت و ولایت ولیّ خدا است» is in the library
+    _quoted = set()
+    for _qm in re.findall(r"[«\"]([^»\"]+)[»\"]", query or ""):
+        _quoted |= set(content_tokens(_qm))
+    _prim_q = _primary_topic_anchor(query)
+    if _prim_q and _prim_q not in _quoted:
+        q = q - _quoted
     rare = {t for t in q if _token_df(t) <= 300}
     # discriminating words (df <= ~1% of chunks): covering all
     # of them is topical evidence even when the question's
@@ -4456,6 +4492,14 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
                     "یعنی", "يعني", "مراد", "مقصود", "عبارت",
                     "دلالت"}) and not _secondary_sentence(
                         query, s):
+            return True
+        if any(w in (query or "") for w in (
+                "یعنی", "معنای", "معنی", "مراد", "تعریف")) \
+                and _prim_q and shared \
+                and (s or "").lstrip().startswith(_prim_q) \
+                and (toks & {"یعنی", "مراد"}
+                     or " است" in (s or "")) \
+                and not _secondary_sentence(query, s):
             return True
         # catalog ruling («خرگوش‌سانان … مکروه است»): a rare
         # anchor + a ruling word in one sentence IS the direct
@@ -4513,6 +4557,16 @@ def _sentence_qualifies_raw(query: str, s: str) -> bool:
         return True
     if _conditions_enumeration(query, s):
         return True  # enumeration shape outranks the sim floor
+    # meaning question + topic-initial definition («امانت،
+    # امامت و ولایت ولیّ خدا است»): no یعنی word, sim in
+    # mention territory, yet it IS the definition (v171)
+    if any(w in (query or "") for w in (
+            "یعنی", "معنای", "معنی", "مراد", "تعریف")) \
+            and _prim_q and (s or "").lstrip().startswith(_prim_q) \
+            and (toks & {"یعنی", "مراد", "عبارت"}
+                 or " است" in (s or "")) \
+            and not _secondary_sentence(query, s):
+        return True
     # Mention is not answer: «رئیس جمهور آمریکا بوش…» shares
     # every query word yet only mentions the topic in passing.
     # On the unjudged path a qualifying sentence must also be
@@ -4875,6 +4929,11 @@ def _syn_match(s: str, syns) -> bool:
     if toks & set(syns):
         return True
     from .normalize import normalize as _norm
+    # Arabic-script synonyms (الفيل/الكوثر with ي) never
+    # matched normalized tokens (الفیل) — normalize both
+    if {_norm(t) for t in toks} & {_norm(x) for x in syns
+                                   if " " not in x}:
+        return True
     ns = _norm(s)
     return any(" " in syn and _norm(syn) in ns for syn in syns)
 
@@ -4967,6 +5026,7 @@ _SYNONYMS = {
     "ذبح": ["تذکیه", "الذبح", "التذكية"],
     "اجاره": ["کرایه", "الإجارة", "الاجارة"],
     "فیل": ["الفيل", "اصحاب فیل"],
+    "امانت": ["الأمانة", "الامانه"],
     "نجس": ["نجاست", "النجاسة"],
     "لباس": ["ثوب", "پوشش"],
     "قیام": ["خروج", "اصلاح", "نهضت", "حاکمیت خدا"],
@@ -5029,6 +5089,8 @@ _FACET_TERMS = {
     "ماعون": [("یتیم", "مسکین")],
     "توبه": [("پشیمانی", "ندامت")],
     "یونس": [("ماهی", "حوت")],
+    "فیل": [("هلاکت", "ابابیل", "ابرهه", "حبشه")],
+    "امانت": [("امامت", "ولایت")],
 }
 
 
@@ -5060,7 +5122,10 @@ def _synonym_expansions(query: str) -> list[str]:
             "تعریف")) and not (
             "سوره" in (query or "") and "تفسیر" in (query or "")
             ) and not (set(content_tokens(query)) & {
-                "شرایط", "شرط", "وجوب", "صحت"}):
+                "شرایط", "شرط", "وجوب", "صحت"}) and not (
+            "سوره" in (query or "") and any(w in (query or "")
+            for w in ("معنای", "معنی", "درباره چه", "چه حادثه",
+                      "یعنی"))):
         _def_toks = [t for t in sorted(
             set(content_tokens(query)), key=lambda t: _token_df(t))
             if t not in _QUESTION_WORDS
@@ -5069,8 +5134,7 @@ def _synonym_expansions(query: str) -> list[str]:
                           "امام", "چه", "چی", "است", "دارد")
             and 0 < _token_df(t) <= _specific_df_cap()][:1]
         for _dt in _def_toks:
-            out += [f"{_dt} یعنی", f"مراد از {_dt}",
-                    f"{_dt} عبارت است از", f"معنى {_dt}"]
+            out += [f"{_dt} یعنی", f"مراد از {_dt}"]
     if "عرش" in (query or ""):
         out += ["الرحمن على العرش استوى",
                 "العرش يعني بناء عرش الله هو الخلق",
@@ -5183,6 +5247,10 @@ def _synonym_expansions(query: str) -> list[str]:
                 out += [f"شرایط {_t}", f"ارکان {_t}",
                         f"مبطلات {_t}", f"شرایط صحت {_t}",
                         f"{_t} صحیح است", f"شروط {_t}"]
+        if "نماز" in (query or "") and "شرایط" in (query or ""):
+            out = ["شرایط صحت نماز طهارت قبله ستر وقت نیت",
+                   "شروط نماز طهارت استقبال قبله",
+                   "مقدمات نماز طهارت قبله ستر عورت"] + out
         if "وضو" in (query or ""):
             out += ["شرایط صحت وضو نیت ترتیب موالات",
                     "وضو باطل می‌شود"]
@@ -5211,10 +5279,12 @@ def _synonym_expansions(query: str) -> list[str]:
     # tafsir (2026-12-28); the named surah's own tafsir chapter
     # tops «تفسیر سوره فیل»/«سوره الفيل» phrasings
     _surah_m = re.search(r"سوره\s+([\u0600-\u06FF]+)", query or "")
-    if _surah_m and "تفسیر" in (query or ""):
+    if _surah_m and any(w in (query or "") for w in (
+            "تفسیر", "معنای", "معنی", "درباره چه", "چه حادثه",
+            "یعنی", "درباره چیست")):
         _sn = _surah_m.group(1)
-        out += [f"تفسیر سوره {_sn}", f"سوره {_sn} تفسیر",
-                f"تفسير سورة {_sn}"]
+        out = [f"تفسیر سوره {_sn}", f"سوره {_sn} تفسیر",
+               f"تفسير سورة {_sn}"] + out
         # ال-form only when it is not the everyday word
         # (الناس = مردم df 22169: 170 noise chunks, v123)
         if not _sn.startswith("ال") and \
@@ -14484,7 +14554,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 228  # v171 final-guard facet/who-is exceptions, primary و-strip, نماز عید secondary
+_ANSWER_LOGIC_VERSION = 229  # v172 quoted-verse rare exclusion, definitional copula, surah-meaning intent, syn normalize, other-kafara amount, generic نماز conditions
 
 _CACHE_PURGED = [False]
 
@@ -17114,6 +17184,39 @@ def _final_topic_guard(query: str, pre_final: str,
     answers that legitimately lack the literal topic stand.
     """
     try:
+        # surah-tafsir junk guard: no sentence binds the named
+        # surah to meaning vocabulary => honest refusal beats
+        # grammar/other-surah filler (همزه v172 local shipped
+        # 1712 chars with zero همزه/لمزه meaning)
+        _sm_g = re.search(r"سوره\s+([\u0600-\u06FF]+)",
+                          query or "")
+        if _sm_g and any(w in (query or "") for w in (
+                "تفسیر", "معنای", "معنی", "یعنی", "درباره چه")):
+            _sn_g = _sm_g.group(1)
+            _meaning = {"یعنی", "مراد", "مقصود", "عیب", "طعن",
+                        "مال", "حطمه", "نهر", "فاطمه", "خیر",
+                        "هلاکت", "ابابیل", "پناه", "شر", "یتیم",
+                        "مسکین", "فتح", "پیروزی", "زلزله",
+                        "زمین", "قبر", "تکاثر", "ثروت"}
+            _bound = any(
+                (_sn_g in _x or ("ال" + _sn_g) in _x)
+                and (set(content_tokens(_x)) & _meaning)
+                for _x in split_sentences(final or ""))
+            _facet_g = {t for grp in _FACET_TERMS.get(_sn_g, [])
+                        for t in grp}
+            if not _bound and not (
+                    _facet_g & set(content_tokens(final or ""))):
+                return NOT_FOUND
+        # prayer-conditions junk guard: شرایط صحت نماز answer
+        # with <2 conditions vocabulary items is neighbouring
+        # fiqh filler, not the enumeration (v172 local)
+        if "شرایط" in (query or "") and "نماز" in (query or ""):
+            _cond_vocab = {"طهارت", "قبله", "ستر", "وقت", "نیت",
+                           "وضو", "غسل", "تیمم", "لباس", "مکان",
+                           "استقبال", "عورت"}
+            if len(_cond_vocab & set(
+                    content_tokens(final or ""))) < 2:
+                return NOT_FOUND
         prim = _primary_topic_anchor(query)
         if not prim or _token_df(prim) > 10000:
             return final
