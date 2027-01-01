@@ -3,6 +3,10 @@ import re
 def split_sentences(text: str) -> list[str]:
     # Urdu/Arabic full-stop variants are sentence boundaries too
     text = (text or "").replace("۔", ".").replace("․", ".")
+    # v221 ellipsis inside parenthesis («اول: غنایم جنگی…
+    # (مانند سلاح دشمن و...) دوم:…») split at "...) " and
+    # display gate dropped enumeration heads whole (خمس)
+    text = text.replace("...", "…").replace("..", "…")
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return []

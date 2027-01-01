@@ -3514,6 +3514,52 @@ def _identity_named(query: str, s: str) -> bool:
     return False
 
 
+def _identity_referent_named(query: str, s: str) -> bool:
+    """v221 explicit equation only: naming, همان+name, or
+    reverse name-before-topic+copula («امریکا آن مسیح دجال
+    است»). Bare topic+predicate («دجال شکارچی شکار است»,
+    «کلمه دجال را کمتر کسی است») names no referent and
+    saturated head score at 11.0 tied with the clean
+    identity sentence."""
+    if not _identity_shaped(s):
+        return False
+    if re.search(r"نام(ش| او| دارد|شان)|معروف به", s or ""):
+        return True
+    q = _anchor_tokens(query)
+    _toks_s = (s or "").split()
+    for _ti, _tt in enumerate(_toks_s):
+        if _frag_tok(_tt) == "همان" and _ti + 1 < len(_toks_s):
+            _name = _frag_tok(_toks_s[_ti + 1])
+            if _name in ("طوری", "کاری", "گونه", "شکل",
+                         "صورت", "ترتیب", "نحو", "طور", "جا",
+                         "وقت", "زمان", "روز", "شب"):
+                continue
+            if _token_df(_name) <= 3000 \
+                    and not _is_verbish(_name) and any(
+                    _frag_tok(_x) in (
+                        "است", "بود", "هستند", "هست",
+                        "می‌باشد", "میباشد", "می‌شود",
+                        "میشود", "نیست")
+                    for _x in _toks_s[_ti + 2:_ti + 5]):
+                return True
+    _ct = [_frag_tok(x) for x in _toks_s]
+    for _ti, _tt in enumerate(_ct):
+        if _tt not in q:
+            continue
+        if _ti + 1 < len(_ct) and _ct[_ti + 1] in (
+                "است", "بود", "هستند", "می‌باشد", "میباشد",
+                "می‌شود", "میشود", "نیست"):
+            _before = [x for x in _ct[max(0, _ti - 4):_ti]
+                       if x not in q and len(x) >= 3
+                       and x not in ("آن", "این", "همان",
+                                     "مسیح", "حضرت", "امام")
+                       and _token_df(x) <= 20000
+                       and not _is_verbish(x)]
+            if _before:
+                return True
+    return False
+
+
 _QUALIFIES_CACHE: dict[tuple, bool] = {}
 
 
@@ -5046,7 +5092,15 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
             "یعنی")):
         _other_surahs = set(re.findall(
             r"سوره[\s\u200c\u0640]*([\u0600-\u06FF]+)",
-            s or "")) - {_sm_s.group(1)}
+            s or "")) - {_sm_s.group(1),
+                         # v221 alt name is same surah
+                         {"اخلاص": "توحید", "توحید": "اخلاص",
+                          "حمد": "فاتحه", "فاتحه": "حمد",
+                          "دهر": "انسان",
+                          "انسان": "دهر"}.get(_sm_s.group(1), ""),
+                         # سوره‌ی captures ی; باقی سوره شرح
+                         # captures شرح — neither is a name
+                         "ی", "شرح", "توضیح", "مبارکه"}
         if _other_surahs and _sm_s.group(1) not in (s or ""):
             return True
         # recitation-fiqh pairing («سوره ضحی و لم نشرح یک
@@ -5539,6 +5593,27 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
     # in the کوثر body, local v185) is secondary however
     # clean it reads. A facet-carrying sentence (فیل هلاکت/
     # ابابیل without repeating فیل) still stands.
+    # v221 ritual-use secondary: استخاره/بخوان مرتبه صلوات
+    # naming سوره اخلاص literally (direct 34) survived as
+    # body while genuine tafsir pruned; recitation use is
+    # not tafsir unless فضیلت/خواص/استخاره asked
+    if _interpretation_intent(query) and "سوره" in (
+            query or "") and not any(
+            w in (query or "") for w in (
+                "فضیلت", "خواص", "استخاره", "قرائت", "ثواب",
+                "خواندن")) and (
+            "استخاره" in (s or "")
+            or "قرائت می‌شود" in (s or "")
+            or "قرائت می شود" in (s or "") or (
+                any(w in (s or "") for w in (
+                    "بخوان", "قرائت کن", "بنویس",
+                    "قرائت می‌شود", "قرائت نماید",
+                    "قرائت کند", "خوانده است"))
+                and any(w in (s or "") for w in (
+                    "مرتبه", "صلوات", "ثواب", "بار",
+                    "معادل", "همه‌ی قرآن", "همه قرآن")))) and not (
+            _stoks & {"یعنی", "مراد", "منظور", "مقصود"}):
+        return True
     if _interpretation_intent(query):
         _sm_b = re.search(r"سوره\s+([\u0600-\u06FF]+)",
                           query or "")
@@ -5546,8 +5621,15 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
             "ي", "ی").replace("ة", "ه")
         if _sm_b:
             _sn_b = _sm_b.group(1)
+            # v221 alt-name blindness: سوره توحید pieces
+            # were secondary under اخلاص question
+            _alt_b = {"اخلاص": "توحید", "توحید": "اخلاص",
+                      "حمد": "فاتحه", "فاتحه": "حمد",
+                      "دهر": "انسان", "انسان": "دهر"}.get(_sn_b)
             if _sn_b not in _norm_s and (
-                    "ال" + _sn_b) not in _norm_s \
+                    "ال" + _sn_b) not in _norm_s and not (
+                    _alt_b and _alt_b in _norm_s
+                    and "سوره" in _norm_s) \
                     and not _facet_carrying(query, s) \
                     and not (_stoks & {
                         # v209 verse-content tafsir (عصر:
@@ -5558,7 +5640,8 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                         # v211 منظور/مقصود/مراد meaning
                         # clause («منظور از انسان…»)
                         "یعنی", "فاطمه", "منظور", "مقصود",
-                        "مراد"}):
+                        "مراد", "احد", "صمد", "یلد", "یولد",
+                        "کفوا", "معنا", "اشارت"}):
                 return True
         else:
             _prim_b = _primary_topic_anchor(query)
@@ -6096,6 +6179,11 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         sc -= 40.0
     if _conditional_topic_only(query, s):
         sc -= 25.0
+    # v221 who-is head: explicit referent equation outranks
+    # bare predicate/filler tied at 11.0 (دجال)
+    if _WHOIS_RE.search(query or "") and \
+            _identity_referent_named(query, s):
+        sc += 8.0
     # v210 definition question headed by anecdote/answer-
     # list furniture («سپس عیسی(ع) فرمود: نهال حکمت…»,
     # «پاسخ ۳ – تشویق کردن به تواضع…» for معنای تواضع):
@@ -8227,7 +8315,15 @@ def _synonym_expansions(query: str) -> list[str]:
     if "شرایط" in (query or "") and "وجوب" in (query or ""):
         _prim_c = _primary_topic_anchor(query)
         if _prim_c:
-            out = [f"آنچه {_prim_c}ش واجب است موارد",
+            # v221 facet recall: list chunk has neither
+            # شرایط nor وجوب («که شامل هفت مورد است: اول:
+            # غنایم…»); facet vocab retrieves it (خمس
+            # غنایم rank 0), موارد phrasings never did
+            # facet phrasings live in thin supplement only:
+            # fronting them here displaced the direct head
+            # (خمس 457->354, head غنیمت-year, local v221)
+            out = [f"شامل مورد است اول {_prim_c}",
+                   f"آنچه {_prim_c}ش واجب است موارد",
                    f"موارد {_prim_c} واجب است",
                    f"در چه چیز {_prim_c} واجب است"] + out
     # v220 who-is recall: identity sits in «X همان Y است» /
@@ -8253,7 +8349,10 @@ def _synonym_expansions(query: str) -> list[str]:
     # literal-only expansions retrieved only garble
     _prim_s = _primary_topic_anchor(query)
     if _prim_s and _SYNONYMS.get(_prim_s):
-        _facet_s = "شرایط صحت" if "شرایط" in (query or "") \
+        _facet_s = "شرایط وجوب" if (
+            "شرایط" in (query or "")
+            and "وجوب" in (query or "")) else \
+            "شرایط صحت" if "شرایط" in (query or "") \
             else "حکم" if "حکم" in (query or "") else ""
         out = [f"{_facet_s} {_syn}".strip()
                for _syn in _SYNONYMS[_prim_s][:2]] + out
@@ -9340,7 +9439,8 @@ def _pointer_followup(query: str, hits: list[tuple[Chunk, float]]) -> list[tuple
 
 def _diversify(hits: list[tuple[Chunk, float]], limit: int, per_source: int,
                pinned: int = 0,
-               protect_terms: set | None = None) -> list[tuple[Chunk, float]]:
+               protect_terms: set | None = None,
+               protect_query: str | None = None) -> list[tuple[Chunk, float]]:
     """Keep the answer grounded in varied, book-first sources.
 
     ahmedalhasan.com republishes much of the books' text as clean web
@@ -9436,6 +9536,25 @@ def _diversify(hits: list[tuple[Chunk, float]], limit: int, per_source: int,
     # score-ordered fill: their own search score can be low
     # (the زکات طلا gold chunk scored 0.33 behind its book's
     # generic زکات chunks and never reached the slots)
+    # v221 who-is: identity-referent chunk evicted by score
+    # fill (دجال merged rank 37, sc 0.067 deflated by همان
+    # full-pair sort); protect up to 3 readable carriers
+    if protect_query and _WHOIS_RE.search(protect_query):
+        _id_added = 0
+        for ch, sc in rest_sorted:
+            if len(selected) >= limit or _id_added >= 3:
+                break
+            if any(_identity_referent_named(protect_query, s)
+                   and _sentence_readable(s)
+                   and not _secondary_sentence(protect_query, s)
+                   for s in split_sentences(ch.text or "")):
+                selected.append((ch, sc))
+                counts[ch.source_id] = counts.get(
+                    ch.source_id, 0) + 1
+                _id_added += 1
+        _sel_now = {ch.id for ch, _ in selected}
+        rest_sorted = [p for p in rest_sorted
+                       if p[0].id not in _sel_now]
     if protect_terms:
         for ch, sc in rest_sorted:
             if len(selected) >= limit:
@@ -18085,7 +18204,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 288  # v220: موارد conditions, reverse identity, narrated-question tail, surah alt-name
+_ANSWER_LOGIC_VERSION = 289  # v221: referent identity, ritual-use secondary, facet recall خمس/اخلاص
 
 _CACHE_PURGED = [False]
 
@@ -20950,8 +21069,11 @@ def _thin_supplement(query: str, result: dict, final: str,
         # شفع و وتر, direct 21.5) could never be brought to
         # the head when it never entered the body pool
         method_q = _method_intent(q)
+        # v221 who-is thin (دجال 201ch) was supplement-
+        # ineligible; identity sentence never repaired
+        whois_q = bool(_WHOIS_RE.search(q))
         if not (cond_q or ruling_q or interp_q or quantity_q
-                or location_q or method_q):
+                or location_q or method_q or whois_q):
             return None
         # topic in every form the sources use: synonyms and
         # fused/stem forms (غیبتش، مصافحه‌اش) and the دست دادن
@@ -20967,7 +21089,10 @@ def _thin_supplement(query: str, result: dict, final: str,
         for _bt, _bw in _binding_anchors(query):
             if _bw >= 1.0:
                 _prim_forms |= _anchor_forms(_bt)
-        if interp_q and not cond_q and not ruling_q:
+        if whois_q and not cond_q and not ruling_q:
+            specs = [(e, 12) for e in
+                     _synonym_expansions(query)[:2]]
+        elif interp_q and not cond_q and not ruling_q:
             # tafsir thin body (کوثر pruned to the نهر sentence
             # alone): search the meaning phrasings themselves;
             # candidates must bind prim to meaning vocabulary
@@ -20983,6 +21108,19 @@ def _thin_supplement(query: str, result: dict, final: str,
                      _synonym_expansions(query)[:2]]
             specs += [(f"علت نزول سوره {prim}", 12),
                       (f"{prim} یعنی مراد مقصود", 12)]
+            # v221 facet/alt recall: «سوره توحید صمد یعنی»
+            # ranks کتاب توحید p39 #1; نزول specs never
+            # retrieved it, supplement filled with concept
+            _alt_i = {"اخلاص": "توحید", "توحید": "اخلاص",
+                      "حمد": "فاتحه", "فاتحه": "حمد",
+                      "دهر": "انسان", "انسان": "دهر"}.get(prim)
+            for _grp_i in _FACET_TERMS.get(prim, []):
+                for _ft_i in _grp_i[:1]:
+                    specs.append(
+                        (f"سوره {_alt_i or prim} {_ft_i} یعنی", 12))
+                    specs.append((f"{_ft_i} یعنی {prim}", 12))
+            if _alt_i:
+                specs.append((f"تفسیر سوره {_alt_i}", 12))
         elif quantity_q and not ruling_q:
             _others_q = [t for t in _anchor_tokens(q)
                          if t != prim][:2]
@@ -21017,7 +21155,13 @@ def _thin_supplement(query: str, result: dict, final: str,
                      (f"{prim} رکعت است", 12),
                      (f"{_topic_m} ابتدا سپس", 12)]
         elif cond_q:
-            specs = [(f"شرایط صحت {prim}", 12),
+            specs = ([(f"{prim} {_f}", 12)
+                      for _grp in _FACET_TERMS.get(prim, [])
+                      for _f in _grp[:3]]
+                     + [(f"شامل مورد است اول {prim}", 12),
+                        (f"آنچه {prim}ش واجب است موارد", 12)]
+                     if "وجوب" in q else []) + [
+                     (f"شرایط صحت {prim}", 12),
                      (f"شرایط {prim}", 12),
                      (f"مقدمات {prim}", 12),
                      (f"ارکان {prim} شرط", 12),
@@ -21295,6 +21439,11 @@ def _thin_supplement(query: str, result: dict, final: str,
                                  and "دست دادن" in s) \
                         and not _remedy \
                         and not _tafsir_bound \
+                        and not _facet_carrying(query, s) \
+                        and not (prim in (ch.title or "")
+                                 or prim in (
+                                     getattr(ch, "section", "")
+                                     or "")) \
                         and not (_exc and prim in (
                             ch.title or "")
                             and (toks & _ruling_vocab)):
@@ -21308,12 +21457,28 @@ def _thin_supplement(query: str, result: dict, final: str,
                                     "ابتدا", "سپس", "ترتیب",
                                     "نیت"}):
                         continue
+                elif whois_q and not cond_q and not ruling_q:
+                    if not _identity_named(query, s):
+                        continue
                 elif cond_q:
+                    # v221 ordinal enumeration item / facet
+                    # item (خمس: اول غنایم، پنجم سود تجارت)
+                    # carries no prayer _cond_vocab; chunk
+                    # section/title binds prim
+                    _ord_item = bool(re.match(
+                        r"\s*(?:اول|دوم|سوم|چهارم|پنجم|ششم|"
+                        r"هفتم|هشتم|نهم|دهم)\s*[:：]", s)) and (
+                        prim in (ch.title or "")
+                        or prim in (getattr(ch, "section", "")
+                                    or "")
+                        or _facet_carrying(query, s))
+                    if _ord_item:
+                        pass
                     # v217: >=2 condition items bound to topic
                     # admit without shape word (توبه: پشیمانی+
                     # قصد/بازگرداندن دارایی‌ها; no enumeration
                     # exists in library)
-                    if not (toks & _cond_vocab) or not (
+                    elif not (toks & _cond_vocab) or not (
                             (toks & _shape)
                             or len(toks & _cond_vocab) >= 2):
                         continue
@@ -23363,7 +23528,8 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
     pool = _diversify(merged, limit=36 if deep else 20,
                       per_source=4 if deep else 3, pinned=len(book_hits),
                       protect_terms={syn for t in anchors
-                                     for syn in _SYNONYMS.get(t, [])})
+                                     for syn in _SYNONYMS.get(t, [])},
+                      protect_query=query)
     # Title/TOC chunks must never reach the judge as evidence when
     # real content exists: judged on their headings alone they beat
     # the نماز مسافر chapter itself (2026-12-16), and a web-book TOC
@@ -23428,7 +23594,8 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
             pool = _diversify(_w + _non_toc, limit=36 if deep else 28,
                               per_source=4 if deep else 3,
                               protect_terms={syn for t in anchors
-                                             for syn in _SYNONYMS.get(t, [])})
+                                             for syn in _SYNONYMS.get(t, [])},
+                              protect_query=query)
         elif not _non_toc:
             pool = []
     elif not _non_toc:
