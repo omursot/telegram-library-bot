@@ -111,9 +111,12 @@ def test_related_persian_first_arabic_only_when_insufficient():
     ar = [(_ch(f"r{i}", text=_AR), 0.95) for i in range(2)]
     out = A._related_language_order(ar + fa)
     assert [c.id for c, _ in out] == ["f0", "f1", "f2"], out
-    # Persian scarce: Arabic fills, after the Persian items
+    # v183: two Persian topics already drop raw Arabic;
+    # one Persian only: Arabic fills, after the Persian item
     out = A._related_language_order(ar + fa[:2])
-    assert [c.id for c, _ in out] == ["f0", "f1", "r0", "r1"], out
+    assert [c.id for c, _ in out] == ["f0", "f1"], out
+    out = A._related_language_order(ar + fa[:1])
+    assert [c.id for c, _ in out] == ["f0", "r0", "r1"], out
     # no Persian at all: Arabic related survives
     out = A._related_language_order(ar)
     assert [c.id for c, _ in out] == ["r0", "r1"], out

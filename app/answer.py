@@ -6993,9 +6993,14 @@ def _article_sentence_cap(picked: list, hits: list,
     book_q = [p for p in picked
               if _is_book(hits[p[1]][0])
               and (p[3] >= 2 or p[4] >= 0.45)]
-    if len(book_q) < 2:
-        return None
-    return max(2, max_sentences // 3)
+    if len(book_q) >= 2:
+        return max(2, max_sentences // 3)
+    if len(book_q) == 1:
+        # v183: one qualifying book sentence still earns the
+        # lighter cap (mirrors _select_judged one-book cap);
+        # deferred articles refill empty slots, nothing thins
+        return max(3, max_sentences // 2)
+    return None
 
 def _related_language_order(related: list, prefer: str = "fa",
                             want: int = 5) -> list:
@@ -7011,7 +7016,7 @@ def _related_language_order(related: list, prefer: str = "fa",
         [p for p in related if _chunk_lang(p[0]) == prefer])
     other = _order_by_priority(
         [p for p in related if _chunk_lang(p[0]) != prefer])
-    if len(pref) >= 3:
+    if len(pref) >= 2:
         return pref[:want]
     return (pref + other)[:want]
 
@@ -7193,7 +7198,10 @@ def display_clean(text: str) -> str:
             continue
         else:
             out.append(ch)
-    return re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
+    txt = "".join(out)
+    txt = re.sub(r"\[/?[A-Za-z][A-Za-z0-9_-]*(?:\s[^\]]*)?\]",
+                 " ", txt)
+    return re.sub(r"\n{3,}", "\n\n", txt).strip()
 
 # --- fuller source passages -------------------------------------------------
 # A stored chunk is at most ~950 chars and never crosses a page, so a
@@ -8938,6 +8946,12 @@ _SITE_LATIN_ID_RE = re.compile(
     r"|[0-9]{3,}[A-Za-z]{2,}[A-Za-z0-9]*)\b")
 _BYLINE_HEAD_RE = re.compile(
     r"\s*(?:به‌قلم|به\s+قلم|نویسنده)\s*[:：]")
+# WordPress/theme shortcodes glued into web chunks («[divider
+# style="thin" …]», «[vc_row]…[/vc_row]», v182 related topic):
+# site furniture, never prose. Citation markers [۱]/[1] are
+# numeric and never match.
+_SITE_SHORTCODE_RE = re.compile(
+    r"\[/?[A-Za-z][A-Za-z0-9_-]*(?:\s[^\]]*)?\]")
 _PROSE_STARTERS = {"تاکنون", "اکنون", "امروز", "دیروز", "سپس",
                    "ابتدا", "نخست", "بنابراین", "همچنین", "یعنی",
                    "چرا", "چون", "وقتی", "هر", "چه", "اینگونه",
@@ -8948,7 +8962,8 @@ _PROSE_STARTERS = {"تاکنون", "اکنون", "امروز", "دیروز", "س
 
 def _has_site_metadata(s: str) -> bool:
     t = s or ""
-    return bool(_SITE_BYLINE_RE.search(t)
+    return bool(_SITE_SHORTCODE_RE.search(t)
+                or _SITE_BYLINE_RE.search(t)
                 or _SITE_URL_RE.search(t)
                 or _SITE_LATIN_ID_RE.search(t)
                 or _SITE_SLUG_RE.search(t)
@@ -8987,6 +9002,7 @@ def _strip_site_metadata(s: str) -> str:
     t = (s or "").strip()
     if not t or not _has_site_metadata(t):
         return t
+    t = _SITE_SHORTCODE_RE.sub(" ", t)
     t = _SITE_BYLINE_RE.sub(" ", t)
     t = _SITE_URL_RE.sub(" ", t)
     t = " ".join(tok for tok in t.split()
@@ -9024,6 +9040,25 @@ def _sentence_readable_raw(s: str) -> bool:
     if _has_site_metadata(s):
         return False
     if _is_reversed_text(s):
+        return False
+    # v183 extraction seams the gates missed when book priority
+    # promoted them into the body (watchdog یمانی probe):
+    # a leading list-number fragment («-09 و این نیز نشانه…»),
+    # a doubled function word («ذکر و و سفیانی» — column
+    # interleave), and a short verbless fragment («البته جهاد
+    # در زیر پرچم هدایت یمانی.») are not prose sentences
+    if re.match(r"^\s*[-–—•·]\s*[0-9۰-۹٠-٩]{1,3}\b", s):
+        return False
+    _raw_alpha = [_clean_tok(t) for t in s.split()]
+    _raw_alpha = [t for t in _raw_alpha if t]
+    if any(a == b and a in ("و", "در", "به", "از", "که", "را",
+                            "با", "بر", "تا", "فی", "من", "على")
+           for a, b in zip(_raw_alpha, _raw_alpha[1:])):
+        return False
+    if 4 <= len(_raw_alpha) <= 9 and not _arabic_dominant(s) \
+            and not any(_is_verbish(t) or _ar_verb_shape(t)
+                        for t in _raw_alpha) \
+            and not re.search(r"[؟?]", s):
         return False
     toks = [_clean_tok(t) for t in s.split()]
     toks = [t for t in toks if t]
@@ -15446,7 +15481,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 239  # v182 watchdog: site-metadata strip, books-before-articles, identity-recognition facet
+_ANSWER_LOGIC_VERSION = 240  # v183: shortcode strip, no-judge priority ranking, one-book sentence cap, related fa>=2
 
 _CACHE_PURGED = [False]
 
@@ -19526,18 +19561,29 @@ def _answer_question_fresh(query: str, mode: str = "fast") -> dict:
                             if _b > _a else 0.0
             except Exception:
                 _sem_of = {}
+            # v183: owner priority weighs the no-judge ranking
+            # too — anchor density alone let a wall of articles
+            # crowd qualifying books out of the hits slice
+            # (watchdog یمانی local probe: 7/7 cited articles,
+            # books never reached sentence selection, so the
+            # v182 caps had nothing to cap with). Scaled to the
+            # weighted-score range; a clearly denser article
+            # still outranks a marginal book.
             hits = sorted(
                 pool,
                 key=lambda x: -(_weighted(x[0])
-                                + 3.0 * _sem_of.get(x[0].id, 0.0)))[
+                                + 3.0 * _sem_of.get(x[0].id, 0.0)
+                                + 2.0 * _priority_bonus(x[0])))[
                 :24 if deep else 14]  # v154: extract/ground over 20 chunks was the constant cost; related+rescue keep the rest
         _mark("weight", _twgt)
         # Nearby topics without a judge: pool chunks beyond the answer
         # set that still carry an anchor word.
         hit_ids = {ch.id for ch, _ in hits}
-        related = [(ch, sc) for ch, sc in pool
-                   if ch.id not in hit_ids
-                   and _chunk_anchor_count(ch, anchors) >= 1][:5]
+        related = _related_language_order(
+            [(ch, sc) for ch, sc in pool
+             if ch.id not in hit_ids
+             and _chunk_anchor_count(ch, anchors) >= 1],
+            prefer="ar" if _arabic_dominant(query) else "fa")
     # «موضوع‌های نزدیک» is display material like the sources: a
     # nav-header or title/TOC chunk must never appear there either
     # (a dash-numbered topic index headed the نماز شب related list
