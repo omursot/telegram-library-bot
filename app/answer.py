@@ -3518,9 +3518,15 @@ def _identity_named(query: str, s: str) -> bool:
                 if _j == _ti + 1:
                     _before = [x for x in _ct[max(0, _ti - 4):_ti]
                                if x not in q and len(x) >= 3
+                               # v227 هایی-suffix garble («هایی
+                               # دجال است») named in _identity_named
+                               # though referent tier rejects it;
+                               # entered via identity coverage
+                               and not x.endswith(("هایی", "های"))
                                and x not in (
                                    "آن", "این", "همان", "مسیح",
-                                   "حضرت", "امام")
+                                   "حضرت", "امام", "که", "را",
+                                   "خود")
                                and _token_df(x) <= 20000
                                and not _is_verbish(x)]
                     if _before:
@@ -3537,6 +3543,14 @@ def _identity_referent_named(query: str, s: str) -> bool:
     saturated head score at 11.0 tied with the clean
     identity sentence."""
     if not _identity_shaped(s):
+        return False
+    # v227 dream-frame equation («رؤیایی که درباره حیدر
+    # مشتت دیده بودم و اینکه او همان دجال است») headed دجال
+    # over the امریکا equation once phrase lane retrieved
+    # both; a dream report names nobody as the answer
+    if _WHOIS_RE.search(query or "") and re.search(
+            r"(رؤیا|رویا|خواب)[^.]{0,60}(دیده بودم|دیدم|دیده‌ام)",
+            s or ""):
         return False
     # v225 architecture homonym: «رکن یمانی همان اندازه
     # است» (Kaaba corner) is not یمانی the figure; the
@@ -3729,6 +3743,16 @@ def _identity_description(query: str, s: str) -> bool:
     i = 0
     while i < len(toks) and toks[i] in _frame:
         i += 1
+    # v227 reported-speech description: «فرمود ذوالقرنین نبی
+    # نبود، بلکه بنده ای صالح بود» was invisible to desc
+    # (prim not subject-initial); reporting frame within
+    # first tokens + prim + predicate copula still counts,
+    # event report («فرمود سفیانی خروج می‌کند») has no
+    # predicate copula and stays out
+    if i < len(toks) and toks[i] != prim and any(
+            x in ("فرمود", "فرمودند", "روایت")
+            for x in toks[:10]) and prim in toks[:10]:
+        i = toks.index(prim)
     # subject phrase: prim first, optionally followed by the
     # other query anchors («مهدی اول یمانی است»)
     if i >= len(toks) or toks[i] != prim:
@@ -3772,9 +3796,39 @@ def _identity_description(query: str, s: str) -> bool:
             pred = [y for y in rest[:k]
                     if len(y) >= 2 and y not in _frame]
             return len(pred) >= 2
-        if x in ("نیست", "نمی‌باشد", "نمیباشد"):
+        if x in ("نیست", "نمی‌باشد", "نمیباشد", "نبود"):
+            # v227 «نبی نبود، بلکه بنده صالح بود» negation
+            # corrected by بلکه + predicate is description
+            if "بلکه" in rest[k:k + 4] and any(
+                    y in _cop for y in rest[k:k + 10]):
+                return len([y for y in rest[:k]
+                            if len(y) >= 2]) >= 1
             return False
     return False
+
+
+def _identity_bound(query: str, s: str) -> bool:
+    """v227 identity must bind the asked topic to count for
+    ranking/gating: naming/همان branches of _identity_named/
+    _identity_referent_named never check topic presence, so
+    «نامش مهدی بوده… همان پادشاه عباسی است» was a referent
+    equation for ذوالقرنین کیست (direct 17, headed, cached)
+    while the clean «ذوالقرنین بنده‌ای صالح بود…» sat at 15.
+    Description tier already requires prim subject. Figure
+    synonyms (قائم/مهدی for ذوالقرنین) do not bind. Refusal
+    door (_identity_named in qualifies) untouched."""
+    if _identity_description(query, s):
+        return True
+    if not _identity_referent_named(query, s):
+        return False
+    prim = _primary_topic_anchor(query)
+    if not prim:
+        return False
+    t = (s or "").replace("ك", "ک").replace("ي", "ی")
+    toks = [_frag_tok(x) for x in t.split()]
+    forms = {prim} | _anchor_tokens(query)
+    return any(x in forms or x.startswith(prim)
+               for x in toks if x)
 
 
 def _whois_body_filler(query: str, s: str) -> bool:
@@ -3790,6 +3844,9 @@ def _whois_body_filler(query: str, s: str) -> bool:
     if not _WHOIS_RE.search(query or ""):
         return False
     q = query or ""
+    # v227 citation placement defeated tail classes («که بايد
+    # [۲].» citation before period, سفیانی garble shipped)
+    s = re.sub(r"\[[0-9۰-۹٠-٩]+\]", "", s or "")
     t = (s or "").replace("ك", "ک").replace("ي", "ی")
     toks = [_frag_tok(x) for x in t.split()]
     toks = [x for x in toks if x]
@@ -4267,9 +4324,18 @@ def _conditions_enumeration(query: str, s: str) -> bool:
             return True
     # شروط + topic + >=2 condition items, no numeral
     # («از شروط نماز باشد مثل طهارت و رو به قبله بودن»)
+    # v227 list structure required: اعتکاف case sentence
+    # («اگر در هنگام نذر شرط کند که هر وقت خواست… نیت…»)
+    # hit وقت+نیت by accident, cond_enum direct 36 headed
+    # شرایط نذر and satisfied enumeration coverage; a real
+    # no-numeral list names items after مثل/colon/عبارت‌اند
     if toks & {"شرط", "شروط"} and len(toks & {
             "طهارت", "قبله", "ستر", "وقت", "نیت", "وضو",
-            "لباس", "مکان", "عورت"}) >= 2:
+            "لباس", "مکان", "عورت"}) >= 2 and (
+            "مثل" in toks or "عبارت" in toks
+            or re.search(r"(?:شروط|شرایط)[^:：]{0,40}[:：]",
+                         s or "")) and not re.match(
+            r"\s*(?:اگر|هرگاه|چنانچه)\b", s or ""):
         forms = _topic_forms_of(query, drop=_COND_Q_WORDS)
         if toks & forms:
             return True
@@ -6617,7 +6683,10 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     # v221 who-is head: explicit referent equation outranks
     # bare predicate/filler tied at 11.0 (دجال)
     if _WHOIS_RE.search(query or "") and \
+            _identity_bound(query, s) and \
             _identity_referent_named(query, s):
+        # v227 bound only: unbound naming/همان equation about
+        # another figure (مهدی عباسی under ذوالقرنین) +8 headed
         sc += 8.0
     elif _WHOIS_RE.search(query or "") and \
             _identity_description(query, s):
@@ -18676,7 +18745,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 294  # v226 whois event narrative, question-echo before ref, boundary-shift seam (was 293 v225)
+_ANSWER_LOGIC_VERSION = 295  # v227 bound identity, reverse-eq recall, citation-insensitive filler, cond-enum hardening, two-method gate (was 294 v226)
 
 _CACHE_PURGED = [False]
 
@@ -19431,8 +19500,7 @@ def _substance_score(query: str, result: dict,
     # identity completeness: a who-is answer must bind a
     # name when its evidence does
     if _WHOIS_RE.search(query or ""):
-        if not any(_identity_referent_named(query, s)
-                   or _identity_description(query, s)
+        if not any(_identity_bound(query, s)
                    for s in _ans_sents):
             # v224 zero-bound floor, not evidence-gated
             # (v216 conditions precedent): سفیانی pool held
@@ -19768,6 +19836,15 @@ def _substance_score(query: str, result: dict,
                 x in ans for x in ("یازده رکعت", "11 رکعت",
                                    "۱۱ رکعت",
                                    "هشت رکعت نافله")):
+            failures.append("method_missing")
+        # v227 two-method completeness: نماز آیات answered
+        # «به دو روش خوانده می‌شود: روش اول…» with no روش دوم
+        # and fail=[] — evidence naming two methods binds
+        # both, for every named prayer, not only شب parts
+        _ev_text = " ".join(ev_sents)
+        if ("دو روش" in _ev_text or "روش اول" in _ev_text) \
+                and "روش دوم" in _ev_text \
+                and "روش دوم" not in ans:
             failures.append("method_missing")
         if "شب" in _q and ({"شفع", "وتر"} <= _ev_union or
                 {"الشفع", "الوتر"} <= _ev_union) and not (
@@ -21600,13 +21677,17 @@ def _enumeration_block(query: str, chunks):
             _forms |= set(_grp)
         _ord_re = re.compile(
             r"(?<![\u0600-\u06FF])"
+            # v227 «شرط اول: … شرط دوم: …» item shape (نذر
+            # حج list) beside bare ordinal items
+            r"(?:شرط\s+)?"
             r"(اول|اوّل|دوم|دوّم|سوم|سوّم|چهارم|پنجم|ششم|"
             r"هفتم|هشتم|نهم|دهم)\s*[:：]")
         _open_re = re.compile(
             r"([^.؛]{0,120}?(?:شامل|عبارت است از|"
             r"به شرح زیر است)?\s*"
             r"(دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده)\s*"
-            r"(?:مورد|چیز|قسم)\s*است\s*[:：])")
+            # v227 «دو شرط دارد: شرط اول…» opener (نذر)
+            r"(?:مورد|چیز|قسم|شرط)\s*(?:است|دارد)\s*[:：])")
         _seen_src = set()
         for ch in chunks or []:
             if ch is None or _is_nav_chunk(ch.text or ""):
@@ -21833,7 +21914,17 @@ def _thin_supplement(query: str, result: dict, final: str,
                       # علامت‌های واضح / و اما سفیانی،
                       # پس او مردی منحرف…)
                       (f"{prim} یکی از علامت", 12),
-                      (f"و اما {prim}", 12)]
+                      (f"و اما {prim}", 12),
+                      # v227 reverse-equation recall: امریکا
+                      # chunk never entered دجال supplement pool
+                      # (specs were sign/lineage shapes only)
+                      (f"{prim} است که", 12),
+                      (f"مصداق برای {prim}", 12),
+                      (f"همان {prim} است", 12),
+                      # v227 description-shape recall
+                      # («ذوالقرنین بنده‌ای صالح بود…»)
+                      (f"{prim} بنده صالح", 12),
+                      (f"اسم {prim}", 12)]
         elif interp_q and not cond_q and not ruling_q:
             # tafsir thin body (کوثر pruned to the نهر sentence
             # alone): search the meaning phrasings themselves;
@@ -21891,7 +21982,12 @@ def _thin_supplement(query: str, result: dict, final: str,
             _others_m = [t for t in _anchor_tokens(q)
                          if t != prim][:2]
             _topic_m = " ".join(_others_m + [prim])
-            specs = [(f"{_topic_m} رکعت شفع وتر", 12),
+            # v227 second-method recall for any named
+            # prayer (نماز آیات روش دوم پنج رکوع)
+            specs = [(f"{_topic_m} روش دوم", 12),
+                     (f"{_topic_m} پنج رکوع", 12),
+                     (f"{_topic_m} دو روش", 12),
+                     (f"{_topic_m} رکعت شفع وتر", 12),
                      (f"{_topic_m} هشت رکعت", 12),
                      (f"{_topic_m} یازده رکعت", 12),
                      (f"{prim} رکعت است", 12),
@@ -22000,7 +22096,15 @@ def _thin_supplement(query: str, result: dict, final: str,
                             f"پرچم {prim} هدایت",
                             f"همان {prim} مذکور",
                             f"{prim} یکی از علامت",
-                            f"و اما {prim}"):
+                            f"و اما {prim}",
+                            # v227 reverse equation/desc
+                            # phrase lane (دجال امریکا chunk
+                            # phrase-rank top, AND buried)
+                            f"{prim} است که",
+                            f"مصداق برای {prim}",
+                            f"همان {prim} است",
+                            f"{prim} بنده صالح",
+                            f"اسم {prim}"):
                         for ch, sc in phrase_chunks(_ph, 6):
                             # v225 phrase chunk may already
                             # sit deep in search pool past
@@ -22018,6 +22122,32 @@ def _thin_supplement(query: str, result: dict, final: str,
         pool = [(ch, sc) for ch, sc in pool
                 if not _is_nav_chunk(ch.text)
                 and not _is_title_toc_chunk(ch)]
+        if method_q and not cond_q and not ruling_q:
+            # v227 method phrase lane: روش دوم chunk sat past
+            # the 96 cap stride (نماز آیات); exact phrase
+            # promotion ahead of cap, candidate gate chunk-
+            # binds prim so other prayers' روش دوم stays out
+            try:
+                from .retrieval import phrase_chunks
+                _mph_pool = []
+                with _RETRIEVAL_SEM:
+                    for _ph in ("روش دوم", "به دو روش"):
+                        for ch, sc in phrase_chunks(_ph, 8):
+                            if prim in (ch.text or "") or \
+                                    prim in (ch.title or "") or \
+                                    prim in (getattr(
+                                        ch, "section", "")
+                                        or ""):
+                                if ch.id not in {
+                                        c.id for c, _ in
+                                        _mph_pool}:
+                                    _mph_pool.append((ch, sc))
+                _mph_ids = {c.id for c, _ in _mph_pool}
+                pool = _mph_pool + [
+                    (ch, sc) for ch, sc in pool
+                    if ch.id not in _mph_ids]
+            except Exception:
+                pass
         if len(pool) > 96:
             # v217 diversified cap: first-72-in-spec-order cut
             # the قمار ruling sentence at position 89; stride
@@ -22254,6 +22384,19 @@ def _thin_supplement(query: str, result: dict, final: str,
                     and (prim in (ch.title or "")
                          or prim in (getattr(ch, "section", "")
                                      or "")))
+                # v227 chunk-bound method sentence: «روش دوم:
+                # تکبیرهای هفت‌گانه را بگوید، سپس حمد و یک
+                # آیه…» names no نماز/آیات (direct -15) while
+                # its chunk is the نماز آیات passage; binding
+                # from chunk, like tafsir clause above
+                _method_bound = (
+                    method_q and not cond_q and not ruling_q
+                    and re.match(
+                        r"\s*روش\s+(اول|دوم|سوم)\s*[:：]", s)
+                    and (prim in (ch.title or "")
+                         or prim in (getattr(ch, "section", "")
+                                     or "")
+                         or prim in (ch.text or "")))
                 _remedy = _remedy_principle_sentence(query, s)
                 # v184 exception shape: اگر + permission/
                 # hardship bound to the topic is substance a
@@ -22281,6 +22424,7 @@ def _thin_supplement(query: str, result: dict, final: str,
                         or t in s for t in _bind_c) \
                         and not _remedy \
                         and not _tafsir_bound \
+                        and not _method_bound \
                         and not _facet_carrying(query, s) \
                         and not (_exc and prim in (
                             ch.title or "")
@@ -22295,6 +22439,7 @@ def _thin_supplement(query: str, result: dict, final: str,
                                  and "دست دادن" in s) \
                         and not _remedy \
                         and not _tafsir_bound \
+                        and not _method_bound \
                         and not _facet_carrying(query, s) \
                         and not (prim in (ch.title or "")
                                  or prim in (
@@ -22364,6 +22509,7 @@ def _thin_supplement(query: str, result: dict, final: str,
                             + r"|" + re.escape(prim)
                             + r"\s+(?:ظلم|ظهور|غیبت|طلایی|حکمرانی))",
                             s) and not _tafsir_bound \
+                        and not _method_bound \
                             and not _facet_carrying(query, s) \
                             and not (toks & {"سوره", "آیه", "آیات"}):
                         continue
@@ -22404,7 +22550,8 @@ def _thin_supplement(query: str, result: dict, final: str,
                     continue
                 if (_is_continuation_head(s)
                         or _is_fragment_head(s)) \
-                        and not _tafsir_bound:
+                        and not _tafsir_bound \
+                        and not _method_bound:
                     # v217 chunk-bound gloss clause is body,
                     # not head (عصر خسران clause fragment-shape)
                     continue
@@ -22495,7 +22642,7 @@ def _thin_supplement(query: str, result: dict, final: str,
                 score = _direct_head_score(query, s)
                 if _exc:
                     score = max(score, 8)
-                if _tafsir_bound:
+                if _tafsir_bound or _method_bound:
                     score = max(score, 8)
                 if _remedy:
                     # remedy principle is body substance for
@@ -22586,6 +22733,37 @@ def _thin_supplement(query: str, result: dict, final: str,
             _head_sc_h = _direct_head_score(
                 query, _pieces_h[0]) if _pieces_h else -99
             _best_h = max(cands, key=lambda x: x[4])
+            # v227 method completeness append: answer announces
+            # دو روش/روش اول, روش دوم chunk-bound candidate
+            # (score floor 8) can never clear head+3 against
+            # the روش اول head (24) — append it, never prepend
+            if method_q and "روش دوم" not in final and (
+                    "دو روش" in final or "روش اول" in final):
+                _m2 = [x for x in cands if re.match(
+                    r"\s*روش\s+دوم\s*[:：]", x[1])]
+                if _m2:
+                    _best_m = max(_m2, key=lambda x: x[0])
+                    _hits_m = list(result.get("hits") or [])
+                    _ids_m = {c.id for c, _ in _hits_m}
+                    _ch_m = _best_m[2]
+                    if _ch_m.id in _ids_m:
+                        _ci_m = [c.id for c, _ in
+                                 _hits_m].index(_ch_m.id) + 1
+                    else:
+                        _hits_m.append((_ch_m, 0.0))
+                        _ci_m = len(_hits_m)
+                    _sent_m = _best_m[1].rstrip()
+                    if _sent_m.rstrip("»\"'’)]").endswith(
+                            (".", "!", "؛")):
+                        _sent_m = _sent_m[:-1].rstrip() + \
+                            f" [{_fa_num(_ci_m)}]" + _sent_m[-1]
+                    else:
+                        _sent_m += f" [{_fa_num(_ci_m)}]."
+                    _out_m = final.rstrip() + " " + _sent_m
+                    print(f"thin supplement: method2 +1 "
+                          f"{len(final)}->{len(_out_m)} chars",
+                          flush=True)
+                    return _out_m, _hits_m
             # v225 referent upgrade: desc head («دجال
             # بزرگترین پدیده…» direct 15) blocked the
             # equation («امریکا آن مسیح دجال است» 19)
@@ -23026,6 +23204,10 @@ def _missing_facet_terms(query: str, fail: list,
         if _rare_q and _rare_q not in terms:
             terms.append(_rare_q)
     ans_toks = set(content_tokens(answer or ""))
+    if "method_missing" in fail and "نماز" in (query or ""):
+        # v227 second-method completion terms for any prayer
+        terms += [t for t in ("روش", "دوم", "پنج", "رکوع")
+                  if t not in ans_toks and t not in terms]
     if "method_missing" in fail and "نماز" in (query or "") \
             and "شب" in (query or ""):
         terms += [t for t in ("شفع", "وتر", "یازده")
@@ -23239,9 +23421,8 @@ def _whois_head_identity(query: str, final: str) -> bool:
         _body = final[_pm.end():] if _pm else (final or "")
         _pieces = [x.strip() for x in split_sentences(_body)
                    if x.strip()]
-        return bool(_pieces) and (
-            _identity_referent_named(query, _pieces[0])
-            or _identity_description(query, _pieces[0]))
+        return bool(_pieces) and _identity_bound(
+            query, _pieces[0])
     except Exception:
         return True
 
@@ -23258,7 +23439,8 @@ def _whois_head_referent(query: str, final: str) -> bool:
         _body = final[_pm.end():] if _pm else (final or "")
         _pieces = [x.strip() for x in split_sentences(_body)
                    if x.strip()]
-        return bool(_pieces) and _identity_referent_named(
+        return bool(_pieces) and _identity_bound(
+            query, _pieces[0]) and _identity_referent_named(
             query, _pieces[0])
     except Exception:
         return True
@@ -24376,8 +24558,9 @@ def answer_question(query: str, mode: str = "fast",
                     or (_WHOIS_RE.search(query or "")
                         and not _whois_head_referent(
                             query, _final))) \
-                    and not (_final_head_direct(
-                        query, _final, strong=True)
+                    and not (_WHOIS_RE.search(query or "")
+                        and _final_head_direct(
+                            query, _final, strong=True)
                         and _whois_head_referent(
                             query, _final)):
                 _head_supp = _thin_supplement(
