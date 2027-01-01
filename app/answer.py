@@ -4148,6 +4148,47 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
     the composed answer body is pruned."""
     if _is_interrogative_sentence(s):
         return True
+    # v209 asker-voice quoted question: «در کتاب متشابهات در
+    # تفسیر سوره‌ی عصر شما فرموده‌ای: (انسان، علی… است)»
+    # scored 41 as head (it names سوره+تفسیر) while the book's
+    # own answer sentence scored negative — the composed
+    # body must carry the answer, not the questioner's quote
+    # of it. Sources/related keep the full Q&A (Reza's rule).
+    if re.search(r"شما\s+(?:فرموده|گفته|بیان\s+کرده|نوشته)"
+                 r"|فرموده‌?ای\s*[:：(]|پرسو+ش\s*[:：]",
+                 s or ""):
+        return True
+    # v209 conditions specific-case: for a general conditions
+    # question («شرایط صحت عقد ازدواج») a case ruling about
+    # one person's state (ارتداد/مستی/مجنون شدن ولی) or a
+    # negated non-condition («حاضر بودن ولی شرط نیست») is
+    # neighbouring detail, not the conditions list; asking
+    # that case itself keeps it
+    if any(w in (query or "") for w in ("شرایط", "شروط")) \
+            and re.search(r"اگر[^.؛]{0,80}(?:مرتد|مست|مجنون"
+                          r"|بیهوش|فسخ)", s or "") \
+            and not any(w in (query or "") for w in (
+                "مرتد", "مست", "مجنون", "بیهوش", "فسخ")):
+        return True
+    # v209 subtype conditions in a general question: عقد
+    # موقت مدت/ارث sentences filled شرایط صحت عقد ازدواج
+    # (general) body; the subtype's own question keeps them
+    if "موقت" not in (query or "") and ("عقد موقت" in (s or "") or "ازدواج موقت" in (s or "")) \
+            and "عقد" in (query or ""):
+        return True
+    if "دائم" not in (query or "") and "عقد دائم" in (s or "") \
+            and "موقت" in (query or ""):
+        return True
+    # v209 named sub-topic case in a general conditions
+    # question (عزل/خواستگاری/شغار/قابله headed شرایط صحت
+    # عقد ازدواج): a case about a sub-topic the question
+    # never named is neighbouring detail
+    if any(w in (query or "") for w in ("شرایط", "شروط")):
+        _sub_case = {"عزل", "خواستگاری", "شغار", "قابله", "طلاق",
+                     "محلل", "شیر", "رضاع"}
+        if (set(content_tokens(s or "")) & _sub_case) and not (
+                set(content_tokens(query or "")) & _sub_case):
+            return True
     # dream/vision narrative (v204): a first-person vision
     # or dream-symbol sentence («در یکی از سجده هایم…
     # خرچنگ دریایی به موهایم چنگ انداخته», «خرچنگ:
@@ -4348,7 +4389,14 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
     if _sm_q and _interpretation_intent(query) and not (
             _stoks & {"سوره", "سورة", "آیه", "یعنی", "مراد",
                       "تفسیر", "نازل", "نزلت", "صمد",
-                      "اعوذ", "أعوذ"}) and not (
+                      "اعوذ", "أعوذ",
+                      # v209 verse-content words are tafsir
+                      # without naming the surah («انسان، علی
+                      # بن ابی‌طالب است و در خسران است» was
+                      # secondary, عصر answer stayed 157 chars)
+                      "خسران", "خسر", "زیان", "تواصوا",
+                      "آمنوا", "صالحات", "بالحق", "بالصبر",
+                      "خسار", "فاطمه"}) and not (
             # quoted-verse content («الله الصمد»: صمد کاملی
             # است…) is tafsir without naming the surah
             "«" in (s or "") and "»" in (s or "")) and not (
@@ -5176,7 +5224,14 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
             _sn_b = _sm_b.group(1)
             if _sn_b not in _norm_s and (
                     "ال" + _sn_b) not in _norm_s \
-                    and not _facet_carrying(query, s):
+                    and not _facet_carrying(query, s) \
+                    and not (_stoks & {
+                        # v209 verse-content tafsir (عصر:
+                        # انسان… در خسران است) binds by the
+                        # verse's own words, not the surah name
+                        "خسران", "خسر", "زیان", "تواصوا",
+                        "آمنوا", "صالحات", "بالحق", "بالصبر",
+                        "یعنی", "فاطمه"}):
                 return True
         else:
             _prim_b = _primary_topic_anchor(query)
@@ -5656,6 +5711,31 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     sc = 0.0
     if _secondary_sentence(query, s):
         sc -= 8.0
+    # v209 asker-voice quote names سوره+تفسیر so it outscored
+    # the book's own answer 41 to negative (عصر); it is the
+    # question, never the head
+    if re.search(r"شما\s+(?:فرموده|گفته|بیان\s+کرده|نوشته)"
+                 r"|فرموده‌?ای\s*[:：(]", s or ""):
+        sc -= 40.0
+    # v209 surah meaning shape («منظور از انسان، جنس انسان
+    # می‌باشد؛ یعنی انسان… در خسران است», «آنچه در تفسیر
+    # سوره والعصر بیان داشتم…») is the direct tafsir head;
+    # binding coverage alone scored it -37/-16 and عصر
+    # false-refused once the asker quote was pruned
+    if _interpretation_intent(query) and not re.search(
+            r"شما\s+(?:فرموده|گفته)", s or "") and (
+            "منظور از" in (s or "") or "مراد از" in (s or "")
+            or re.search(r"در تفسیر سوره", s or "")) and (
+            toks & {"یعنی", "خسران", "خسر", "زیان", "انسان",
+                    "فاطمه", "علی", "محمد"}):
+        sc += 30.0
+    # v209 meaning clause of a surah tafsir («یعنی در جایی
+    # که غیر از محمد، علی و فاطمه وجود دیگری نیست» scored
+    # -76 and composite refinement dropped it, عصر refused)
+    if _interpretation_intent(query) and "یعنی" in toks \
+            and toks & {"فاطمه", "علی", "محمد", "خسران",
+                        "انسان", "نهر", "خیر"}:
+        sc += 40.0
     anchors = _anchor_tokens(query)
     forms = _topic_forms_of(query)
     sc += 2.0 * len(toks & anchors) + 1.0 * len(toks & forms)
@@ -5685,6 +5765,12 @@ def _direct_head_score_raw(query: str, s: str) -> float:
             and toks & {"ظالم", "گناه"})
         if _frac_b >= 0.99:
             sc += 4.0
+        elif _interpretation_intent(query) and toks & {
+                # v209 verse-content tafsir binds by the
+                # verse's words (عصر خسران), not the surah name
+                "خسران", "خسر", "زیان", "تواصوا", "آمنوا",
+                "صالحات", "بالحق", "بالصبر"}:
+            sc += 14.0
         elif not _principle_b and not _scope_intent(query):
             sc -= 10.0 if _frac_b == 0 else 7.0 * (1 - _frac_b)
         if _covered_b and _incidental_only(
@@ -5846,6 +5932,21 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                 or "باطل می‌شود" in _s205) and not (
                 toks & {"مقدمات", "شرط", "شرایط", "شروط"}):
             sc -= 8.0
+        # v209 requirement shape heads a conditions question
+        # («در عقد ازدواج حضور دو شاهد شرط است», «صیغۀ عقد
+        # باید به زبان عربی باشد»); a negated non-condition
+        # or an order-of-words detail («لازم نیست لفظ ایجاب
+        # پیش از پذیرفتن گفته شود») does not
+        if (toks & {"شرط", "باید", "لازم", "واجب"}) and (
+                toks & _topic_forms_of(q)) and not any(
+                x in _s205 for x in (
+                    "شرط نیست", "لازم نیست", "واجب نیست",
+                    "پیش از پذیرفتن", "قبل از قبول")):
+            sc += 6.0
+        if any(x in _s205 for x in (
+                "شرط نیست", "لازم نیست")) and not any(
+                w in q for w in ("نیست", "لازم")):
+            sc -= 6.0
     # v205 method head: چگونه خوانده می‌شود is headed by the
     # composition («نماز شب هشت رکعت است، به اضافۀ دو رکعت
     # شفع و یک رکعت وتر»), not by an edge case («اگر اذان
@@ -7620,6 +7721,26 @@ def _synonym_expansions(query: str) -> list[str]:
     # (expansions were empty, speed-watch 2027-01-01); the
     # recognition vocabulary itself is the recall path for
     # every figure, front so the capped list reaches it
+    # v209 surah tafsir recall: the direct material sits in
+    # متشابهات پرسش chapters («پرسش ۱۰۹ معنای والعصر») and
+    # ارکان هدایت, while base search surfaced روش تفسیر
+    # methodology and عصر false-refused after the asker
+    # quote was pruned; name the tafsir phrasings generally
+    _sm_e = re.search(r"سوره\s+([\u0600-\u06FF]+)", query or "")
+    if _sm_e and _interpretation_intent(query):
+        _sn_e = _sm_e.group(1)
+        out = [f"تفسیر سوره {_sn_e} متشابهات",
+               f"معنای سوره {_sn_e}",
+               f"سورة {_sn_e} تفسير الإنسان"] + out
+    # v209 marriage-contract conditions recall: the list
+    # sits scattered (ایجاب و قبول، شاهد، صیغه عربی، تمایز
+    # زن) in شرح شرایع کتاب نکاح; name those facets
+    if "عقد" in (query or "") and "ازدواج" in (query or "") \
+            and any(w in (query or "") for w in (
+                "شرایط", "شروط", "صحت")):
+        out = ["شرایط عقد ازدواج ایجاب قبول شاهد",
+               "صیغه عقد ازدواج زبان عربی ایجاب قبول",
+               "عقد ازدواج حضور دو شاهد مشهور"] + out
     _fig_e = _identity_recognition_figure(query)
     if _fig_e:
         _law_e = "قانون معرفت حجت" if _fig_e == "حجت" else \
@@ -17427,7 +17548,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 270  # v208: qibla identity/symbolic heads, marriage subtype head, causal openers
+_ANSWER_LOGIC_VERSION = 272  # v209: asker-quote secondary, verse-content tafsir, conditions requirement head
 
 _CACHE_PURGED = [False]
 
@@ -18581,10 +18702,14 @@ def _substance_score(query: str, result: dict,
             failures.append("head_missing")
         _sm3 = re.search(r"سوره\s+([\u0600-\u06FF]+)", _q)
         if _sm3 and "تفسیر" in _q and not (
-                _sm3.group(1) in _ht and _ht & {
+                (_sm3.group(1) in _ht
+                 or ("ال" + _sm3.group(1)) in _ht
+                 or ("و" + _sm3.group(1)) in _ht
+                 or ("وال" + _sm3.group(1)) in _ht) and _ht & {
                     "یعنی", "مراد", "مقصود", "تفسیر", "آیه",
                     "فاطمه", "نهر", "خیر", "عطا", "بخشید",
-                    "پناه", "شر", "أعطيناك", "اعطیناک"}):
+                    "پناه", "شر", "أعطيناك", "اعطیناک",
+                    "خسران", "انسان"}):
             failures.append("head_missing")
         if "نماز" in _q and "شب" in _q and any(
                 w in _q for w in ("چطور", "چگونه", "چند")) \
@@ -19713,6 +19838,14 @@ def _prune_secondary(query: str, ans: str) -> str:
                 _keep_c = [c for c, sc in zip(_clauses, _scores)
                            if sc > max(_scores) - 8
                            or _facet_carrying(query, c)
+                           # v209 surah meaning clause («یعنی
+                           # در جایی که غیر از محمد، علی و
+                           # فاطمه…») is the tafsir itself
+                           or (_interpretation_intent(query)
+                               and "یعنی" in c and any(
+                                   w in c for w in (
+                                       "فاطمه", "خسران", "انسان",
+                                       "نهر", "خیر")))
                            or (re.match(
                                r"\s*(اول|دوم|سوم|چهارم|پنجم|"
                                r"ششم|هفتم|هشتم|نهم|دهم)\s*[:：]",
@@ -19856,6 +19989,13 @@ def _prune_secondary(query: str, ans: str) -> str:
                 _kept_bn = [p for p in kept
                             if _binds_noun(p)
                             or _facet_carrying(query, p)
+                            # v209 surah meaning piece binds
+                            # by یعنی+verse words, not surah name
+                            or (_interpretation_intent(query)
+                                and "یعنی" in p and any(
+                                    w in p for w in (
+                                        "فاطمه", "خسران", "انسان",
+                                        "نهر", "خیر")))
                             # enumeration continuation item
                             # («شرط دوم: ایمان…» under شرایط
                             # روزه binds no روزه itself)
