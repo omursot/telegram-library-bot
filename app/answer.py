@@ -3705,8 +3705,39 @@ def _secondary_sentence(query: str, s: str) -> bool:
         return True
     # fragment reference line («بلكه پس از مقدماتی واقعی به
     # وقوع (1) ماعون، 1 تا7») is not a sentence of tafsir
-    if re.search(r"\([0-9۰-۹]+\)\s*\S+\s*[،,]\s*[0-9۰-۹]+\s+تا\s*[0-9۰-۹]+\s*$",
+    if re.search(r"\([0-9۰-۹]+\)\s*\S+\s*[،,]\s*[0-9۰-۹]+\s+تا\s*[0-9۰-۹]+\s*[؛;.]?\s*$",
                  (s or "").strip()):
+        return True
+    # stock-market example material («بالاتر از قیمت واقعی‌اش
+    # مثلا حدود ۱۵ دلار… قرارداد فروش سهام» headed توبه even
+    # after the بهعنوان مثال opening was split off, v164)
+    if (_stoks & {"سهام", "سرمایه", "بورس"}) and not (
+            _qtoks_s & {"سهام", "سرمایه", "بورس", "تجارت"}):
+        return True
+    # opinion-survey framing anywhere («با ملاحظه کلام مفسرین
+    # درمی‌یابیم…» headed یونس, v164)
+    if any(x in (s or "") for x in (
+            "کلام مفسرین", "سخن مفسرین", "نظر مفسرین",
+            "ملاحظه کلام")) and "مفسر" not in (query or ""):
+        return True
+    # other topic's conditions («شرایط صحت روزه برقرار باشد»
+    # headed شرایط صحت نماز, v164): شرایط صحت/وجوب + a topic
+    # noun absent from the question
+    _cond_m = re.search(r"شرایط\s+(?:صحت|وجوب)\s+([\u0600-\u06FF]+)",
+                        s or "")
+    if _cond_m and _cond_m.group(1) not in _qtoks_s \
+            and "شرایط" in (query or ""):
+        return True
+    # surah-tafsir answer filled with recitation fiqh
+    # («سوره فیل و لایلاف قریش… منهاج الصالحین مساله 605»
+    # headed فیل, fresh2 v164)
+    if "تفسیر" in (query or "") and any(
+            x in (s or "") for x in ("منهاج الصالحین", "مساله 6",
+                                     "مسأله 6", "قرائت سوره")):
+        return True
+    # آشکار کردن discussion is not دست دادن ruling
+    if "دست دادن" in (query or "") and "آشکار" in (s or "") \
+            and "مصافحه" not in (s or ""):
         return True
     anchors = _anchor_tokens(query)
     return _homonym_only(query, s, anchors)
@@ -4704,7 +4735,8 @@ _FACET_TERMS = {
     "ماهی": [("حرام", "مکروه")],
     "قضا": [("فوت", "ترک")],
     "نصر": [("فتح", "پیروزی", "یاری")],
-    "جعفر": [("تسبیحات", "سبحان")],
+    "جعفر": [("تسبیحات", "سبحان"), ("ثواب", "آمرزش", "گناه")],
+    "عرش": [("خلق", "بناء", "دین")],
     "اخلاص": [("صمد",)],
     "ماعون": [("یتیم", "مسکین")],
     "توبه": [("پشیمانی", "ندامت")],
@@ -14087,7 +14119,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 220  # v164 prune never restores secondary, garbled-Arabic/duplicate body drop, fresh-topic expansions
+_ANSWER_LOGIC_VERSION = 221  # v164 prune never restores secondary, garbled-Arabic/duplicate body drop, fresh-topic expansions
 
 _CACHE_PURGED = [False]
 
@@ -16565,6 +16597,12 @@ def answer_question(query: str, mode: str = "fast",
     # sentences about gold/sales once "answered" one on the
     # unjudged path (2026-12-20). Refuse before cache/retrieval.
     # Ruling questions about price (زکات/محاسبه/حکم…) are exempt.
+    if ("بورس" in query or "سهام" in query) and any(
+            w in query for w in ("چگونه", "بخرم", "سود کنم",
+                                 "سرمایه‌گذاری کنم")) and not any(
+            w in query for w in ("حکم", "حلال", "حرام", "جایز")):
+        return {"answer": NOT_FOUND, "hits": [], "related": [],
+                "found": False}
     if _is_market_price_question(query):
         return {"answer": NOT_FOUND, "hits": [], "related": [],
                 "found": False}
