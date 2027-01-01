@@ -4256,6 +4256,36 @@ def _is_interrogative_sentence(s: str) -> bool:
     return False
 
 
+_SYN_REVERSE = None
+
+
+def _syn_reverse_forms(t: str) -> set:
+    """v230 lexeme-family symmetry: _SYNONYMS is one-way
+    (مسافر->[سفر], no سفر entry), so a سفر question bound
+    مسافر-phrased condition sentences not at all and every
+    clean شرایط سفر sentence scored -18..-29 under «حکم روزه
+    در سفر» (diag v189-roze). Reverse keys count as forms
+    of the anchor when no more frequent than the anchor
+    itself (مسافر df294 <= سفر df6160), so generic reverse
+    links (a common word listing a rare anchor) stay out."""
+    global _SYN_REVERSE
+    try:
+        if _SYN_REVERSE is None:
+            _rev = {}
+            for _k, _vs in _SYNONYMS.items():
+                if " " in _k:
+                    continue
+                for _v in _vs:
+                    if " " not in _v:
+                        _rev.setdefault(_v, set()).add(_k)
+            _SYN_REVERSE = _rev
+        _df_t = _token_df(t)
+        return {k for k in _SYN_REVERSE.get(t, ())
+                if k != t and _token_df(k) <= max(_df_t, 1)}
+    except Exception:
+        return set()
+
+
 def _topic_forms_of(query: str, drop: set | None = None) -> set:
     """Question topic anchors in every form the sources use:
     literal, base (ی-strip), de-ال and synonym vocabulary."""
@@ -4268,6 +4298,7 @@ def _topic_forms_of(query: str, drop: set | None = None) -> set:
         if t.endswith("ی") and len(t) >= 4:
             forms.add(t[:-1])
         forms |= {x for x in _SYNONYMS.get(t, []) if " " not in x}
+        forms |= _syn_reverse_forms(t)
     return forms
 
 
@@ -4408,7 +4439,13 @@ _COND_ITEMS = {"نیت", "استطاعت", "طهارت", "قبله", "ستر",
                "اختیار", "پشیمانی", "ندامت", "عزم", "عدالت",
                "اجتهاد", "فقاهت", "ایجاب", "قبول", "شاهد",
                "صیغه", "مالک", "قبض", "ثمن", "مبیع", "غسل",
-               "تیمم", "لباس", "مکان", "عورت", "استقبال"}
+               "تیمم", "لباس", "مکان", "عورت", "استقبال",
+               # v230 travel-condition nouns: مسافت/قصد اقامت/
+               # حد ترخص/زوال sentences state the سفر conditions
+               # but carried no condition item, so cond_bound
+               # was False for every one (diag v189-roze)
+               "مسافت", "اقامت", "ترخص", "زوال", "اذان",
+               "وطن", "افطار", "نیمروز", "نیم‌روز"}
 
 
 def _conditions_bound_sentence(query: str, s: str) -> bool:
@@ -5773,6 +5810,55 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                           "ندامت", "استغفار", "گناه", "عزم",
                           "ترک", "بازگشت", "بازگردند"}):
             return True
+    # v230 other-act-governed anchor: the asked act occurs
+    # only inside another act's compound/list («غسل توبه را
+    # به‌جا نیاورده… عباداتش صحیح», «غسل جمعه و توبه را هم
+    # انجام دهد») while the ruling predicates the other act
+    # — token presence alone kept both غسل sentences in the
+    # شرایط توبه body (diag v189-tobe). General: conditions/
+    # ruling question, other act not asked, every prim
+    # occurrence governed, no facet/condition-of-prim
+    # content, not an enumeration unit, no stated
+    # prerequisite shape («طهارت شرط صحت نماز», «بدون وضو
+    # نماز باطل» — prim independent there anyway).
+    try:
+        _q230 = query or ""
+        if any(w in _q230 for w in ("شرایط", "شروط", "حکم")) \
+                and not _method_intent(_q230):
+            _prim230 = _primary_topic_anchor(_q230)
+            if _prim230 and _prim230 in (s or "") \
+                    and not _is_enum_unit(s or "") \
+                    and not _conditions_enumeration(_q230, s or "") \
+                    and not _facet_carrying(_q230, s or ""):
+                _acts230 = (_FIQH_CHAPTERS | {
+                    "نماز", "توبه", "روزه", "حج", "زکات", "خمس"}) \
+                    - set(content_tokens(_q230)) - {_prim230}
+                _s230 = s or ""
+                _gov230 = False
+                for _act230 in _acts230:
+                    if _act230 not in _s230:
+                        continue
+                    # governed spans: «غسل توبه», «غسل جمعه و
+                    # توبه», «غسل‌ها … و توبه را انجام»
+                    _pat230 = re.compile(
+                        re.escape(_act230)
+                        + r"(?:ها|های)?\s+(?:\S+\s+و\s+)?"
+                        + re.escape(_prim230) + r"(?![\u0600-\u06FF])")
+                    _stripped230, _n230 = _pat230.subn(
+                        " ", _s230)
+                    if _n230 and _prim230 not in _stripped230:
+                        # prerequisite exemption: other act
+                        # stated as condition of prim
+                        if re.search(
+                                r"(?:شرط|صحت|باطل|بدون)[^.؛]{0,40}"
+                                + re.escape(_prim230), _s230):
+                            continue
+                        _gov230 = True
+                        break
+                if _gov230:
+                    return True
+    except Exception:
+        pass
     # surah-name homonym in its common-noun sense (عصر =
     # age / afternoon prayer: «عصر حاضر», «نماز عصر»,
     # «ظهر یا عصر» filled and headed تفسیر سوره عصر,
@@ -6441,6 +6527,7 @@ def _anchor_forms(t: str) -> set:
         forms |= {x for x in _SYNONYMS.get(t[:-1], [])
                   if " " not in x}
     forms |= {x for x in _SYNONYMS.get(t, []) if " " not in x}
+    forms |= _syn_reverse_forms(t)  # v230 سفر binds مسافر
     if t == "مصافحه":
         forms |= {"لمس", "دست"}
     return forms
@@ -6686,6 +6773,36 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     sc = 0.0
     if _secondary_sentence(query, s):
         sc -= 8.0
+    # v230 verbless list-item fragment never heads however
+    # many anchors+ruling words it binds («روزۀ واجب در حین
+    # سفر به جز آن چه استثنا شده است» direct 20 headed حکم
+    # روزه در سفر; detection alone changed nothing because
+    # head selection never consulted it, diag v189-roze).
+    # Colon headings/enum units are exempt inside the check.
+    # narrower than _is_verbless_head_fragment: a که-relative
+    # modifying the subject with the main predicate after it
+    # («روزۀ مسافری که باید نماز را شکسته بخواند… صحیح نیست»)
+    # is a complete head; only the آنچه-tail fragment (verb
+    # solely inside the final relative clause, nothing after)
+    # is penalised
+    try:
+        _toks230 = [t for t in (_clean_tok(x)
+                                for x in (s or "").split())
+                    if t.replace("\u200c", "").isalpha()]
+        _sp230 = None
+        for _i230, _t230 in enumerate(_toks230):
+            if _t230 in ("آنچه", "هرچه") or (
+                    _t230 == "آن" and _i230 + 1 < len(_toks230)
+                    and _toks230[_i230 + 1] == "چه"):
+                _sp230 = _i230
+                break
+        if _sp230 is not None and ":" not in (s or "") \
+                and not _is_enum_unit(s) and not any(
+                    _is_verbish(t) or t in _COPULA_EXTRA
+                    for t in _toks230[:_sp230]):
+            sc -= 18.0
+    except Exception:
+        pass
     # v211 bibliographic/title furniture never heads: an
     # Arabic book-title sentence («التفسیر والمفسرون (بحث
     # تفصيلي عن نشأة التفسیر… من عصر النبي», direct 18)
@@ -6818,7 +6935,8 @@ def _direct_head_score_raw(query: str, s: str) -> float:
     sc += 2.0 * len(toks & anchors) + 1.0 * len(toks & forms)
     rare = _rarest_anchor(query)
     rare_forms = ({rare} | {x for x in _SYNONYMS.get(rare, [])
-                            if " " not in x}) if rare else set()
+                            if " " not in x}
+                  | _syn_reverse_forms(rare)) if rare else set()
     has_rare = _forms_match(s or "", toks, rare_forms) or (
         bool(rare) and rare in (s or ""))
     if has_rare:
@@ -7458,6 +7576,14 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         _neighbour_subj -= {"سفر", "مسافر"}
     if "قرض" in q and any(w in q for w in ("سود", "بهره", "ربا")):
         _neighbour_subj -= {"ربا"}
+    # v230: a neighbour word that is a form of an asked
+    # anchor (مسافر for سفر) is the asked subject, not a
+    # neighbour; literal-token subtraction alone penalised
+    # every مسافر condition sentence under a سفر question
+    _asked_forms = set()
+    for _at in _anchor_tokens(q):
+        _asked_forms |= _anchor_forms(_at)
+    _neighbour_subj -= _asked_forms
     _head_toks = set(content_tokens(
         " ".join((s or "").split()[:14])))
     if (_head_toks & _neighbour_subj) - set(
@@ -10765,6 +10891,11 @@ def _seam_hard_count_raw(s: str, cheap: bool = False) -> int:
     if len(toks) < 3:
         return 0
     sig = 0
+    # v230 markdown/heading debris («***1 مقدمات نماز…»
+    # facet-inserted into شرایط صحت نماز, diag v189-namaz):
+    # never answer prose
+    if re.search(r"\*{2,}", s or ""):
+        sig += 2
     # sentence opening with a preposition + bracketed honorific
     # («در (ص) خدا رسول…»): the honorific follows a name, never a
     # preposition — the head is a reversed fragment. The same
@@ -14379,12 +14510,23 @@ def _is_verbless_head_fragment(s: str) -> bool:
     if ":" in (s or "") or "：" in (s or ""):
         return False  # a colon heading («پرسش 692: حکم…») is a
         # complete display unit, not a fragment
-    _main = toks[:toks.index("که")] if "که" in toks else toks
+    # v230: verb hiding in an آنچه/هرچه relative clause is
+    # the same fragment («روزۀ واجب در حین سفر به جز آن چه
+    # استثنا شده است» — حرام list item headed حکم روزه در
+    # سفر, direct 20, diag v189-roze)
+    _split230 = None
+    for _i230, _t230 in enumerate(toks):
+        if _t230 in ("که", "آنچه", "هرچه") or (
+                _t230 == "آن" and _i230 + 1 < len(toks)
+                and toks[_i230 + 1] == "چه"):
+            _split230 = _i230
+            break
+    _main = toks[:_split230] if _split230 is not None else toks
     if any(_is_verbish(t) or t in _COPULA_EXTRA for t in _main):
         return False
     if _main is not toks and any(
             _is_verbish(t) or t in _COPULA_EXTRA
-            for t in toks[len(_main) + 1:]):
+            for t in toks[len(_main):]):
         # «از روزهایی که در سلامت بودم و همچنین نمازهای
         # بسیار»: the only verb sits inside the که-clause and
         # the main clause is verbless — a fragment head
@@ -18805,7 +18947,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 297  # v229 complete-enum no-pad + qualified opener, enum trigger independent of length, موارد شامل shape, diversify high-score pre-fill (was 296 v228)
+_ANSWER_LOGIC_VERSION = 298  # v230 enum TOC/footer guard + item-shape vote, other-act-governed anchor secondary, reverse-synonym binding symmetry, verbless آنچه-tail head penalty, travel cond items, ruling enum adoption (was 297 v229)
 
 _CACHE_PURGED = [False]
 
@@ -21950,9 +22092,26 @@ def _enumeration_block(query: str, chunks):
             r"(دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده)\s*"
             # v227 «دو شرط دارد: شرط اول…» opener (نذر)
             r"(?:مورد|چیز|قسم|شرط)\s*(?:است|دارد)\s*[:：])")
+        def _cut_footer(_raw_f):
+            # v230: site TOC footer rides on prose chunks
+            # («… سر فصل ها فهرست موضوعات کتاب اصل اول:
+            # مقدمات نماز ، مقدمۀ اول: … 03 مقدمۀ دوم: …»);
+            # its ordinal sequence is a table of contents,
+            # never the conditions list (diag v189-namaz)
+            for _mk in ("سر فصل ها", "فهرست موضوعات",
+                        "فهرست مطالب", "فهرست کتاب"):
+                _pos = (_raw_f or "").find(_mk)
+                if _pos > 0:
+                    _raw_f = _raw_f[:_pos]
+            return _raw_f
         _seen_src = set()
         for ch in chunks or []:
-            if ch is None or _is_nav_chunk(ch.text or ""):
+            # v230: _is_title_toc_chunk beside _is_nav_chunk
+            # everywhere here — the نماز item chunk was
+            # already TOC-flagged and still supplied all
+            # seven «items» from its footer
+            if ch is None or _is_nav_chunk(ch.text or "") \
+                    or _is_title_toc_chunk(ch):
                 continue
             _raw0 = ch.text or ""
             if not (_open_re.search(_raw0)
@@ -21972,7 +22131,8 @@ def _enumeration_block(query: str, chunks):
             _win = get_chunks_range(ch.source_id,
                                     _idx - 4, _idx + 4)
             _win = [c for c in _win
-                    if not _is_nav_chunk(c.text or "")]
+                    if not _is_nav_chunk(c.text or "")
+                    and not _is_title_toc_chunk(c)]
             # binding via title/section of the window
             _bound = any(
                 f in (c.title or "")
@@ -21984,14 +22144,23 @@ def _enumeration_block(query: str, chunks):
             _opener_ch = None
             _count = None
             for c in _win:
-                _raw = (c.text or "").replace(
+                _raw = _cut_footer((c.text or "").replace(
                     "\u200f", "").replace("ى", "ی") \
                     .replace("ي", "ی").replace("ك", "ک") \
-                    .replace("ة", "ه")
+                    .replace("ة", "ه"))
                 _mo = _open_re.search(_raw)
                 if _mo:
                     _count = _NUMERAL_WORDS[_mo.group(2)]
                     _op = _mo.group(1).strip()
+                    # v230 opener hygiene: preceding footnote
+                    # citation parenthetical + marker glued
+                    # on («(احکام الشریعه… ص 7) [148] - مقدمات
+                    # نماز هفت مورد است:»)
+                    _op = re.sub(
+                        r"^\([^)]{0,120}\)\s*", "", _op)
+                    _op = re.sub(
+                        r"^\[[0-9۰-۹٠-٩]+\]\s*-?\s*", "",
+                        _op).strip()
                     # subject-in-heading: «که شامل هفت مورد
                     # است:» + section «فصل اول: آنچه به آن
                     # خمس تعلق می‌گیرد» -> complete opener.
@@ -22042,12 +22211,13 @@ def _enumeration_block(query: str, chunks):
                     if _sec_o and (getattr(c, "section", "")
                                    or "") != _sec_o:
                         continue
-                    if _is_nav_chunk(c.text or ""):
+                    if _is_nav_chunk(c.text or "") \
+                            or _is_title_toc_chunk(c):
                         continue
-                    _raw = (c.text or "").replace(
+                    _raw = _cut_footer((c.text or "").replace(
                         "\u200f", "").replace("ى", "ی") \
                         .replace("ي", "ی").replace("ك", "ک") \
-                        .replace("ة", "ه")
+                        .replace("ة", "ه"))
                     _marks = list(_ord_re.finditer(_raw))
                     for _mi, _m in enumerate(_marks):
                         _n = _ORDINAL_WORDS[_m.group(1)]
@@ -22084,6 +22254,21 @@ def _enumeration_block(query: str, chunks):
                    for i in range(1, _count + 1)):
                 continue
             _seq = [_items[i] for i in range(1, _count + 1)]
+            # v230 item-shape vote: listing fragments (bare
+            # page token, dangling heading word/comma, no
+            # verb) are a contents listing even when every
+            # word is clean Persian — garble_score of the
+            # نماز TOC items was 0.0056. Genuine خمس/نذر
+            # items are prose and do not end this way.
+            _frag230 = 0
+            for _t230, _ in _seq:
+                _tt230 = _t230.rstrip(" .؛")
+                if re.search(r"(?:^|\s)0[0-9](?:\s|$)",
+                             _t230) or _tt230.endswith(
+                        ("مقدمۀ", "مقدمه", "،", "فصل", "بخش")):
+                    _frag230 += 1
+            if _frag230 >= 2:
+                continue
             # garble guard: a reversed-OCR copy must not ship
             _joined = " ".join(t for t, _ in _seq)
             try:
@@ -22221,9 +22406,18 @@ def _thin_supplement(query: str, result: dict, final: str,
         # v221 who-is thin (دجال 201ch) was supplement-
         # ineligible; identity sentence never repaired
         whois_q = bool(_WHOIS_RE.search(q))
+        # v230 bare two-anchor fiqh topic («روزه مسافر», no
+        # حکم/شرایط word) was supplement-ineligible outright
+        # despite head_missing (diag v189-roze)
         if not (cond_q or ruling_q or interp_q or quantity_q
                 or location_q or method_q or whois_q):
-            return None
+            _bind230 = [t for t, w in _binding_anchors(q)
+                        if w >= 1.0]
+            if len(_bind230) >= 2 and any(
+                    t in _FIQH_CHAPTERS for t in _bind230):
+                ruling_q = True
+            else:
+                return None
         # topic in every form the sources use: synonyms and
         # fused/stem forms (غیبتش، مصافحه‌اش) and the دست دادن
         # phrase for prim مصافحه — exact-token prim binding
@@ -22381,6 +22575,12 @@ def _thin_supplement(query: str, result: dict, final: str,
             for _o in _others:
                 specs.append((f"{prim} {_o} جایز نیست", 12))
                 specs.append((f"{prim} {_o} حرام", 12))
+                # v230 a ruling answer is incomplete without
+                # its conditions (حکم روزه در سفر: شرایط سفر
+                # enumeration/مسافت/قصد اقامت never searched)
+                specs.append((f"شرایط {_o}", 12))
+                specs.append((f"شرایط {prim} {_o}", 12))
+                specs.append((f"{prim} {_o} شرط", 12))
         # v193: search the specific binding anchors too, not
         # only prim (prim پوشیدن searched گردنبند rulings for
         # طلا; prim ارث never searched دختر's share). Binding
@@ -22525,7 +22725,7 @@ def _thin_supplement(query: str, result: dict, final: str,
         _head_enum_b = bool(_head0_b) and (
             _conditions_enumeration(query, _head0_b)
             or _is_enum_unit(_head0_b))
-        if cond_q:
+        if cond_q or (ruling_q and head_only):
             _block = _enumeration_block(
                 query, [c for c, _ in pool])
             if _block is not None:
@@ -22541,9 +22741,27 @@ def _thin_supplement(query: str, result: dict, final: str,
                         r"\[[0-9۰-۹٠-٩]+\]|[\u064b-\u0652]",
                         "", _x or ""))
                 _final_norm_b = _norm_have(final)
+                def _content_have(_t_b):
+                    # v230 head already lists items inline
+                    # without ordinals («تعداد نمازها، وقت
+                    # نمازها، قبله…») — ordinal-text match
+                    # counted 0/7 and the duplicate TOC list
+                    # padded the answer (diag v189-namaz)
+                    _c_b = re.sub(
+                        r"^\s*(?:شرط\s+)?(اول|اوّل|دوم|دوّم|"
+                        r"سوم|سوّم|چهارم|پنجم|ششم|هفتم|هشتم|"
+                        r"نهم|دهم)\s*[:：]\s*", "", _t_b)
+                    _c_b = re.sub(r"\b0[0-9]\b", " ", _c_b)
+                    _c_b = re.sub(
+                        r"(مقدمۀ|مقدمه|فصل|بخش)\s*$", "",
+                        _c_b.rstrip(" ،؛."))
+                    _cn_b = _norm_have(_c_b)
+                    return len(_cn_b) >= 6 and \
+                        _cn_b[:30] in _final_norm_b
                 _have_b = sum(
                     1 for _t_b, _ in _seq_b
-                    if _norm_have(_t_b)[:40] in _final_norm_b)
+                    if _norm_have(_t_b)[:40] in _final_norm_b
+                    or _content_have(_t_b))
                 if _have_b >= len(_seq_b) // 2:
                     # v229 complete enumeration already ships:
                     # the length floor must not pad it with
@@ -22642,9 +22860,13 @@ def _thin_supplement(query: str, result: dict, final: str,
                                 or _block_norm_b[:80]
                                 in _nx_b):
                             continue
-                        if not _head_enum_b and \
-                                _secondary_sentence(
-                                    query, _x_b):
+                        # v230 fragment/secondary drop also
+                        # beside an enumeration head («***1…»
+                        # and نمازجمعه fragment retained);
+                        # the enum head piece itself is spared
+                        if _secondary_sentence(query, _x_b) \
+                                and not (_head_enum_b
+                                         and not _keep_b):
                             continue
                         _keep_b.append(_x_b)
                     # v228: enumeration heads a conditions
