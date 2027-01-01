@@ -36,3 +36,13 @@ def test_surah_meaning_expansions_front():
     out = _synonym_expansions(
         "سوره فیل درباره چه حادثه‌ای است و معنای آیات آن چیست؟")
     assert out and "تفسیر سوره فیل" in out[:3]
+
+
+def test_moqaddamat_enumeration():
+    from app.answer import _conditions_enumeration, _secondary_sentence
+    assert _conditions_enumeration(
+        "شرایط صحت نماز چیست؟",
+        "مقدمات نماز هفت مورد است: تعداد نمازها، وقت نمازها، قبله، لباس نمازگزار، مکان نماز، آنچه سجده بر آن صحیح است، اذان و اقامه.")
+    assert not _secondary_sentence(
+        "شرایط صحت نماز چیست؟",
+        "مقدمات نماز هفت مورد است: تعداد نمازها، وقت نمازها، قبله، لباس نمازگزار، مکان نماز، اذان و اقامه.")

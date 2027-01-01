@@ -3401,6 +3401,24 @@ def _conditions_enumeration(query: str, s: str) -> bool:
     toks = set(content_tokens(s or ""))
     toks |= {t[2:] for t in toks if t.startswith("ال")
              and len(t) > 4}
+    # مقدمات enumeration: library has no شرایط صحت نماز list;
+    # the clean enumeration is «مقدمات نماز هفت مورد است: …»
+    # (شرایع ج۱ ص۸۳) — no شرط token, numeral binds مقدمات
+    if toks & {"مقدمات", "مقدمه"} and re.search(
+            r"(?:یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|"
+            r"[0-9۰-۹]+)\s*(?:مورد|مقدمه)", s or ""):
+        forms = _topic_forms_of(query, drop=_COND_Q_WORDS)
+        if toks & forms or any(f in (s or "") for f in forms
+                               if len(f) >= 3):
+            return True
+    # شروط + topic + >=2 condition items, no numeral
+    # («از شروط نماز باشد مثل طهارت و رو به قبله بودن»)
+    if toks & {"شرط", "شروط"} and len(toks & {
+            "طهارت", "قبله", "ستر", "وقت", "نیت", "وضو",
+            "لباس", "مکان", "عورت"}) >= 2:
+        forms = _topic_forms_of(query, drop=_COND_Q_WORDS)
+        if toks & forms:
+            return True
     if not (toks & {"شرط", "شرایط", "شروط", "ارکان", "رکن",
                     "مبطلات", "واجبات"}):
         return False
@@ -4115,7 +4133,9 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                 and toks & {"جایز", "عدم", "نباید", "حرام"}:
             sc += 8.0
         if "کفاره" in q and toks & {"اطعام", "مسکین", "مساکین",
-                                     "پوشاندن", "آزاد", "برده"}:
+                                     "پوشاندن", "آزاد", "برده"} \
+                and (has_rare or set(content_tokens(q)) & {
+                    "قسم", "سوگند", "یمین", "حلف", "نذر"}):
             sc += 4.0
     # helping-the-oppressor principle head, with or without the
     # word حرام in the question («حکم کمک کردن به ظالم» headed
@@ -4146,10 +4166,13 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                 and not any(f in (s or "") for f in _forms_c
                             if len(f) >= 3):
             sc -= 8.0
-        elif toks & _forms_c and toks & {
-                "شرط", "شرایط", "شروط", "ارکان", "مبطلات",
-                "واجب", "صحیح", "باطل", "نیت", "استطاعت",
-                "وضو", "قبله", "ستر", "وقت"}:
+        elif toks & _forms_c and (
+                toks & {"شرط", "شرایط", "شروط", "ارکان",
+                        "مبطلات", "مقدمات", "مقدمه"}
+                or len(toks & {"نیت", "استطاعت", "وضو", "قبله",
+                               "ستر", "وقت", "طهارت"}) >= 2):
+            # واجب/صحیح/باطل alone made قضای نماز head score
+            # 12 like a conditions enumeration (v171)
             sc += 5.0
     # names-list question («به چه کسانی اشاره دارد و نام چه
     # کسانی آمده»): a sentence naming several of the people
@@ -5248,9 +5271,9 @@ def _synonym_expansions(query: str) -> list[str]:
                         f"مبطلات {_t}", f"شرایط صحت {_t}",
                         f"{_t} صحیح است", f"شروط {_t}"]
         if "نماز" in (query or "") and "شرایط" in (query or ""):
-            out = ["شرایط صحت نماز طهارت قبله ستر وقت نیت",
-                   "شروط نماز طهارت استقبال قبله",
-                   "مقدمات نماز طهارت قبله ستر عورت"] + out
+            out = ["مقدمات نماز هفت مورد وقت قبله لباس مکان",
+                   "شرایط صحت نماز طهارت قبله ستر وقت نیت",
+                   "شروط نماز طهارت رو به قبله بودن"] + out
         if "وضو" in (query or ""):
             out += ["شرایط صحت وضو نیت ترتیب موالات",
                     "وضو باطل می‌شود"]
@@ -14554,7 +14577,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 229  # v172 quoted-verse rare exclusion, definitional copula, surah-meaning intent, syn normalize, other-kafara amount, generic نماز conditions
+_ANSWER_LOGIC_VERSION = 230  # v172 quoted-verse rare exclusion, definitional copula, surah-meaning intent, syn normalize, other-kafara amount, generic نماز conditions
 
 _CACHE_PURGED = [False]
 
