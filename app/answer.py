@@ -5461,6 +5461,16 @@ def _location_intent(query: str) -> bool:
                for w in _LOCATION_Q_WORDS)
 
 
+def _method_intent(query: str) -> bool:
+    """How-is-it-done question (نماز شب چگونه خوانده
+    می‌شود): the composition/method sentence must head
+    the answer, not an edge case (اگر اذان صبح شود…)."""
+    q = query or ""
+    return any(w in q for w in ("چگونه", "چطور", "کیفیت")) \
+        and any(w in q for w in ("خوانده", "انجام", "به‌جا",
+                                 "بجا", "اقامه", "عمل"))
+
+
 def _historical_location_narrative(query: str, s: str) -> bool:
     """Past-location / change-of-location narrative under a
     present-location question that never asked the history:
@@ -5763,6 +5773,33 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                 and not any(w in q for w in (
                     "وقت", "اذان", "طلوع")):
             sc -= 8.0
+        # v206: narration/virtue shape («روایت شده است که
+        # هرکس… برایش نماز شب نوشته می‌شود», direct 21.5)
+        # is not the method composition, however many
+        # رکعت/وتر words it carries
+        if any(x in _s205b for x in (
+                "روایت شده", "نقل شده", "نوشته می‌شود",
+                "نوشته میشود")) and not any(
+                w in q for w in ("فضیلت", "ثواب", "روایت")):
+            sc -= 10.0
+        # v206: all-prayers enumeration («در حضر، سی وچهار
+        # رکعت است. قبل از نماز ظهر… عصر… مغرب… عشا… و
+        # نماز شب یازده رکعت…», direct 22.5) buries the
+        # asked prayer behind every other prayer; the
+        # composition sentence itself must head
+        _others_p = {"ظهر", "عصر", "مغرب", "عشا", "صبح"}
+        if len(toks & _others_p) >= 3 and "شب" in q \
+                and "شب" not in _s205b[:40]:
+            sc -= 8.0
+        # v206: named occasion prayer not asked («نماز شب
+        # فطر دو رکعت است…», direct 24) outscored the
+        # composition sentence in the head supplement
+        _occ = {"فطر", "قربان", "عید", "جمعه", "جماعت",
+                "میت", "آیات", "قضا", "مسافر", "جعفر",
+                "استسقا", "وحشت", "غفیله"}
+        if (toks & _occ) and not (toks & _occ & set(
+                content_tokens(q))):
+            sc -= 12.0
     # names-list question («به چه کسانی اشاره دارد و نام چه
     # کسانی آمده»): a sentence naming several of the people
     # is the direct head, a chapter listing is not (وصیت
@@ -17231,7 +17268,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 266  # v205: conditions enumeration gate (facet-dropped شرایط), conditions/method heads, tatweel debris
+_ANSWER_LOGIC_VERSION = 267  # v206: cache-replay None guard, head supplement after thin + method questions
 
 _CACHE_PURGED = [False]
 
@@ -19920,8 +19957,13 @@ def _thin_supplement(query: str, result: dict, final: str,
         # historical narrative heads the body; supplement
         # searches the identity phrasings, generally
         location_q = _location_intent(q)
+        # v206: method questions were supplement-ineligible,
+        # so the composition sentence (نماز شب هشت رکعت…
+        # شفع و وتر, direct 21.5) could never be brought to
+        # the head when it never entered the body pool
+        method_q = _method_intent(q)
         if not (cond_q or ruling_q or interp_q or quantity_q
-                or location_q):
+                or location_q or method_q):
             return None
         # topic in every form the sources use: synonyms and
         # fused/stem forms (غیبتش، مصافحه‌اش) and the دست دادن
@@ -19977,6 +20019,15 @@ def _thin_supplement(query: str, result: dict, final: str,
                      (f"{prim} سمت سوی است", 12)]
             specs += [(e, 12) for e in
                       _synonym_expansions(query)[:2]]
+        elif method_q and not cond_q and not ruling_q:
+            _others_m = [t for t in _anchor_tokens(q)
+                         if t != prim][:2]
+            _topic_m = " ".join(_others_m + [prim])
+            specs = [(f"{_topic_m} رکعت شفع وتر", 12),
+                     (f"{_topic_m} هشت رکعت", 12),
+                     (f"{_topic_m} یازده رکعت", 12),
+                     (f"{prim} رکعت است", 12),
+                     (f"{_topic_m} ابتدا سپس", 12)]
         elif cond_q:
             specs = [(f"شرایط صحت {prim}", 12),
                      (f"شرایط {prim}", 12),
@@ -20117,6 +20168,18 @@ def _thin_supplement(query: str, result: dict, final: str,
                     str(raw).strip())
                 s = re.sub(r"^\s*(پاسخ|جواب)\s*[:：]\s*",
                            "", s).strip()
+                # v206: leading citation furniture («(احکام
+                # الشریعه… صلاة: ص 7) [148] - مقدمات نماز
+                # هفت مورد است…») made the enumeration
+                # secondary and dropped its score 23->16;
+                # strip the furniture, keep the sentence
+                s = re.sub(
+                    r"^\s*\([^()]{0,140}\)\s*"
+                    r"(\[[0-9۰-۹٠-٩]+\]\s*)?[-–—]\s*",
+                    "", s).strip()
+                s = re.sub(
+                    r"^\s*\[[0-9۰-۹٠-٩]+\]\s*[-–—]\s*",
+                    "", s).strip()
                 s = re.sub(r"^\s*[-–—*•]+\s*", "", s)
                 # v188 script-variant normalization: the only
                 # فاطمه/خیر کثیر sentence (varesin article)
@@ -20215,7 +20278,12 @@ def _thin_supplement(query: str, result: dict, final: str,
                     # no شطرنج; its chunk title (حکم بازی
                     # شطرنج) binds it to the asked ruling
                     continue
-                if cond_q:
+                if method_q and not cond_q and not ruling_q:
+                    if not (toks & {"رکعت", "شفع", "وتر",
+                                    "ابتدا", "سپس", "ترتیب",
+                                    "نیت"}):
+                        continue
+                elif cond_q:
                     if not (toks & _shape) or not (
                             toks & _cond_vocab):
                         continue
@@ -20327,13 +20395,23 @@ def _thin_supplement(query: str, result: dict, final: str,
                     continue
                 # near-duplicate of the body or of an
                 # already-chosen supplement (the مقدمات
-                # enumeration in another wording)
-                if any(toks and ht and len(toks & ht) /
-                       max(1, min(len(toks), len(ht)))
-                       >= 0.55 for ht in _have_toks):
+                # enumeration in another wording); v206:
+                # head-only exempt — the composition
+                # sentence (نماز شب هشت رکعت… شفع و وتر)
+                # is near-duplicate of the در حضر body
+                # piece burying it, and promoting exactly
+                # that sentence to the head is the point
+                if not head_only and any(
+                        toks and ht and len(toks & ht) /
+                        max(1, min(len(toks), len(ht)))
+                        >= 0.55 for ht in _have_toks):
                     continue
                 rank = score + 3 * len(
-                    toks & (_cond_vocab if cond_q else
+                    toks & ({"رکعت", "شفع", "وتر", "یازده",
+                             "هشت", "ابتدا", "سپس"}
+                            if method_q and not cond_q
+                            and not ruling_q else
+                            _cond_vocab if cond_q else
                             _MEANING_VOCAB if interp_q
                             and not ruling_q
                             else _qty_vocab if quantity_q
@@ -20393,9 +20471,10 @@ def _thin_supplement(query: str, result: dict, final: str,
             if (len(out) >= 700 and not head_only) \
                     or added >= (1 if head_only else 5):
                 break
-            if any(toks and ht and len(toks & ht) /
-                   max(1, min(len(toks), len(ht))) >= 0.55
-                   for ht in _have_toks):
+            if not head_only and any(
+                    toks and ht and len(toks & ht) /
+                    max(1, min(len(toks), len(ht))) >= 0.55
+                    for ht in _have_toks):
                 continue
             if ch.id in hit_ids:
                 cite_i = [c.id for c, _ in hits].index(
@@ -20886,7 +20965,8 @@ def _missing_facet_terms(query: str, fail: list,
 
 
 
-def _final_head_direct(query: str, final: str) -> bool:
+def _final_head_direct(query: str, final: str,
+                       strong: bool = False) -> bool:
     """Final body already opens with a direct, non-secondary
     sentence: the head-only supplement scan (خمس معدن
     final_gate 0.9s, v191) cannot improve that head, so it
@@ -20898,9 +20978,13 @@ def _final_head_direct(query: str, final: str) -> bool:
         _body = final[_pm.end():] if _pm else (final or "")
         _pieces = [x.strip() for x in split_sentences(_body)
                    if x.strip()]
+        # strong (v206): an edge-case head scoring 11-12
+        # (اذان صبح / ارکان پنج‌تا) is not direct enough to
+        # skip the head supplement when the library holds
+        # a 21-23 composition/enumeration sentence
         return bool(_pieces) and not _secondary_sentence(
             query, _pieces[0]) and _direct_head_score(
-                query, _pieces[0]) >= 8
+                query, _pieces[0]) >= (15 if strong else 8)
     except Exception:
         return False
 
@@ -21172,6 +21256,18 @@ def answer_question(query: str, mode: str = "fast",
                             query, cached, _fin_c)
                         if _thin_c is not None:
                             _fin_c, cached["hits"] = _thin_c
+                    # v206: cache replay gets the same head
+                    # repair as fresh (نماز شب cached with
+                    # the روایت/اذان head, composition
+                    # sentence outside the body)
+                    if _method_intent(query) and not \
+                            _final_head_direct(
+                                query, _fin_c, strong=True):
+                        _head_c = _thin_supplement(
+                            query, cached, _fin_c,
+                            head_only=True)
+                        if _head_c is not None:
+                            _fin_c, cached["hits"] = _head_c
                     _fin_c = _final_topic_guard(
                         query, _pre_c, _fin_c)
                     if _fin_c == NOT_FOUND:
@@ -21182,11 +21278,17 @@ def answer_question(query: str, mode: str = "fast",
                         # foreign-kafara prune, although the
                         # fresh pipeline answers it)
                         cached = None
-                    # never restore the unpruned body: it
-                    # re-ships secondary filler (v164)
-                    cached["answer"], cached["hits"] = \
-                        _renumber_citations_first_cited(
-                            _fin_c, cached.get("hits") or [])
+                    if cached is not None:
+                        # never restore the unpruned body: it
+                        # re-ships secondary filler (v164);
+                        # v206: guard — the refusal branch
+                        # above sets cached=None and this
+                        # renumber crashed the replay
+                        # (AttributeError, local probe)
+                        cached["answer"], cached["hits"] = \
+                            _renumber_citations_first_cited(
+                                _fin_c,
+                                cached.get("hits") or [])
                 if cached is not None:
                     _rel_before = [ch.id for ch, _ in
                                    cached.get("related") or []]
@@ -21811,12 +21913,20 @@ def answer_question(query: str, mode: str = "fast",
                                          _final)
                 if _thin is not None:
                     _final, result["hits"] = _thin
-            elif "head_missing" in (
-                    result.get("_substance_fail") or []) \
-                    and not _final_head_direct(query, _final):
-                # v189: substantial body, indirect head —
-                # one direct cited sentence from the library
-                # opens the answer (حکم غیبت)
+            # v206: independent of the thin branch — شرایط
+            # صحت نماز took the thin supplement (2711->1236)
+            # and the elif head supplement never ran, so the
+            # مقدمات enumeration (direct 23) never headed
+            # the ارکان body; نماز شب substance passed on the
+            # اذان edge case (11) while the composition
+            # sentence (21.5) sat outside the body. Head
+            # supplement itself gates on best >= head+3.
+            if _final != NOT_FOUND and (
+                    "head_missing" in (
+                        result.get("_substance_fail") or [])
+                    or _method_intent(query)) \
+                    and not _final_head_direct(
+                        query, _final, strong=True):
                 _head_supp = _thin_supplement(
                     query, result, _final, head_only=True)
                 if _head_supp is not None:
