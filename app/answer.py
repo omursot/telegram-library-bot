@@ -1812,7 +1812,11 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
         # rulings in the global ranking, not only at head time
         b += 0.35 * max(0.0, _direct_head_score(query, s))
         return b
-    picked.sort(key=lambda p: -(p[2] + _bonus(p[0])))
+    # v182: owner priority (Persian, books before articles,
+    # Ahmed/Ansar books first) weighs sentence selection itself,
+    # not only the final source order
+    picked.sort(key=lambda p: -(p[2] + _bonus(p[0])
+                                + _priority_bonus(hits[p[1]][0])))
     # near-duplicate sentences (the same پرسش in web + PDF
     # copies) must not both ship («نماز میت» answer repeated
     # its مزد sentence twice, 2026-12-17); and weak filler
@@ -1829,6 +1833,14 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                       "شفع", "وتر", "نافله"}
     _syn_terms_all = {syn for t in q
                       for syn in _SYNONYMS.get(t, [])}
+    # v182 article cap: when qualifying book sentences exist,
+    # article sentences beyond the cap are deferred (not dropped:
+    # they refill slots the books leave empty below, and the
+    # completeness appends after this loop may still add a
+    # needed article facet sentence)
+    _art_cap = _article_sentence_cap(picked, hits, max_sentences)
+    _art_kept = 0
+    _deferred_articles: list[tuple[str, int]] = []
     for s, i, _sc, _ov, _sim in picked:
         if s in seen:
             continue
@@ -1887,10 +1899,23 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                 and not any(_token_df(t) <= 1000
                             for t in (q & _dtoks(s))):
             continue
+        if _art_cap is not None and not _is_book(hits[i][0]):
+            if _art_kept >= _art_cap:
+                _deferred_articles.append((s, i))
+                continue
+            _art_kept += 1
         seen.add(s); uniq.append((s, i))
         _covered |= _stoks
         if len(uniq) >= max_sentences:
             break
+    # deferred articles refill any slots qualifying books did
+    # not take: the cap reorders evidence, it never thins the
+    # answer or drops the only answering article
+    for _ds, _di in _deferred_articles:
+        if len(uniq) >= max_sentences:
+            break
+        if _ds not in seen:
+            seen.add(_ds); uniq.append((_ds, _di))
     # completeness coverage: a kept set can rank high yet leave
     # a query aspect with no sentence at all (اعتکاف without
     # مسجد, حج without استطاعت, multi-part نماز شب without
@@ -1908,7 +1933,9 @@ def _extractive_answer(query: str, hits: list[tuple[Chunk, float]], max_sentence
                 if _qt in q and _t & set(_syns):
                     _qcovered.add(_qt)
         _by_score = sorted(picked,
-                           key=lambda p: -(p[2] + _bonus(p[0])))
+                           key=lambda p: -(p[2] + _bonus(p[0])
+                                           + _priority_bonus(
+                                               hits[p[1]][0])))
         # a rare facet word the question itself names
         # (استطاعت, df 62) must appear literally, not only via
         # synonym vocabulary (توانایی/زاد و راحله): the asker
@@ -3187,8 +3214,35 @@ def _select_judged(pool: list[tuple[Chunk, float]], scores: dict[int, int],
     answer, 2=important part of the answer). A passing mention (1)
     survives only when nothing better exists and it carries an anchor
     word; unrelated chunks (0) never reach the answer."""
-    ranked = sorted(range(len(pool)), key=lambda i: (-scores.get(i, 0), i))
-    kept = [pool[i] for i in ranked if scores.get(i, 0) >= 2]
+    # v182: inside one judge score, owner priority breaks ties
+    # (Persian / book / Ahmed first); and when book evidence
+    # qualifies (judge score >= 2 from at least one book source),
+    # articles are capped so a wall of score-3 articles cannot
+    # crowd the qualifying books out of the cited set (watchdog
+    # 2027-01-01: 7/8 cited articles). The highest-scored
+    # articles keep their slots, capped-out articles fall to
+    # related, and with no qualifying book there is no cap at
+    # all — the only answering article is never dropped.
+    ranked = sorted(range(len(pool)),
+                    key=lambda i: (-scores.get(i, 0),
+                                   -_priority_bonus(pool[i][0]), i))
+    qualified = [i for i in ranked if scores.get(i, 0) >= 2]
+    book_sources = {pool[i][0].source_id for i in qualified
+                    if _is_book(pool[i][0])}
+    if len(book_sources) >= 2:
+        article_cap = max(2, limit // 3)
+    elif book_sources:
+        article_cap = max(3, limit // 2)
+    else:
+        article_cap = None
+    kept_idx, n_articles = [], 0
+    for i in qualified:
+        if article_cap is not None and not _is_book(pool[i][0]):
+            if n_articles >= article_cap:
+                continue
+            n_articles += 1
+        kept_idx.append(i)
+    kept = [pool[i] for i in kept_idx]
     if not kept:
         kept = [pool[i] for i in ranked
                 if scores.get(i, 0) == 1 and _chunk_anchor_count(pool[i][0], anchors) >= 1][:3]
@@ -3651,6 +3705,135 @@ def _anecdote_sentence(query: str, s: str) -> bool:
         r"شهید شد|افطار نمود|ترک کرد|انجام داد)", t))
 
 
+# --- identity-recognition facet (v182) ---------------------
+# «نشانه‌های شناخت یمانی موعود … از کجا می‌توان او را
+# شناخت؟» headed with generic نشانه‌های ظهور/قائم material
+# (خسف بیداء، قتل نفس زکیه) while قانون معرفت حجت sat
+# mid-answer (speed-watch 2027-01-01): نشانه/شناخت/موعود
+# anchors are shared by both, so anchor overlap cannot
+# separate recognition signs OF the asked figure from
+# ظهور signs in general. One general mechanism for every
+# figure (یمانی/قائم/مهدی/امام/حجت…): expansions, head
+# scoring, secondary pruning and facet terms all consult
+# the same three classifiers below.
+_IDENTITY_FIGURE_CACHE: dict = {}
+_IDENTITY_FORMS = {
+    "یمانی": {"یمانی", "الیمانی"},
+    "قائم": {"قائم", "القائم", "مهدی", "المهدی", "موعود",
+             "منجی"},
+    "مهدی": {"مهدی", "المهدی", "قائم", "القائم", "موعود",
+             "منجی"},
+    "منجی": {"منجی", "موعود", "مهدی", "قائم"},
+    "موعود": {"موعود", "منجی", "مهدی", "قائم"},
+    "حجت": {"حجت", "الحجت", "حجه", "الحجه"},
+    "امام": {"امام", "الامام"},
+    "احمدالحسن": {"احمدالحسن", "احمد", "الحسن"},
+}
+_RECOGNITION_SIGN_WORDS = {
+    "وصیت", "وصیه", "پرچم", "رایت", "رایه", "نشانه",
+    "علامت", "علائم", "علایم", "نص", "شناخته", "شناخت",
+    "معرفت", "معرفه", "بیعت"}
+
+
+def _identity_recognition_figure(query: str):
+    """The figure whose recognition signs are asked, or
+    None: a recognition cue (نشانه‌های شناخت / از کجا
+    بشناسیم / چگونه بشناسیم / راه شناخت) bound to a named
+    figure. A plain نشانه‌های ظهور question is not one."""
+    q = query or ""
+    if q in _IDENTITY_FIGURE_CACHE:
+        return _IDENTITY_FIGURE_CACHE[q]
+    qn = q.replace("ي", "ی").replace("ك", "ک") \
+        .replace("\u200c", " ")
+    fig = None
+    if "احمدالحسن" in qn.replace(" ", "") or \
+            "احمد الحسن" in qn:
+        fig = "احمدالحسن"
+    elif "امام زمان" in qn or "ولی عصر" in qn:
+        fig = "مهدی"
+    elif "صاحب الامر" in qn or "صاحب‌الامر" in q:
+        fig = "قائم"
+    else:
+        _qt = set(content_tokens(qn))
+        for _f in ("یمانی", "قائم", "مهدی", "منجی",
+                   "موعود", "حجت", "امام"):
+            if _f in _qt:
+                fig = _f
+                break
+    if fig and not re.search(
+            r"(نشانه|علامت|علائم|علایم)[^؟]{0,30}"
+            r"(شناخت|شناسایی|معرفت)"
+            r"|(راه|روش|طریق|کیفیت)\s+(شناخت|شناسایی|معرفت)"
+            r"|(از کجا|چگونه|چطور|با چه|به چه|از چه راه)"
+            r"[^؟]{0,45}(بشناس|می شناس|میشناس|شناخته|"
+            r"شناخت|شناسایی)"
+            r"|(?<![\u0600-\u06FF])(بشناسیم|بشناسم|"
+            r"شناخته می شود|شناخته میشود)"
+            r"(?![\u0600-\u06FF])"
+            r"|(?<![\u0600-\u06FF])شناخت\s+\S{0,20}?"
+            r"(یمانی|قائم|مهدی|امام|حجت|منجی|موعود|احمد)",
+            qn):
+        fig = None
+    if len(_IDENTITY_FIGURE_CACHE) > 256:
+        _IDENTITY_FIGURE_CACHE.clear()
+    _IDENTITY_FIGURE_CACHE[q] = fig
+    return fig
+
+
+def _recognition_sign_sentence(query: str, s: str,
+                               toks=None) -> bool:
+    """Sentence naming recognition signs of the asked
+    figure itself: قانون معرفت حجت, the وصیت/علم/پرچم
+    triad, or the figure bound to a sign word (وصیت،
+    پرچم، نشانه، نص، شناخته‌شدن…). Generic موعود/منجی
+    wording does not bind a یمانی question."""
+    fig = _identity_recognition_figure(query)
+    if not fig:
+        return False
+    sn = (s or "").replace("ي", "ی").replace("ك", "ک") \
+        .replace("ة", "ه").replace("\u200c", " ")
+    if toks is None:
+        toks = _stem_forms(set(content_tokens(sn)))
+    if {"قانون", "معرفت"} <= toks or \
+            {"قانون", "معرفه"} <= toks or \
+            "معرفت حجت" in sn or "معرفه الحجه" in sn:
+        return True
+    _forms = _IDENTITY_FORMS.get(fig, {fig})
+    _triad = sum((bool(toks & {"وصیت", "وصیه"}),
+                  bool(toks & {"پرچم", "رایت", "رایه"}),
+                  "علم" in toks))
+    if _triad >= 2 and toks & {"شناخته", "شناخت", "معرفت",
+                               "معرفه", "حجت", "امام"}:
+        return True
+    return bool(toks & _forms) and bool(
+        toks & _RECOGNITION_SIGN_WORDS)
+
+
+def _generic_zuhur_sign_sentence(query: str, s: str,
+                                 toks=None) -> bool:
+    """Generic ظهور-sign material (نشانه‌های ظهور، خسف
+    بیداء، نفس زکیه، سفیانی…) that does not name the
+    asked figure's recognition: secondary for an
+    identity-recognition question, however many نشانه/
+    شناخت anchors it shares with the question."""
+    if not _identity_recognition_figure(query):
+        return False
+    if _recognition_sign_sentence(query, s, toks):
+        return False
+    sn = (s or "").replace("ي", "ی").replace("ك", "ک") \
+        .replace("\u200c", " ")
+    if toks is None:
+        toks = _stem_forms(set(content_tokens(sn)))
+    if any(x in sn for x in (
+            "خسف", "نفس زکیه", "صیحه", "ندای آسمانی",
+            "سفیانی", "دجال", "نشانه حتمی", "نشانه های حتمی",
+            "علائم حتمی", "علامت حتمی")):
+        return True
+    return bool(toks & {"ظهور", "قیام"}) and bool(
+        toks & {"نشانه", "علامت", "علائم", "علایم"})
+
+
+
 def _secondary_sentence_raw(query: str, s: str) -> bool:
     """Material that must not enter (or head) the answer body:
     a quoted question, a homonym trap, or another subtype's
@@ -3683,6 +3866,18 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
              "تلویزیون", "شبکه", "کورانی"}
     _stoks = _stem_forms(set(content_tokens(s or "")))
     _sn2 = (s or "").replace("ك", "ک").replace("ي", "ی")
+    # identity-recognition question («نشانه‌های شناخت
+    # یمانی…»): generic ظهور/قائم signs (خسف بیداء، نفس
+    # زکیه، نشانه‌های ظهور) are secondary unless the
+    # sentence names the asked figure's own recognition
+    # (قانون معرفت حجت/وصیت/پرچم) — they headed and filled
+    # the answer live (speed-watch 2027-01-01). Explicitly
+    # asking نشانه‌های ظهور too keeps them in the body.
+    if _generic_zuhur_sign_sentence(query, s, _stoks) and not any(
+            x in (query or "").replace("\u200c", " ")
+            for x in ("نشانه های ظهور", "نشانه ظهور",
+                      "علائم ظهور", "علامت ظهور")):
+        return True
     if not (_news & set(content_tokens(query or ""))) and (
             _news & _stoks or "شارون" in _sn2
             or "نخست‌وزیر" in _sn2) and not (
@@ -4779,6 +4974,22 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                 toks & {"پشیمانی", "ندامت", "عزم", "ترک",
                         "گناه", "استغفار"}):
             sc -= 10.0  # «با شرایط پذیرش» states no condition
+    # identity-recognition head (v182): the sentence naming
+    # the asked figure's recognition signs (قانون معرفت
+    # حجت، وصیت/پرچم یمانی) is the direct head; generic
+    # ظهور-sign material sharing نشانه/شناخت/موعود anchors
+    # scored 16 and headed it live (speed-watch 2027-01-01)
+    _fig_h = _identity_recognition_figure(q)
+    if _fig_h:
+        if _recognition_sign_sentence(query, s, toks):
+            sc += 18.0
+            if "قانون" in toks:
+                sc += 4.0
+        elif _generic_zuhur_sign_sentence(query, s, toks):
+            sc -= 14.0
+        elif not (toks & _IDENTITY_FORMS.get(_fig_h, {_fig_h})):
+            sc -= 4.0  # meta material naming neither figure
+            # nor its recognition signs
     return sc
 
 
@@ -4791,7 +5002,8 @@ def _facet_principle(query: str, toks: set) -> bool:
     وسیله) — facet + ruling/condition shape is evidence."""
     q = query or ""
     return bool(
-        (any(w in q for w in ("عطر", "ادکلن"))
+        _recognition_sign_sentence(query, " ".join(toks), toks)
+        or (any(w in q for w in ("عطر", "ادکلن"))
          and "الکل" in toks and toks & {
              "پاک", "نجس", "مست", "حرام", "جایز"})
         or ("دست دادن" in q
@@ -5545,6 +5757,8 @@ def _facet_carrying(query: str, s: str) -> bool:
     prune removed that very sentence and the shipped answer
     lost the facet (حج/ربا/ماهی local v161)."""
     try:
+        if _recognition_sign_sentence(query, s):
+            return True
         anchors = _anchor_tokens(query)
         return any(_syn_match(s, {t})
                    for a in anchors
@@ -5556,6 +5770,20 @@ def _facet_carrying(query: str, s: str) -> bool:
 
 def _synonym_expansions(query: str) -> list[str]:
     out = []
+    # identity-recognition phrasings first (v182): the base
+    # search for «نشانه‌های شناخت یمانی» returned نشانه‌های
+    # ظهور/قائم chunks and no قانون معرفت حجت chunk at all
+    # (expansions were empty, speed-watch 2027-01-01); the
+    # recognition vocabulary itself is the recall path for
+    # every figure, front so the capped list reaches it
+    _fig_e = _identity_recognition_figure(query)
+    if _fig_e:
+        _law_e = "قانون معرفت حجت" if _fig_e == "حجت" else \
+            f"قانون معرفت حجت {_fig_e}"
+        out = [_law_e, f"نشانه‌های شناخت {_fig_e}",
+               f"{_fig_e} وصیت پرچم علم",
+               f"چگونه {_fig_e} را بشناسیم",
+               "قانون معرفة الحجة الوصية الراية"] + out
     # definitional questions (v167): «X یعنی چه / معنای X /
     # مراد از X» false-refused (عرش/همزه live v166) although
     # the definition sits in the library in یعنی/مراد wording;
@@ -6734,6 +6962,58 @@ def _order_by_priority(hits: list[tuple[Chunk, float]]) -> list[tuple[Chunk, flo
     Stable: relevance order is preserved inside each tier."""
     return sorted(hits, key=lambda x: (0 if _chunk_lang(x[0]) == "fa" else 1,
                                        _type_rank(x[0])))
+
+def _priority_bonus(ch: Chunk) -> float:
+    """v182 evidence/sentence weighting for the owner's source
+    priority. Display order alone did not stop article-dominated
+    answers (watchdog 2027-01-01 «نشانه‌های شناخت یمانی»: 7 of 8
+    cited sources articles, the one book near the end) because
+    sentence/evidence selection ranked by relevance only. The
+    bonus is a tie-breaker-scale nudge, not a relevance override:
+    a clearly direct article sentence (score gap > ~1.4) still
+    beats a marginal book sentence, and no sentence is invented
+    or promoted past the existing qualification gates."""
+    bonus = 0.9 if _chunk_lang(ch) == "fa" else 0.0
+    rank = _type_rank(ch)
+    if rank == 0:      # Ahmed Al-Hassan's book
+        bonus += 1.4
+    elif rank == 1:    # other book (Ansar etc.)
+        bonus += 1.1
+    return bonus
+
+def _article_sentence_cap(picked: list, hits: list,
+                          max_sentences: int) -> int | None:
+    """v182: cap on article sentences in the extractive base pick,
+    active only when book evidence actually qualifies (at least
+    two picked book sentences carrying topical overlap or solid
+    similarity). None = no cap: when no book qualifies, articles
+    are never dropped for priority's sake — the only answering
+    article always survives. Deferred article sentences refill
+    any slots the books leave empty, so the answer never thins."""
+    book_q = [p for p in picked
+              if _is_book(hits[p[1]][0])
+              and (p[3] >= 2 or p[4] >= 0.45)]
+    if len(book_q) < 2:
+        return None
+    return max(2, max_sentences // 3)
+
+def _related_language_order(related: list, prefer: str = "fa",
+                            want: int = 5) -> list:
+    """v182 «موضوع‌های نزدیک» language preference: preferred-
+    language related topics first (books before articles inside
+    each language); other-language related topics appear only
+    when the preferred language cannot field a decent list
+    (fewer than 3) — a raw Arabic 4th related topic of unclear
+    relevance beside three Persian ones was the watchdog defect.
+    When preferred-language related topics are scarce, the other
+    language fills the list rather than leaving it thin."""
+    pref = _order_by_priority(
+        [p for p in related if _chunk_lang(p[0]) == prefer])
+    other = _order_by_priority(
+        [p for p in related if _chunk_lang(p[0]) != prefer])
+    if len(pref) >= 3:
+        return pref[:want]
+    return (pref + other)[:want]
 
 def _clean_translation(text: str | None) -> str | None:
     """Strip translator meta-preamble («در ادامه، ترجمه روان و
@@ -8623,6 +8903,106 @@ def _clean_tok(t: str) -> str:
     t = t.strip("،.:؛؟!…•|\"")
     return re.sub(r"[ً-ٰٟ]", "", t)  # harakat: «اِفراد» compares as «افراد»
 
+# --- site-metadata sanitation -------------------------------------
+# Web-article chunks glue WordPress furniture into prose sentences
+# («از ali03131 / 6 می 2023 رابطهٔ_علائم_ظهور_با_شناخت_منجی_موعود
+# یکی از مهم‌ترین…», «… / 1 سپتامبر 2023 به‌قلم: شیخ عباس فتحیه
+# تاکنون…», watchdog 2027-01-01): author username, Gregorian byline
+# date, underscore title slug, به‌قلم author line, URLs. Strip the
+# furniture and keep the real sentence; a sentence still carrying
+# it is unreadable. Legit Latin (book names, B12, COVID19) and
+# Persian-digit dates stay untouched: a Latin id needs 3+ digits,
+# a slug needs letters around the underscore, and a Gregorian
+# month name counts only inside a byline / leading header date.
+_GREG_MONTHS = ("ژانویه|فوریه|مارس|آوریل|می|ژوئن|ژوئیه|اوت|آگوست|"
+                "سپتامبر|اکتبر|نوامبر|دسامبر|يناير|فبراير|أبريل|مايو|"
+                "يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر")
+_BYLINE_DATE = (r"(?:[0-9۰-۹]{1,2}\s+(?:" + _GREG_MONTHS + r")\s+"
+                r"[0-9۰-۹]{4}|[0-9]{4}[/-][0-9]{1,2}[/-][0-9]{1,2}"
+                r"|[0-9]{1,2}[/-][0-9]{1,2}[/-][0-9]{4})")
+_BYLINE_ID = r"(?:[A-Za-z][A-Za-z0-9_.\-]*|کاربر\s*[0-9۰-۹]*)"
+_SITE_BYLINE_RE = re.compile(
+    r"(?:از|توسط|نویسنده\s*[:：]?|به‌قلم\s*[:：]?|به\s+قلم\s*[:：]?)?"
+    r"\s*" + _BYLINE_ID + r"\s*/\s*" + _BYLINE_DATE
+    + r"|(?:از|توسط)\s+[\u0600-\u06FF]{2,}"
+      r"(?:\s+[\u0600-\u06FF]{2,}){0,2}\s*/\s*" + _BYLINE_DATE
+    + r"|" + _BYLINE_DATE + r"\s*/\s*(?:از\s+|توسط\s+)?" + _BYLINE_ID
+    + r"|(?:از|توسط)\s+" + _BYLINE_ID + r"\s+(?:در\s+)?"
+    + _BYLINE_DATE)
+_SITE_SLUG_RE = re.compile(r"[^\W\d_]_+[^\W\d_]")
+_SITE_URL_RE = re.compile(
+    r"(?:https?://|www\.)\S+|\S+@\S+\.\S+"
+    r"|\b[A-Za-z0-9\-]+\.(?:com|org|net|co|ir|info)(?:/\S*)?")
+_SITE_LATIN_ID_RE = re.compile(
+    r"\b(?:[A-Za-z]{2,}[0-9]{3,}[A-Za-z0-9]*"
+    r"|[0-9]{3,}[A-Za-z]{2,}[A-Za-z0-9]*)\b")
+_BYLINE_HEAD_RE = re.compile(
+    r"\s*(?:به‌قلم|به\s+قلم|نویسنده)\s*[:：]")
+_PROSE_STARTERS = {"تاکنون", "اکنون", "امروز", "دیروز", "سپس",
+                   "ابتدا", "نخست", "بنابراین", "همچنین", "یعنی",
+                   "چرا", "چون", "وقتی", "هر", "چه", "اینگونه",
+                   "بدین", "ترتیب", "در", "این", "آن", "با",
+                   "برای", "از", "به", "که", "و", "اما", "اگر",
+                   "پس", "تا", "بر", "را", "نیز", "هم"}
+
+
+def _has_site_metadata(s: str) -> bool:
+    t = s or ""
+    return bool(_SITE_BYLINE_RE.search(t)
+                or _SITE_URL_RE.search(t)
+                or _SITE_LATIN_ID_RE.search(t)
+                or _SITE_SLUG_RE.search(t)
+                or re.search(r"از\s+کاربر\s*[0-9۰-۹]", t)
+                or _BYLINE_HEAD_RE.match(t))
+
+
+def _strip_byline_author(t: str) -> str:
+    """«به‌قلم: شیخ عباس فتحیه تاکنون…» — drop the author line,
+    keep the glued prose. Name tokens are consumed only while
+    they cannot start prose (not common/verbish/starter words);
+    a comma after a name token ends the byline cleanly."""
+    m = re.search(r"(?:به‌قلم|به\s+قلم|نویسنده)\s*[:：]\s*", t)
+    if not m:
+        return t
+    toks = t[m.end():].split()
+    n = 0
+    while n < min(5, len(toks)):
+        w = _clean_tok(toks[n])
+        if len(w) < 2 or w in _COMMON_WORDS \
+                or w in _PROSE_STARTERS or _is_verbish(w) \
+                or re.search(r"[:：؟!.]", toks[n]):
+            break
+        n += 1
+        if toks[n - 1].endswith("،"):
+            break
+    if not n or len(toks) - n < 4:
+        return t
+    return (t[:m.start()] + " " + " ".join(toks[n:])).strip()
+
+
+def _strip_site_metadata(s: str) -> str:
+    """Remove site furniture from one sentence, keeping its real
+    content; furniture-only input returns ''. Sentences without
+    metadata return unchanged (fast path)."""
+    t = (s or "").strip()
+    if not t or not _has_site_metadata(t):
+        return t
+    t = _SITE_BYLINE_RE.sub(" ", t)
+    t = _SITE_URL_RE.sub(" ", t)
+    t = " ".join(tok for tok in t.split()
+                 if tok != "/" and not _SITE_SLUG_RE.search(tok))
+    t = _SITE_LATIN_ID_RE.sub(" ", t)
+    # author-only heads left without a date («از ali03131 …»,
+    # «از کاربر2 …»): username attribution is furniture, not prose
+    t = re.sub(r"^\s*(?:از|توسط)\s+(?:[A-Za-z][A-Za-z0-9_.\-]*\d"
+               r"[A-Za-z0-9_.\-]*|کاربر\s*[0-9۰-۹]*)\s*[/\-–—]?\s*",
+               "", t)
+    t = re.sub(r"^\s*" + _BYLINE_DATE + r"\s*[/\-–—:]?\s*", "", t)
+    t = _strip_byline_author(t)
+    t = re.sub(r"\s+", " ", t).strip(" /-–—:،")
+    return re.sub(r"\s+([.،؛:؟!])", r"\1", t)
+
+
 @lru_cache(maxsize=8192)
 def _sentence_readable_raw(s: str) -> bool:
     """One display gate for every sentence a reader may see. Catches
@@ -8637,6 +9017,11 @@ def _sentence_readable_raw(s: str) -> bool:
     # passage sentences, not part of the sentence judged
     s = s.lstrip("… ").lstrip(".")
     if not s:
+        return False
+    # site furniture still inside the sentence (byline username/
+    # date, underscore slug, URL): cleaning strips it upstream;
+    # unstripped, the sentence must not reach the reader
+    if _has_site_metadata(s):
         return False
     if _is_reversed_text(s):
         return False
@@ -11396,7 +11781,8 @@ def _display_sentences(text: str, drop_leading_fragment: bool = False) -> list[t
                   r"\1 (\2) ", text)
     raw = []
     for s in split_sentences(text):
-        s = _strip_site_header(_strip_imprint_prefix(s.replace("ـ", "")))
+        s = _strip_site_metadata(_strip_site_header(
+            _strip_imprint_prefix(s.replace("ـ", ""))))
         s = s.replace("¥", "").replace("|", " ") \
             .replace("\ufffe", "").replace("\uffff", "") \
             .replace("االله", "الله").replace("هللا", "الله") \
@@ -15060,7 +15446,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 238  # v181 DF-transient gates + prune-before-rescue + final-gate timing/cache
+_ANSWER_LOGIC_VERSION = 239  # v182 watchdog: site-metadata strip, books-before-articles, identity-recognition facet
 
 _CACHE_PURGED = [False]
 
@@ -16857,6 +17243,10 @@ def _clean_answer_text_raw(text: str) -> str:
                     "", s)
                 s = re.sub(r"^\s*(?:پرسش|پاسخ|سؤال|سوال|جواب)"
                            r"\s*[:：]\s*", "", s)
+                # site byline/slug/URL furniture glued into the
+                # sentence («از ali03131 / 6 می 2023 رابطهٔ_…»):
+                # keep the real content, drop the furniture
+                s = _strip_site_metadata(s)
                 if re.match(r"^\s*(?:پدر|پسر|مادر|دختر|راوی|سائل)"
                             r"\s*[:：]", s) and len(s.split()) <= 8:
                     continue
@@ -17110,6 +17500,12 @@ def _ensure_related(query: str, result: dict) -> dict:
             _dedup_rel.append((_ch, _sc))
         related = _dedup_rel
         if related:
+            # v182: Persian related first; raw Arabic related
+            # only when Persian related topics are insufficient
+            # (an Arabic question mirrors the preference)
+            related = _related_language_order(
+                related,
+                prefer="ar" if _arabic_dominant(query) else "fa")
             if related != (result.get("related") or []):
                 result = dict(result)
                 result["related"] = related
@@ -17137,6 +17533,14 @@ def _ensure_related(query: str, result: dict) -> dict:
         _picked_keys: set = set()
         _picked_labels: set = set()
         _checked = 0
+        # v182: spend the bounded display-check budget on
+        # preferred-language, book-first candidates first, so
+        # Persian related topics are found before raw Arabic
+        # ones fill the list
+        _prefer = "ar" if _arabic_dominant(query) else "fa"
+        pool = sorted(pool, key=lambda p: (
+            0 if _chunk_lang(p[0]) == _prefer else 1,
+            _type_rank(p[0])))
         for ch, sc in pool:
             if len(picked) >= 5 or _checked >= 24:
                 break
@@ -17160,7 +17564,8 @@ def _ensure_related(query: str, result: dict) -> dict:
         print(f"related ensure: was empty, refill added "
               f"{len(picked)} from pool {len(pool)}", flush=True)
         result = dict(result)
-        result["related"] = _order_by_priority(picked)
+        result["related"] = _related_language_order(
+            picked, prefer=_prefer)
         return result
     except Exception as e:
         print(f"related ensure failed: {e}", flush=True)
@@ -18000,6 +18405,19 @@ def _missing_facet_terms(query: str, fail: list,
                     terms.append(_syn)
         terms += [t for t in ("ارکان", "مبطلات", "نیت")
                   if t not in ans_toks]
+    # identity-recognition supplement (v182): the head
+    # failure is a generic ظهور-sign head; the supplement
+    # scan takes terms[:2], and [یمانی, نشانه] would only
+    # re-find ظهور material — قانون/وصیت retrieve the
+    # recognition sentence itself (قانون معرفت حجت carries
+    # neither یمانی nor نشانه as its binding word)
+    if _identity_recognition_figure(query) and (
+            set(fail) & {"head_missing", "head_offtopic",
+                         "topic_missing", "thin_answer"}
+            or any(f.startswith("facet_missing")
+                   for f in fail)):
+        terms = ["قانون", "وصیت"] + [
+            t for t in terms if t not in ("قانون", "وصیت")]
     seen, out = set(), []
     for t in terms:
         if t not in seen:
