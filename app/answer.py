@@ -5470,8 +5470,8 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                 "نصاب", "حدنصاب", "عشر", "مقدار"}:
             sc -= 16.0
         if "اضطرار" in toks and not toks & {
-                "وجب", "ذراع", "نصاب"}:
-            sc -= 8.0
+                "وجب", "ذراع", "نصاب", "معادل"}:
+            sc -= 20.0
         # equivalence statement («آب کر: معادل 457 لیتر است
         # یا … سه وجب») is the amount itself
         if has_rare and "معادل" in toks and toks & {
@@ -5480,8 +5480,20 @@ def _direct_head_score_raw(query: str, s: str) -> float:
         # impurity case («اگر مقدار آب نجس شده را به حد کر
         # برسانیم پاک نمی‌شود») states a ruling about the
         # amount, not the amount
-        if "چگالی" in toks and not has_rare:
+        # v199 note: nisab head bonus tried, caused local
+        # refusal via substance gate; reverted same round
+        # purification instruction («حتما باید به‌یک‌باره
+        # به‌اندازۀ کر آب اضافه شود») headed آب کر چقدر;
+        # an imperative about adding water is not the amount
+        if "اضافه شود" in _s and not toks & {
+                "معادل", "لیتر", "وجب"}:
             sc -= 12.0
+        # v199: density footnote («اگر چگالی آب مشخص نباشد
+        # معادل یک کیلوگرم…») headed آب کر چقدر although the
+        # equivalence sentence followed; has_rare was true via
+        # آب itself, so the guard never fired
+        if "چگالی" in toks:
+            sc -= 20.0
         if toks & {"نجس", "نجاست", "پاک"} and not toks & {
                 "معادل", "وجب", "نصاب", "حدنصاب"}:
             sc -= 12.0
@@ -7164,7 +7176,11 @@ def _synonym_expansions(query: str) -> list[str]:
         # chapter, their material sits under دفع حسد/معوذتین/
         # فتح wording and the pool carried only writing/
         # medical instruction sentences (local v155/v196)
-        out = [f"تفسیر سوره {_sn}"] + [
+        # v199: سبب نزول phrasing front: مسد material is the
+        # سبب نزول discussion (دفاع از قرآن/دفاع از رسول خدا),
+        # pool carried only an ام جمیل mention and refused
+        out = [f"تفسیر سوره {_sn}",
+               f"سبب نزول سوره {_sn}"] + [
             f"سوره {_sn} {_syn}"
             for _syn in _SYNONYMS.get(_sn, [])[:3]] + [
             f"سوره {_sn} تفسیر",
@@ -7194,6 +7210,31 @@ def _synonym_expansions(query: str) -> list[str]:
             w in (query or "") for w in ("قسم", "سوگند", "یمین", "حلف")):
         out = ["کفاره قسم", "کفاره شکستن قسم اطعام ده مسکین",
                "كفارة الحلف", "کفاره یمین"] + out
+    # quantity-tax phrasings first (v199): «زکات گندم چقدر
+    # است» pool carried payment/recipient chapters and a riba
+    # sentence, never the نصاب sentence (احکام نورانی ج۲:
+    # «زکات واجب نمی‌شود مگر در جنس‌های چهارگانه: گندم…»);
+    # the nisab/amount vocabulary is the recall path for every
+    # چقدر tax question, front so the cap reaches it
+    if any(w in (query or "") for w in ("چقدر", "مقدار",
+                                        "نصاب")) and any(
+            w in (query or "") for w in ("زکات", "خمس",
+                                         "فطریه")):
+        _tax = "زکات" if "زکات" in (query or "") else \
+            ("خمس" if "خمس" in (query or "") else "فطریه")
+        _tt = [t for t in sorted(
+            set(content_tokens(query)), key=lambda t: _token_df(t))
+            if t not in (_tax, "چقدر", "مقدار", "نصاب", "است",
+                         "چیست", "حکم")
+            and t not in _QUESTION_WORDS
+            and 0 < _token_df(t) <= _specific_df_cap()][:1]
+        if _tt:
+            # one front only: three front phrasings displaced
+            # the anchor-pair searches and the answer refused
+            # locally (v199 probe)
+            out = out + [f"نصاب {_tax} {_tt[0]} کیلوگرم مقدار",
+                   f"مقدار {_tax} {_tt[0]} عشر نیم عشر",
+                   f"{_tax} {_tt[0]} واجب نمی‌شود مگر"]
     if "کوثر" in (query or ""):
         out = ["کوثر نهری در بهشت عطا کردیم",
                "إنا أعطيناك الكوثر فصل لربك وانحر",
@@ -16703,7 +16744,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 257  # v198: quantity nisab/unit head, definition-anchor, comparison head, ordinal conditions head, surah verse-subject
+_ANSWER_LOGIC_VERSION = 258  # v199: nisab-tax + surah sabab expansions front, density-footnote head
 
 _CACHE_PURGED = [False]
 
