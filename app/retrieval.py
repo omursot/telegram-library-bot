@@ -682,6 +682,37 @@ def _token_df(conn, token: str, total: int) -> int:
         _df_cache[key] = df
     return df
 
+def phrase_chunks(phrase: str, top_k: int = 6):
+    """v225 exact-phrase FTS lane: token/RRF search drops the
+    clean short identity chunk («سفیانی از فرزندان عتبه…»
+    AND-rank 52, phrase-rank 2); shape phrases keep word
+    order and function words."""
+    conn = _fts_ensure()
+    if conn is None:
+        return []
+    toks = [x.strip('«»"()،.:؛؟') for x in normalize(phrase).split()]
+    toks = [x for x in toks if x]
+    if len(toks) < 2:
+        return []
+    match = '"' + " ".join(toks).replace('"', "") + '"'
+    try:
+        rows = conn.execute(
+            "SELECT rowid, bm25(chunks_fts) AS rank FROM chunks_fts "
+            "WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?",
+            (match, top_k)).fetchall()
+        if not rows:
+            return []
+        rids = [r[0] for r in rows]
+        idmap = dict(conn.execute(
+            f"SELECT rowid, chunk_id FROM fts_ids WHERE rowid IN ({','.join('?' * len(rids))})",
+            rids).fetchall())
+        ids = [idmap[r[0]] for r in rows if r[0] in idmap]
+        by_id = {c.id: c for c in get_chunks_by_ids(ids)}
+        return [(by_id[i], 0.0) for i in ids if i in by_id]
+    except Exception:
+        return []
+
+
 def _fts_search_ids(query: str, top_k: int = 50,
                     and_only: bool = False) -> list[tuple[str, float]] | None:
     """FTS hit ids with scores (higher is better), or None if FTS is
