@@ -5328,10 +5328,28 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
         _case_acts_b = {"حج", "اعتکاف", "معتکف", "عمره", "قربانی",
                         "زیارت", "صدقه", "روزه"} - set(
                             content_tokens(query or ""))
-        if re.match(r"\s*(و\s+)?(اول|دوم|سوم|چهارم|پنجم|"
+        # v228: «مسئلۀ سوم: کسی که حجة‌الاسلام… به‌واسطۀ نذر…
+        # حج بر او واجب شده» is the same specific case with a
+        # مسئلۀ-numbered head; naming the topic does not make
+        # it the general conditions (diag v187-nazr)
+        if re.match(r"\s*(و\s+)?(?:مسائل\s+\S+\s*[:：]\s*)?"
+                    r"(?:مسئل[ةهۀ]\s+)?"
+                    r"(اول|دوم|سوم|چهارم|پنجم|"
                     r"ششم|هفتم|هشتم)\s*[:：]", s or "") and (
                 _stoks & _case_acts_b) and not (
                 _conditions_enumeration(query, s)):
+            return True
+        # v228: «اگر در هنگام نذر شرط کند که هر وقت خواست،
+        # نذر را بر هم بزند…» states one stipulation case,
+        # not the conditions list — the شرط‌کردن shape under
+        # a general conditions question is secondary even
+        # when its neighbouring act (اعتکاف) was pruned off
+        # the fragment. A real enumeration unit is exempt.
+        if re.search(r"اگر[^.؛]{0,80}شرط\s+"
+                     r"(?:کند|نماید|کرده|کنند|می‌کند|میکند)\b",
+                     s or "") and not (
+                _conditions_enumeration(query, s)) and not (
+                _is_enum_unit(s or "")):
             return True
     # v196 surah instruction secondary: writing-ritual /
     # medical-exam sentences naming the surah («در کاغذی
@@ -5970,8 +5988,11 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
         return True
     # reversed-bracket OCR garble («شرایط کامل ]نیمروز[ هنگام
     # زوالشود» headed شرایط صحت نماز, live v168): a ]…[ span
-    # is extraction damage, never a readable head/body sentence
-    if re.search(r"\][^\[\]]{2,40}\[", s or ""):
+    # is extraction damage, never a readable head/body
+    # sentence. v228: the span must be spaceless — between
+    # two legit citations ([۱]؛ پس نذر کودک… [۱]) the same
+    # pattern condemned every multi-citation enumeration unit
+    if re.search(r"\][^\[\]\s]{2,40}\[", s or ""):
         return True
     # همزه the letter (grammar/recitation) is not سوره همزه:
     # «جبریل با کسرۀ جیم و بدون همزه» / «تسهيل الهمزة» filled
@@ -6380,6 +6401,27 @@ def _binding_anchors(query: str) -> list:
     if _primary_topic_anchor(query) == "مصافحه" \
             and "مصافحه" not in cands:
         cands = ["مصافحه"]
+    # v228: the named topic itself is always a binding
+    # anchor, however frequent (آیات df>10000 was dropped,
+    # leaving the method participle خوانده as the ONLY
+    # anchor — every «خوانده می‌شود + رکعت» sentence, نافلۀ
+    # رمضان included, bound 100% while the real روش دوم
+    # bound nothing, diag v187-ayat). Chapter words
+    # (نماز/خمس/زکات/روزه) stay out when they are the whole
+    # topic: شرایط نماز keeps its no-constraint behaviour.
+    _prim_ba = _primary_topic_anchor(query)
+    if _prim_ba and _prim_ba not in cands \
+            and _prim_ba not in _GENERIC_ANCHORS \
+            and _prim_ba not in _title_b \
+            and _token_df(_prim_ba) > 0 \
+            and _prim_ba not in {"خمس", "زکات", "نماز", "روزه"}:
+        cands.append(_prim_ba)
+    # v228: method participles (خوانده/انجام/اقامه) state how
+    # the topic is done, never which topic it is; with a
+    # named topic present they are not binding anchors
+    if len(cands) > 1:
+        cands = [t for t in cands if t not in (
+            "خوانده", "انجام", "اقامه", "برگزار")] or cands
     nouns = [t for t in cands if not _is_act_infinitive(t)]
     out = [(t, 1.0 if (not nouns or t in nouns) else 0.35)
            for t in cands]
@@ -18745,7 +18787,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 295  # v227 bound identity, reverse-eq recall, citation-insensitive filler, cond-enum hardening, two-method gate (was 294 v226)
+_ANSWER_LOGIC_VERSION = 296  # v228 atomic conditions enumeration, method-unit completion, prim binding anchor, facet dedupe/lazy-wide/prefilter, search memo across top_k (was 295 v227)
 
 _CACHE_PURGED = [False]
 
@@ -20098,26 +20140,8 @@ def _facet_supplement(query: str, result: dict,
         # while the شطرنج conditional (literal قمار) passed
         def _missing_forms(t):
             return {t, "ال" + t} | _anchor_forms(t)
-        _pools = [(hits, False), (related, True)]
-        try:
-            _specs = [(" ".join(sorted(anchors)[:3])
-                       + " " + t, 14) for t in missing]
-            # intent expansions reach the direct passage the
-            # judged pool dropped (کوثر verse-meaning chunk
-            # judged as بنی‌امیه narrative, live v127)
-            _specs += [(e, 14) for e in
-                       _synonym_expansions(query)[:3]]
-            with _RETRIEVAL_SEM:
-                _wide_pool = []
-                _seen_w = set()
-                for _alt in search_many(_specs):
-                    for _ch, _sc in _alt:
-                        if _ch.id not in _seen_w:
-                            _seen_w.add(_ch.id)
-                            _wide_pool.append((_ch, _sc))
-            _pools.append((_scope_filter(query, _wide_pool), True))
-        except Exception:
-            pass
+        _pools = [(hits, False), (related, True),
+                  (None, True)]  # wide pool built lazily below
         for _pool_i, (pool, is_related) in enumerate(_pools):
             if _pool_i == 2 and best is not None and best[4] >= 40 \
                     and not (set(content_tokens(query or ""))
@@ -20130,12 +20154,49 @@ def _facet_supplement(query: str, result: dict,
                 # and the شروط enumeration chunk sat only in
                 # wide pool; a conditions question whose best
                 # is not itself an enumeration still scans wide
+            if pool is None:
+                # v228 lazy wide search: the wide pool is
+                # scanned only when hits/related produced no
+                # strong candidate; searching it upfront paid
+                # a full search_many on every facet call whose
+                # wide pool was never read (diag v187-speed)
+                try:
+                    _specs = [(" ".join(sorted(anchors)[:3])
+                               + " " + t, 14) for t in missing]
+                    # intent expansions reach the direct
+                    # passage the judged pool dropped (کوثر
+                    # verse-meaning chunk judged as بنی‌امیه
+                    # narrative, live v127)
+                    _specs += [(e, 14) for e in
+                               _synonym_expansions(query)[:3]]
+                    with _RETRIEVAL_SEM:
+                        _wide_pool = []
+                        _seen_w = set()
+                        for _alt in search_many(_specs):
+                            for _ch, _sc in _alt:
+                                if _ch.id not in _seen_w:
+                                    _seen_w.add(_ch.id)
+                                    _wide_pool.append(
+                                        (_ch, _sc))
+                    pool = _scope_filter(query, _wide_pool)
+                except Exception:
+                    pool = []
             for hi, (ch, _sc) in enumerate(pool):
-                if _pool_i == 2 and not any(
-                        _syn_match(ch.text or "",
-                                   _missing_forms(t))
+                # v228 raw-text prefilter for every pool (was
+                # wide-only): a candidate sentence must carry
+                # a missing form, so building the merged
+                # passage for a chunk whose text/title/section
+                # carries none is pure cost (100-400 merged
+                # builds per question, diag v187-speed)
+                if not any(
+                        _syn_match(
+                            (ch.text or "") + " "
+                            + (ch.title or "") + " "
+                            + (getattr(ch, "section", "")
+                               or ""),
+                            _missing_forms(t))
                         for t in missing):
-                    continue  # search hit without the facet term in-chunk
+                    continue  # no facet term in chunk
                 try:
                     ms = list(_merged_sentences(ch)["sentences"])
                     # display gates can drop the direct sentence
@@ -21029,6 +21090,165 @@ def _near_dup_of(p: str, others) -> bool:
         return False
 
 
+# --- v228 atomic conditions enumeration ----------------------
+# split_sentences cuts on «؛», so a complete numbered list
+# («دو شرط دارد: شرط اول: کامل بودن عقل؛ پس نذر کودک…؛ شرط
+# دوم: آزاد بودن؛ پس نذر برده…») reached prune/head as
+# fragments scoring -24/-34 (opener/item name no topic) and
+# every body gate shredded the list, leaving the neighbouring
+# اعتکاف/حج cases to head شرایط نذر (diag v187-nazr). The
+# list is one evidence unit: merge opener + items 1..N (with
+# their consequence pieces) before any per-piece judgement,
+# in prune and in head reorder alike. Only a COMPLETE
+# sequence merges; scattered ordinals stay scattered.
+_ENUM_ORDINAL_V = {"اول": 1, "اوّل": 1, "دوم": 2, "دوّم": 2,
+                   "سوم": 3, "سوّم": 3, "چهارم": 4,
+                   "پنجم": 5, "ششم": 6, "هفتم": 7,
+                   "هشتم": 8, "نهم": 9, "دهم": 10}
+_ENUM_NUMERAL_V = {"یک": 1, "دو": 2, "سه": 3, "چهار": 4,
+                   "پنج": 5, "شش": 6, "هفت": 7, "هشت": 8,
+                   "نه": 9, "ده": 10}
+_ENUM_OPENER_RE = re.compile(
+    r"(دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|[0-9۰-۹٠-٩]+)\s*"
+    r"(?:شرط|مورد|چیز|قسم|رکن)\s*"
+    r"(?:دارد|است|هستند|می‌باشد|میباشد)?\s*"
+    r"(?:\[[0-9۰-۹٠-٩]+\]\s*)?[:：]")
+_ENUM_ITEM_START_RE = re.compile(
+    r"\s*(?:شرط\s+|رکن\s+)?"
+    r"(اول|اوّل|دوم|دوّم|سوم|سوّم|چهارم|پنجم|ششم|هفتم|"
+    r"هشتم|نهم|دهم)\s*[:：]")
+_ENUM_ITEM_ANY_RE = re.compile(
+    r"(?<![\u0600-\u06FF])(?:شرط\s+|رکن\s+)?"
+    r"(اول|اوّل|دوم|دوّم|سوم|سوّم|چهارم|پنجم|ششم|هفتم|"
+    r"هشتم|نهم|دهم)\s*[:：]")
+
+
+def _enum_opener_count(p: str):
+    """Item count when piece p opens a numbered enumeration
+    near its start («دو شرط دارد:», «شامل هفت مورد است:»),
+    else None."""
+    m = _ENUM_OPENER_RE.search(p or "")
+    if not m or m.start() > 80:
+        return None
+    w = m.group(1)
+    if w in _ENUM_NUMERAL_V:
+        return _ENUM_NUMERAL_V[w]
+    try:
+        return int(w.translate(str.maketrans(
+            "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")))
+    except Exception:
+        return None
+
+
+def _is_enum_unit(p: str) -> bool:
+    """Piece already carrying a whole enumeration (opener +
+    >=2 item markers, or item 1 + >=2 further markers)."""
+    if not p:
+        return False
+    _items = len(_ENUM_ITEM_ANY_RE.findall(p))
+    if _items < 2:
+        return False
+    if _enum_opener_count(p):
+        return True
+    m = _ENUM_ITEM_START_RE.match(p)
+    return bool(m and _ENUM_ORDINAL_V[m.group(1)] == 1
+                and _items >= 3)
+
+
+def _atomic_enum_pieces(pieces: list) -> list:
+    """Merge consecutive fragments of one complete numbered
+    enumeration into a single piece. An unterminated
+    neighbouring ruling glued to the opener («مسئلۀ سوم: …
+    حکمش چنین است.( (۷۸) ) دو شرط دارد [۱]: شرط اول…») is
+    split off first, so it can never ride the list's score
+    to the head."""
+    # split a glued prefix off the opener
+    _split = []
+    for _p in pieces or []:
+        _m = _ENUM_OPENER_RE.search(_p or "")
+        if _m and _m.start() >= 30:
+            _pre = _p[:_m.start()].rstrip()
+            if _pre.endswith((")", "]", "؛", ".")) or \
+                    "مسئل" in _pre[:20]:
+                _split.append(_pre)
+                _split.append(_p[_m.start():].strip())
+                continue
+        _split.append(_p)
+    pieces = _split
+    out, i = [], 0
+    while i < len(pieces):
+        p = pieces[i]
+        count = _enum_opener_count(p)
+        if count and count >= 2 and not _is_enum_unit(p):
+            seen = {_ENUM_ORDINAL_V[g] for g in
+                    _ENUM_ITEM_ANY_RE.findall(p)}
+            unit, j, _cons = [p], i + 1, 0
+            while j < len(pieces):
+                q = pieces[j]
+                qm = _ENUM_ITEM_START_RE.match(q or "")
+                if qm:
+                    n = _ENUM_ORDINAL_V[qm.group(1)]
+                    if n in seen or n > count:
+                        break
+                    unit.append(q)
+                    seen.add(n)
+                    _cons = 0
+                    j += 1
+                    continue
+                # consequence piece of the current item
+                # («پس نذر کودک یا دیوانه صحیح نیست»): belongs
+                # to the list while the sequence is incomplete,
+                # plus one پس-consequence after the last item
+                if seen and _cons < 2 and not re.match(
+                        r"\s*مسئل[ةهۀ]\s", q or "") and (
+                        len(seen) < count or re.match(
+                            r"\s*(پس|بنابراین|در نتیجه|و حکم|"
+                            r"و نیز|همچنین)\b", q or "")):
+                    unit.append(q)
+                    _cons += 1
+                    j += 1
+                    continue
+                break
+            if len(seen) >= count and \
+                    sum(len(x) for x in unit) <= 2400:
+                out.append(" ".join(unit))
+                i = j
+                continue
+        # bare consecutive item sequence from اول (خمس
+        # اول: غنایم؛ دوم: …) with no opener piece present
+        m0 = _ENUM_ITEM_START_RE.match(p or "")
+        if m0 and _ENUM_ORDINAL_V[m0.group(1)] == 1 \
+                and not _is_enum_unit(p):
+            seen, unit, j = {1}, [p], i + 1
+            while j < len(pieces):
+                q = pieces[j]
+                qm = _ENUM_ITEM_START_RE.match(q or "")
+                if qm:
+                    n = _ENUM_ORDINAL_V[qm.group(1)]
+                    if n != max(seen) + 1:
+                        break
+                    unit.append(q)
+                    seen.add(n)
+                    j += 1
+                    continue
+                if re.match(r"\s*مسئل[ةهۀ]\s", q or ""):
+                    break
+                if unit[-1].rstrip().endswith("؛") or \
+                        re.match(r"\s*(پس|بنابراین)\b", q or ""):
+                    unit.append(q)
+                    j += 1
+                    continue
+                break
+            if len(seen) >= 3 and \
+                    sum(len(x) for x in unit) <= 2400:
+                out.append(" ".join(unit))
+                i = j
+                continue
+        out.append(p)
+        i += 1
+    return out
+
+
 def _prune_secondary(query: str, ans: str) -> str:
     """Drop secondary sentences from the composed answer body
     (quoted book questions, homonym traps, other subtypes'
@@ -21072,6 +21292,11 @@ def _prune_secondary(query: str, ans: str) -> str:
                 _p = _m.group(1).strip()
             _cat.append(_p)
         pieces = _cat
+        # v228: a complete numbered list is one unit before
+        # any per-piece gate (diag v187-nazr: fragments of
+        # «دو شرط دارد» scored -24/-34 and were shredded,
+        # leaving اعتکاف/حج cases as the whole body)
+        pieces = _atomic_enum_pieces(pieces)
         if len(pieces) < 2 and not (pieces and re.search(
                 r"(?:بیان داشتم|بیان کردم|گفته بودم)", pieces[0])
                 and "؛" in pieces[0]):
@@ -21085,6 +21310,11 @@ def _prune_secondary(query: str, ans: str) -> str:
         # the citation rides with the kept clause.
         _refined = []
         for _pi, _p in enumerate(pieces):
+            if _is_enum_unit(_p):
+                # v228: clause refinement must not re-shred
+                # the atomic enumeration on «؛»
+                _refined.append(_p)
+                continue
             _clauses = [c.strip() for c in re.split(
                 r"[؛;]|،\s*(?=زیرا\s)", _p) if c.strip()]
             if len(_clauses) < 2:
@@ -21219,6 +21449,7 @@ def _prune_secondary(query: str, ans: str) -> str:
                 return _ord_map[m.group(1)] if m else None
             _ords = [(_ord_num(p), p) for p in kept
                      if _ord_num(p) is not None
+                     and not _is_enum_unit(p)
                      and not _conditions_enumeration(query, p)]
             _nums = [n for n, _ in _ords]
             _consecutive = len(_nums) >= 2 and _nums == list(
@@ -21263,6 +21494,7 @@ def _prune_secondary(query: str, ans: str) -> str:
                 _kept_b = []
                 for _p_b, _sim_b in zip(kept, _sims_b):
                     if (_sim_b < 0.34 and _sim_b < _best_b - 0.18
+                            and not _is_enum_unit(_p_b)
                             and not _facet_carrying(query, _p_b)
                             and not re.match(
                                 r"\s*(اول|دوم|سوم|چهارم|پنجم|ششم|"
@@ -21477,6 +21709,18 @@ def _prune_secondary(query: str, ans: str) -> str:
             for _i, _q0 in enumerate(_ddc):
                 _nq = _norm_piece(_q0)
                 if _np and _nq and (_np in _nq or _nq in _np):
+                    # v228: an enumeration unit is never
+                    # replaced by one of its own fragments,
+                    # and a unit replaces a fragment of itself
+                    if _is_enum_unit(_q0) and \
+                            not _is_enum_unit(_p):
+                        _dup = True
+                        break
+                    if _is_enum_unit(_p) and \
+                            not _is_enum_unit(_q0):
+                        _ddc[_i] = _p
+                        _dup = True
+                        break
                     if len(_np) < len(_nq):
                         # citation rides to the kept clause
                         # (شطرنج composite cited at its tail,
@@ -21732,13 +21976,20 @@ def _enumeration_block(query: str, chunks):
                     _op = _mo.group(1).strip()
                     # subject-in-heading: «که شامل هفت مورد
                     # است:» + section «فصل اول: آنچه به آن
-                    # خمس تعلق می‌گیرد» -> complete opener
-                    if _op.startswith(("که ", "و ")):
+                    # خمس تعلق می‌گیرد» -> complete opener.
+                    # v228: same whenever the opener itself
+                    # names no topic form («دو شرط دارد:» in
+                    # section «حجی که با نذر، قسم و یا عهد
+                    # واجب می‌شود» must not ship as the
+                    # general نذر list unqualified)
+                    if _op.startswith(("که ", "و ")) or not any(
+                            f in _op for f in _forms):
                         _sec = re.sub(
                             r"^[^:：]{0,30}[:：]\s*", "",
                             getattr(c, "section", "") or "")
-                        if _sec and any(f in _sec
-                                        for f in _forms):
+                        if _sec and len(_sec) <= 90 and any(
+                                f in _sec for f in _forms) \
+                                and _sec.strip() not in _op:
                             _op = _sec.strip() + "، " + _op
                     _opener = _op
                     _opener_ch = c
@@ -21793,6 +22044,15 @@ def _enumeration_block(query: str, chunks):
                         _txt = re.split(
                             r"\sنکات?\s*[:：]",
                             _txt)[0].strip()
+                        # v228 dangling next-heading tail
+                        # («…به همین صورت است. مسائل سه‌گانه:»
+                        # shipped hanging in شرایط نذر)
+                        _txt = re.sub(
+                            r"(?:\.\s*|\s+)(?:مسائل|فصل|باب|"
+                            r"نکات?|توضیحات?|مثال|تنبیه)"
+                            r"[\u064b-\u0652]?"
+                            r"[^.:؛]{0,40}[:：]\s*$",
+                            ".", _txt).strip()
                         _txt = re.sub(
                             r"\(\s*\[[0-9۰-۹٠-٩]+\]\s*\)",
                             "", _txt)
@@ -21818,6 +22078,78 @@ def _enumeration_block(query: str, chunks):
         return None
     except Exception:
         return None
+
+
+def _complete_method_unit(ch, s: str) -> str:
+    """v228: a روش اول/دوم candidate cut at the chunk tail
+    («روش دوم: … تا پنج مرتبه ادامه دهد؛») is completed from
+    the merged passage: append following merged items while
+    the unit ends «؛» until a terminal «.» (سجده/تشهد/سلام),
+    readable/seam-guarded, capped ~700 chars. The candidate
+    was built from one chunk's sentences, so the continuation
+    in the neighbouring chunk never reached the answer and
+    روش دوم shipped truncated (diag v187-ayat)."""
+    try:
+        _m = re.match(r"\s*روش\s+(اول|دوم|سوم)\s*[:：]", s or "")
+        if not _m:
+            return s
+        if (s or "").rstrip().rstrip("»\"'’)]").endswith("."):
+            return s  # already terminal
+        _items = [str(x).strip() for x in
+                  _merged_sentences(ch).get("sentences") or []
+                  if str(x).strip()]
+        _mark = "روش " + _m.group(1)
+        _start = None
+        for _i, _it in enumerate(_items):
+            _pos = _it.find(_mark)
+            if _pos >= 0 and re.match(
+                    r"روش\s+(اول|دوم|سوم)\s*[:：]",
+                    _it[_pos:]):
+                # the merged item may carry the previous
+                # method's tail before the marker; the unit
+                # starts at the marker itself
+                _cand = _it[_pos:].strip()
+                if _sent_key(_cand)[:40] in _sent_key(s) or \
+                        _sent_key(s)[:40] in _sent_key(_cand):
+                    _start = (_i, _cand)
+                    break
+                if _start is None:
+                    _start = (_i, _cand)
+        if _start is None:
+            return s
+        _i, _unit = _start
+        # prefer the longer of candidate / merged copy
+        if len(s) > len(_unit):
+            _unit = s.rstrip()
+        _added = 0
+        while not _unit.rstrip().rstrip(
+                "»\"'’)]").endswith((".", "!", "؟")) \
+                and _added < 3 and _i + 1 < len(_items):
+            _nxt = _items[_i + 1].strip()
+            _i += 1
+            # an example/heading item is not a continuation
+            if re.match(r"\s*(مثال|مثالی|توضیح|نکته|مسئل[ةهۀ])"
+                        r"\b[^:：]{0,30}[:：]", _nxt):
+                break
+            # cut a trailing example that begins after a
+            # terminal sentence inside the continuation item
+            _ex = re.search(
+                r"\.\s+(?:مثال|مثالی برای|توضیح)\b", _nxt)
+            if _ex:
+                _nxt = _nxt[:_ex.start() + 1].strip()
+            # merged items already survived the passage
+            # display gates; re-judging readability here is
+            # DF-transient-sensitive and rejected the clean
+            # سجده/تشهد continuation in unit conditions
+            if len(_nxt) < 15:
+                break
+            if len(_unit) + 1 + len(_nxt) > 700:
+                break
+            _unit = _unit.rstrip() + " " + _nxt
+            _added += 1
+        return _unit if _added else s
+    except Exception:
+        return s
 
 
 def _thin_supplement(query: str, result: dict, final: str,
@@ -22159,15 +22491,41 @@ def _thin_supplement(query: str, result: dict, final: str,
         # answer missing its numbered list (خمس seven items,
         # only هفتم shipped) adopts opener+all items whole
         # as one cited unit, exempt from the 700ch/5 caps;
-        # per-sentence supplement would scatter/reject them
-        if cond_q and not head_only:
+        # per-sentence supplement would scatter/reject them.
+        # v228: the block HEADS the answer when the current
+        # head is not itself a conditions enumeration (it
+        # used to append after the اعتکاف/حج case head), and
+        # head_only may adopt it for a broken conditions
+        # head — per-sentence candidates are list fragments
+        # scoring -24/-34 and can never clear head+3.
+        _pm0_b = re.match(r"\s*بر اساس منابع\s*[:：]\s*",
+                          final or "")
+        _body0_b = final[_pm0_b.end():] if _pm0_b else final
+        _head0_b = next((x.strip() for x in _atomic_enum_pieces(
+            [p.strip() for p in split_sentences(_body0_b)
+             if p.strip()]) if x.strip()), "")
+        _head_enum_b = bool(_head0_b) and (
+            _conditions_enumeration(query, _head0_b)
+            or _is_enum_unit(_head0_b))
+        if cond_q and not (head_only and _head_enum_b):
             _block = _enumeration_block(
                 query, [c for c, _ in pool])
             if _block is not None:
                 _op_b, _seq_b, _op_ch_b = _block
+                # v228 citation/diacritic-insensitive presence
+                # check: the atomic unit already in the body
+                # («شرط اول: کامل بودن عقل [۱]؛ پس نذر کودک…»)
+                # did not substring-match the block item
+                # («شرط اول: کامل بودن عقل؛ پس نذرِ کودک…») and
+                # the whole list shipped twice (شرایط نذر)
+                def _norm_have(_x):
+                    return re.sub(r"[\s\u200c؛:،.]+", "", re.sub(
+                        r"\[[0-9۰-۹٠-٩]+\]|[\u064b-\u0652]",
+                        "", _x or ""))
+                _final_norm_b = _norm_have(final)
                 _have_b = sum(
                     1 for _t_b, _ in _seq_b
-                    if _t_b[:40] in final)
+                    if _norm_have(_t_b)[:40] in _final_norm_b)
                 if _have_b < len(_seq_b) // 2:
                     _hits_b = list(result.get("hits") or [])
                     _ids_b = {c.id for c, _ in _hits_b}
@@ -22202,15 +22560,49 @@ def _thin_supplement(query: str, result: dict, final: str,
                         final or "")
                     _body_b = final[_pm_b.end():] if _pm_b \
                         else final
-                    _keep_b = [
-                        _x_b for _x_b in split_sentences(
-                            _body_b)
-                        if _x_b.strip() and not re.match(
-                            r"\s*(اول|دوم|سوم|چهارم|پنجم|"
-                            r"ششم|هفتم|هشتم|نهم|دهم)\s*[:：]",
-                            _x_b)]
-                    _out_b = ("بر اساس منابع: "
-                              + " ".join(_keep_b + _parts_b))
+
+                    def _norm_b(_x):
+                        return re.sub(
+                            r"[\s\u200c؛:،.]+", "", re.sub(
+                                r"\[[0-9۰-۹٠-٩]+\]|"
+                                r"[\u064b-\u0652]",
+                                "", _x or ""))
+                    _block_norm_b = _norm_b(
+                        " ".join(_parts_b))
+                    _keep_b = []
+                    for _x_b in _atomic_enum_pieces([
+                            p.strip() for p in
+                            split_sentences(_body_b)
+                            if p.strip()]):
+                        if not _x_b.strip() or re.match(
+                                r"\s*(?:شرط\s+)?(اول|دوم|سوم|"
+                                r"چهارم|پنجم|ششم|هفتم|هشتم|"
+                                r"نهم|دهم)\s*[:：]", _x_b):
+                            continue
+                        # v228: fragments of the block itself
+                        # never duplicate beside it, and
+                        # specific-case pieces (مسئلۀ حج /
+                        # اگر…شرط کند) drop when the block
+                        # takes the head
+                        _nx_b = _norm_b(_x_b)
+                        if _nx_b and len(_nx_b) >= 25 and (
+                                _nx_b[:80] in _block_norm_b
+                                or _block_norm_b[:80]
+                                in _nx_b):
+                            continue
+                        if not _head_enum_b and \
+                                _secondary_sentence(
+                                    query, _x_b):
+                            continue
+                        _keep_b.append(_x_b)
+                    # v228: enumeration heads a conditions
+                    # answer whose head is not itself an
+                    # enumeration; an existing enumeration
+                    # head (مقدمات نماز / حج قران) is never
+                    # displaced
+                    _out_b = ("بر اساس منابع: " + " ".join(
+                        _keep_b + _parts_b if _head_enum_b
+                        else _parts_b + _keep_b))
                     print(f"thin supplement: enumeration "
                           f"block +{len(_seq_b)} items "
                           f"{len(final)}->{len(_out_b)} chars",
@@ -22352,6 +22744,16 @@ def _thin_supplement(query: str, result: dict, final: str,
                              r"گفته بودم|سلام علیکم)", s):
                     continue  # v215 author-meta/greeting
                     # re-added by thin supplement (عصر)
+                # v228 method/ordinal candidate as a merged
+                # unit: «روش دوم: … ادامه دهد؛» cut at the
+                # chunk tail completes from the neighbouring
+                # chunk (سجده/تشهد/سلام) before any gate
+                _is_method_ord = bool(
+                    method_q and not cond_q and not ruling_q
+                    and re.match(
+                        r"\s*روش\s+(اول|دوم|سوم)\s*[:：]", s))
+                if _is_method_ord:
+                    s = _complete_method_unit(ch, s)
                 # v225 clean identity sentence floor 25
                 # («سفیانی از فرزندان عتبه بن ابیسفیان
                 # است» 39ch died on the 40 floor by one)
@@ -22360,7 +22762,8 @@ def _thin_supplement(query: str, result: dict, final: str,
                     or _identity_referent_named(query, s))
                 if not ((20 if _clause_ok else
                          25 if _id_floor else 40)
-                        <= len(s) <= 420):
+                        <= len(s) <= (700 if _is_method_ord
+                                      else 420)):
                     continue
                 _sk = _sent_key(s)
                 if _sk in _have_keys or _sk in _seen_sent:
@@ -22457,6 +22860,20 @@ def _thin_supplement(query: str, result: dict, final: str,
                     if not (toks & {"رکعت", "شفع", "وتر",
                                     "ابتدا", "سپس", "ترتیب",
                                     "نیت"}):
+                        continue
+                    # v228 section naming another topic
+                    # («1- نافلۀ ماه رمضان» under نماز آیات)
+                    # with no prim binding in the sentence
+                    # itself is that section's material,
+                    # however many رکعت/خوانده words it has
+                    _sec_toks_m = set(content_tokens(
+                        getattr(ch, "section", "") or ""))
+                    if (_sec_toks_m & {"نافله", "نافلۀ",
+                                       "رمضان", "عید",
+                                       "استسقاء", "غفیله"}
+                            - set(content_tokens(q))) \
+                            and prim not in s \
+                            and not _method_bound:
                         continue
                 elif whois_q and not cond_q and not ruling_q:
                     # v225 align gate with identity floor:
@@ -22570,6 +22987,17 @@ def _thin_supplement(query: str, result: dict, final: str,
                             _rep = _fn(s)
                         except Exception:
                             _rep = None
+                        # v228: a repair that returns a
+                        # truncated prefix of the source
+                        # sentence («…شب‌های 21.» from the
+                        # 303-char نافله sentence) is not a
+                        # repair — the shipped sentence must
+                        # be whole or absent
+                        if _rep and len(_rep) < 0.9 * len(s) \
+                                and _sent_key(s).startswith(
+                                    _sent_key(_rep)[:60]):
+                            _rep = None
+                            continue
                         if _rep and _sentence_readable(_rep) \
                                 and not _seam_drop(_rep):
                             break
@@ -22659,7 +23087,7 @@ def _thin_supplement(query: str, result: dict, final: str,
                 # is near-duplicate of the در حضر body
                 # piece burying it, and promoting exactly
                 # that sentence to the head is the point
-                if not head_only and any(
+                if not head_only and not _is_method_ord and any(
                         toks and ht and len(toks & ht) /
                         max(1, min(len(toks), len(ht)))
                         >= 0.55 for ht in _have_toks):
@@ -22684,6 +23112,11 @@ def _thin_supplement(query: str, result: dict, final: str,
                 if re.search(r"(باطل|صحیح نیست|شرط است|"
                              r"شرط هست|حرام است|جایز نیست|"
                              r"متوقف)", s):
+                    rank += 6
+                # v228 a complete method unit (terminal «.»)
+                # outranks a truncated copy of the same روش
+                if _is_method_ord and s.rstrip().rstrip(
+                        "»\"'’)]").endswith("."):
                     rank += 6
                 if re.search(r"(شرط نیست|شروط نیست|"
                              r"شرط نمی‌باشد)", s):
@@ -22938,6 +23371,11 @@ def _head_direct_first(query: str, ans: str) -> str:
             _prefix = "بر اساس منابع: "
         pieces = [p.strip() for p in split_sentences(body)
                   if p.strip()]
+        # v228: enumeration fragments merge before head
+        # judgement — the old head must never be inserted
+        # inside a list, and an unterminated neighbouring
+        # ruling glued to the opener must not ride its score
+        pieces = _atomic_enum_pieces(pieces)
         if len(pieces) < 2:
             return ans
         # v218 conditional-announcement head: «اگر فکر می‌کند
@@ -23074,7 +23512,7 @@ def _head_direct_first(query: str, ans: str) -> str:
             if _secondary_sentence(query, p):
                 return True  # quoted question / homonym / other
                 # subtype never heads the answer (v122)
-            if re.search(r"\][^\[\]]{2,40}\[", p or ""):
+            if re.search(r"\][^\[\]\s]{2,40}\[", p or ""):
                 return True  # reversed-bracket OCR garble head
             if re.match(r"\s*(با|در|به|از)\s+(فقط\s+)?"
                         r"(می‌شود|میشود|است)\s+را\b", p or ""):
@@ -24004,8 +24442,17 @@ def answer_question(query: str, mode: str = "fast",
                     # v190: identical (fail, terms) retry
                     # cannot win (سحر ruling_missing supplement
                     # loop rescanned merged passages, 25s local)
+                    # v228: the dedupe set is shared across the
+                    # post-wide loop and final head repair too;
+                    # the answer hash in the key means an
+                    # adopted wide/rescue answer still rescans,
+                    # an unchanged answer never does (ذوالقرنین
+                    # facet x3 byte-identical, diag v187-speed)
                     _supp_key = (tuple(sorted(set(_fail))),
-                                 tuple(_missing_facets[:2]))
+                                 tuple(_missing_facets[:2]),
+                                 hash(_clean_answer_text(
+                                     result.get("answer")
+                                     or "")))
                     if _supp_key in _supp_seen:
                         print("substance: supplement skipped "
                               "identical retry", flush=True)
@@ -24316,8 +24763,12 @@ def answer_question(query: str, mode: str = "fast",
                 # second supplement pass: a wide-rescue answer
                 # can still lack the method/conditions facet
                 # sentence (degraded نماز شب, 2026-12-29)
-                _supp_seen2 = set()
+                # v228: shared dedupe with the first loop —
+                # an unchanged answer is not rescanned
+                _supp_seen2 = _supp_seen
                 for _supp_try in range(3):
+                    if _fg_equiv:
+                        break  # v228 final gate rebuilds
                     if _fail and set(_fail) <= {
                             "head_missing", "head_offtopic",
                             "unclean_head"} and len(
@@ -24349,9 +24800,12 @@ def answer_question(query: str, mode: str = "fast",
                             "found"):
                         break
                     _supp_key2 = (tuple(sorted(set(_fail))),
-                                  tuple(_missing_facets[:2]))
+                                  tuple(_missing_facets[:2]),
+                                  hash(_clean_answer_text(
+                                      result.get("answer")
+                                      or "")))
                     if _supp_key2 in _supp_seen2:
-                        break  # v190 identical retry
+                        break  # v190/v228 identical retry
                     _supp_seen2.add(_supp_key2)
                     _supp = _facet_supplement(
                         query, result, _missing_facets[:2])
@@ -24394,19 +24848,37 @@ def answer_question(query: str, mode: str = "fast",
                                   "found": False}
                         _fail = []
                 if "head_missing" in _fail and result.get(
-                        "found"):
+                        "found") and not (
+                        _fg_equiv and not (
+                            _COND_Q_WORDS & set(
+                                content_tokens(query or "")))):
                     # final head repair: supplement adoption
                     # gates rejected the direct sentence live
                     # (کوثر شارون head through v135) although
                     # the supplement itself finds it; a direct
-                    # head outranks fail-count arithmetic
+                    # head outranks fail-count arithmetic.
+                    # v228: under final-gate equivalence the
+                    # final gate's own thin/head supplement
+                    # rebuilds the head (adopted 6/6 in the
+                    # speed sample); the facet scan here bought
+                    # nothing (عصر/قبله/قمار 52.1s, 0 adopted).
+                    # Conditions questions keep the scan: the
+                    # شروط امام‌جمعه enumeration head was found
+                    # only here and thin supplement did not
+                    # rebuild it (local v228 regression)
                     _terms = _missing_facet_terms(
                         query, _fail,
                         _clean_answer_text(
                             result.get("answer") or ""))
+                    _hr_key = (tuple(sorted(set(_fail))),
+                               tuple(_terms[:2]),
+                               hash(_clean_answer_text(
+                                   result.get("answer")
+                                   or "")))
                     _supp = _facet_supplement(
                         query, result, _terms[:2]) if _terms \
-                        else None
+                        and _hr_key not in _supp_seen else None
+                    _supp_seen.add(_hr_key)
                     if _supp is not None:
                         _sstats = _supp.pop("_ground_stats", {})
                         _sscore, _sfail = _substance_score(
@@ -24513,6 +24985,20 @@ def answer_question(query: str, mode: str = "fast",
             # interpretation_thin; عصر homonym filler is kept
             # out candidate-side (identity binding in thin
             # supplement), not by starving the supplement.
+            # v228 missing-method completion before thin
+            # fill: the answer announces دو روش/روش اول with
+            # روش دوم absent — the missing piece sits first,
+            # not after a filler sentence chosen to reach
+            # 700 chars (نافلۀ رمضان filled نماز آیات, then
+            # روش دوم appended behind it, diag v187-ayat)
+            if _method_intent(query) \
+                    and "روش دوم" not in _final and (
+                        "دو روش" in _final
+                        or "روش اول" in _final):
+                _mfirst = _thin_supplement(
+                    query, result, _final, head_only=True)
+                if _mfirst is not None:
+                    _final, result["hits"] = _mfirst
             if len(_final) < 650 and not (
                     _interpretation_intent(query)
                     and "سوره" not in (query or "")

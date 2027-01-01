@@ -924,14 +924,20 @@ def search_many(specs: list[tuple[str, int]]) -> list[list[tuple[Chunk, float]]]
         return []
     # v120 per-question memo: wide rescue / facet supplement /
     # related refill re-searched identical phrasings (26-56s)
+    # v228 reuse across top_k: _gate sorts the full gated list
+    # then slices [:top_k] (no k-dependent walk), so a stored
+    # larger-k result serves any smaller k by slicing; the
+    # same phrasing at k=12/14/16/24/36 (thin/facet/wide/base)
+    # was re-searched from scratch each time (diag v187-speed)
     _memo = _SEARCH_MEMO
     _out: list = [None] * len(specs)
     _todo = []
     for _i, (_q, _k) in enumerate(specs):
-        _hit = _memo.get((_q, _k))
-        if _hit is not None:
-            _out[_i] = [(c, sc) for c, sc, _sm in _hit]
-            for c, _sc, _sm in _hit:
+        _hit = _memo.get(_q)
+        if _hit is not None and _hit[0] >= _k:
+            _rows = _hit[1][:_k]
+            _out[_i] = [(c, sc) for c, sc, _sm in _rows]
+            for c, _sc, _sm in _rows:
                 c._sem = _sm
         else:
             _todo.append(_i)
@@ -942,8 +948,12 @@ def search_many(specs: list[tuple[str, int]]) -> list[list[tuple[Chunk, float]]]
         _out[_i] = _r
         if len(_memo) > 256:
             _memo.clear()
-        _memo[specs[_i]] = [(c, sc, getattr(c, "_sem", 0.0))
-                            for c, sc in _r]
+        _q_i, _k_i = specs[_i]
+        _prev = _memo.get(_q_i)
+        if _prev is None or _k_i >= _prev[0]:
+            _memo[_q_i] = (_k_i, [(c, sc,
+                                   getattr(c, "_sem", 0.0))
+                                  for c, sc in _r])
     return _out
 
 _SEARCH_MEMO: dict = {}
