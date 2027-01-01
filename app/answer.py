@@ -4126,7 +4126,8 @@ def _homonym_only(query: str, s: str, anchors) -> bool:
 _MEANING_VOCAB = {"یعنی", "مراد", "مقصود", "منظور", "تفسیر", "آیه",
                   "نازل", "دلالت", "فاطمه", "نهر", "خیر",
                   "عطا", "هلاکت", "ابابیل", "پناه", "شر",
-                  "یتیم", "مسکین", "فتح", "پیروزی", "زلزله",
+                  "یتیم", "مسکین", "فتح", "پیروزی", "زلزال",
+                  "اثقالها", "مثقال",
                   "حطمه", "عیب", "طعن", "مال", "ثروت",
                   "تکاثر", "قبر", "همان", "محافظت", "حفظ",
                   "حسادت", "معوذتین", "اعوذ", "وسواس", "نزول",
@@ -4195,7 +4196,10 @@ _AUTHOR_META_RE = re.compile(
     # «در این مقاله سعی ما…») shipped in شب قدر body live
     # probe; it announces the text, it is not the answer
     r"|خواهیم گفت|خواهیم پرداخت|سخن خواهیم|در ادامه خواهیم"
-    r"|در این مقاله|در این نوشتار|در این فصل خواهیم)")
+    r"|در این مقاله|در این نوشتار|در این فصل خواهیم"
+    # v235 singular future discourse («بیان خواهم کرد»,
+    # «اکنون وقتش نرسیده») shipped in موسیقی body
+    r"|بیان خواهم کرد|وقتش نرسیده|اگر عمری باقی ماند)")
 
 
 def _drop_author_meta_sentences(text: str) -> str:
@@ -5390,7 +5394,9 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
                       # secondary, عصر answer stayed 157 chars)
                       "خسران", "خسر", "زیان", "تواصوا",
                       "آمنوا", "صالحات", "بالحق", "بالصبر",
-                      "خسار", "فاطمه"}) and not (
+                      "خسار"}) and not (
+            _sm_q.group(1) in ("کوثر", "قدر")
+            and "فاطمه" in _stoks) and not (
             # quoted-verse content («الله الصمد»: صمد کاملی
             # است…) is tafsir without naming the surah
             "«" in (s or "") and "»" in (s or "")) and not (
@@ -5400,7 +5406,14 @@ def _secondary_sentence_raw(query: str, s: str) -> bool:
             # مهدی narrative, facet-carrying, score 18) is not
             re.match(r"\s*(?:«|\()?\s*"
                      + re.escape(_sm_q.group(1)) + r"\b",
-                     s or "")):
+                     s or "")
+            # v235 event framing is not tafsir («زلزله و
+            # عذاب الهی در تهران… شاهد زلزله‌های زیادی
+            # هستیم»); subject exemption needs a meaning
+            # predicate, not a present-day event report
+            and not any(x in (s or "") for x in (
+                "این روزها", "شاهد", "هستیم", "آمد",
+                "رخ داد", "در تهران"))):
         return True
     _sn2 = (s or "").replace("ك", "ک").replace("ي", "ی")
     # identity-recognition question («نشانه‌های شناخت
@@ -6769,9 +6782,14 @@ def _method_intent(query: str) -> bool:
     می‌شود): the composition/method sentence must head
     the answer, not an edge case (اگر اذان صبح شود…)."""
     q = query or ""
-    return any(w in q for w in ("چگونه", "چطور", "کیفیت")) \
-        and any(w in q for w in ("خوانده", "انجام", "به‌جا",
-                                 "بجا", "اقامه", "عمل"))
+    # v235: «غسل جنابت چگونه است؟» is a method question too;
+    # prayer-only second-word gate left وضو/تیمم/غسل چگونه
+    # است classified non-method, conditional headed
+    if any(w in q for w in ("حکم", "شرایط", "چرا", "فضیلت",
+                            "بشناس", "شناخت", "تفسیر")):
+        return False
+    return any(w in q for w in ("چگونه", "چطور", "کیفیت",
+                                "نحوه"))
 
 
 def _historical_location_narrative(query: str, s: str) -> bool:
@@ -7276,6 +7294,25 @@ def _direct_head_score_raw(query: str, s: str) -> float:
                 "شرط نیست", "لازم نیست")) and not any(
                 w in q for w in ("نیست", "لازم")):
             sc -= 6.0
+    # v235 general method shape: «چگونگی غسل کردن: پنج چیز
+    # در غسل واجب است: نیت…» heads چگونه questions; an
+    # اگر-case or مستحبات section does not
+    if _method_intent(q):
+        _sm235 = s or ""
+        if re.search(r"(چگونگی|کیفیت|نحوه|روش|طریقه)\s+"
+                     r"[\u0600-\u06FF ]{0,30}[:：]", _sm235) \
+                or re.search(
+                    r"(یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|"
+                    r"[0-9۰-۹]+)\s+(چیز|مورد|رکن|شرط)[^.؛]{0,40}"
+                    r"(واجب|لازم) است\s*[:：]", _sm235):
+            sc += 14.0
+        if re.match(r"\s*(اگر|هرگاه|چنانچه)\b", _sm235) \
+                and not any(w in q for w in (
+                    "اگر", "باطل", "در چه صورت")):
+            sc -= 12.0
+        if re.match(r"\s*مستحبات?\b", _sm235) and not any(
+                w in q for w in ("مستحب", "آداب")):
+            sc -= 12.0
     # v205 method head: چگونه خوانده می‌شود is headed by the
     # composition («نماز شب هشت رکعت است، به اضافۀ دو رکعت
     # شفع و یک رکعت وتر»), not by an edge case («اگر اذان
@@ -9034,6 +9071,10 @@ _SYNONYMS = {
     "شرط‌بندی": ["قمار", "رهان"],
     "بیع": ["خریدوفروش", "معامله", "تجارت"],
     "حجاب": ["پوشش", "پوشانیدن", "پوشاندن"],
+    # v235 سوره زلزله material (verse quote only, no tafsir
+    # chapter) sits under زلزال/إذا زلزلت/اثقالها
+    "زلزله": ["زلزال", "الزلزلة", "إذا زلزلت", "اثقالها",
+              "مثقال ذره"],
 }
 
 # Facet vocabulary: the word(s) the sources use for the very
@@ -19079,7 +19120,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 302  # v234 neighbour-guard query subtraction, modifier-facet suppression, conditions source-phrasing expansions, nested-facet head demotion, separated عبارت‌اند از opener, short nominal enum items, +-8 heading reachable, prune complete-set coherence, stated-count completeness trigger (was 301 v233)
+_ANSWER_LOGIC_VERSION = 303  # v234 neighbour-guard query subtraction, modifier-facet suppression, conditions source-phrasing expansions, nested-facet head demotion, separated عبارت‌اند از opener, short nominal enum items, +-8 heading reachable, prune complete-set coherence, stated-count completeness trigger (was 301 v233)
 
 _CACHE_PURGED = [False]
 
@@ -22084,6 +22125,15 @@ def _prune_secondary(query: str, ans: str) -> str:
                              r"[^.؛]{0,30}[:：]\s*[0-9۰-۹]"
                              r"\s*(?:\[[0-9۰-۹٠-٩]+\])?"
                              r"\s*[.؛]?\s*$", p or ""):
+                    continue
+                # v235 counted noun = topic noun itself
+                # («غسلهای واجب شش غسل است: 1») stub
+                if re.search(r"(?:یک|دو|سه|چهار|پنج|شش|هفت|"
+                             r"هشت|نه|ده|[0-9۰-۹]+)\s+"
+                             r"[\u0600-\u06FF]+\s+است\s*[:：]"
+                             r"\s*[0-9۰-۹]\s*"
+                             r"(?:\[[0-9۰-۹٠-٩]+\])?\s*[.؛]?\s*$",
+                             p or ""):
                     continue
                 _om2 = _ORD_ITEM_START_RE.match(p or "")
                 if _om2:
