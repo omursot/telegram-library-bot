@@ -4199,7 +4199,13 @@ _AUTHOR_META_RE = re.compile(
     r"|در این مقاله|در این نوشتار|در این فصل خواهیم"
     # v235 singular future discourse («بیان خواهم کرد»,
     # «اکنون وقتش نرسیده») shipped in موسیقی body
-    r"|بیان خواهم کرد|وقتش نرسیده|اگر عمری باقی ماند)")
+    r"|بیان خواهم کرد|وقتش نرسیده|اگر عمری باقی ماند"
+    # v237 fresh: article framing heads («هدف پرداختن به
+    # آیۀ آخر سورۀ تکاثر است…», «چگونگی آن را در سؤالات
+    # بعدی خواهیم خواند» سجده سهو) announce the text
+    r"|خواهیم خواند|خواهیم دید|در سؤالات بعدی|در سوالات بعدی"
+    r"|در پرسش بعدی|هدف پرداختن|هدف این مقاله"
+    r"|مقصود پرداختن)")
 
 
 def _drop_author_meta_sentences(text: str) -> str:
@@ -4207,16 +4213,23 @@ def _drop_author_meta_sentences(text: str) -> str:
     body; a composite still carrying the meaning clause
     («منظور از انسان…؛ آنچه… بیان داشتم») stands — prune
     owns clause-level removal there."""
-    pieces = [x.strip() for x in split_sentences(text or "")
+    _pm237 = re.match(r"\s*بر اساس منابع\s*[:：]\s*",
+                      text or "")
+    _body237 = text[_pm237.end():] if _pm237 else (text or "")
+    pieces = [x.strip() for x in split_sentences(_body237)
               if x.strip()]
-    if len(pieces) < 2:
-        return text
     kept = [x for x in pieces
             if not _AUTHOR_META_RE.search(x)
             or "منظور از" in x or "مراد از" in x]
-    if not kept or len(kept) == len(pieces):
+    if len(kept) == len(pieces):
         return text
-    return " ".join(kept)
+    if not kept:
+        # v237 all-meta body (تکاثر هدف پرداختن alone):
+        # empty stub lets topic guard refuse / supplement
+        # rescue fetch real tafsir, meta never ships alone
+        return "بر اساس منابع:" if _pm237 else ""
+    return ("بر اساس منابع: " if _pm237 else "") + \
+        " ".join(kept)
 
 
 def _is_interrogative_sentence(s: str) -> bool:
@@ -6790,11 +6803,23 @@ def _incidental_only(query: str, s: str,
             return False
         for _m in _mentions:
             _pre = _s[max(0, _m.start() - 40):_m.start()]
-            if not re.search(
+            if re.search(
                     r"(حتی اگر|اگرچه|از روی|به خاطر|به‌سبب|"
                     r"به سبب|به‌خاطر|در حال|در حالت)\s*"
                     r"[^.؛،]{0,24}$", _pre):
-                return False
+                continue
+            # v237 example inside a parenthesis («مثل
+            # آشکارا گناه نکردن ـ‌همانند خوردن خوک…» inside
+            # the اهل ذمه/مسجد ruling headed حکم خوردن
+            # گوشت خوک): topic is an example, the ruling
+            # subject sits outside the parenthesis
+            _open237 = _s.rfind("(", 0, _m.start())
+            _close237 = _s.find(")", _m.end())
+            if _open237 >= 0 and _close237 > _m.end() and \
+                    re.search(r"(مثل|همانند|مانند|از جمله)",
+                              _s[_open237:_m.start()]):
+                continue
+            return False
     return True
 
 
@@ -7192,6 +7217,16 @@ def _direct_head_score_raw(query: str, s: str) -> float:
             sc -= 10.0 if _frac_b == 0 else 7.0 * (1 - _frac_b)
         if _covered_b and _incidental_only(
                 query, s, _covered_b):
+            sc -= 18.0
+        # v237 ruling governs another act over the asked
+        # act («بر مرد واجب است او را از خوردن شراب، گوشت
+        # خوک… منع کند» headed حکم خوردن گوشت خوک): the
+        # ruling is منع همسر, not خوردن itself
+        if "حکم" in q and not (set(content_tokens(q)) & {
+                "منع", "نهی", "جلوگیری"}) and re.search(
+                r"(منع|نهی|جلوگیری)[^.؛]{0,24}"
+                r"(?:کند|کردن|نماید|شود)|از\s+\S+\s+"
+                r"(?:منع|نهی)\s+(?:کند|نماید)", s or ""):
             sc -= 18.0
         # definitional statement of the binding anchor is a
         # direct head for حکم/چیست alike («تقیه به معنی انجام
@@ -19207,7 +19242,7 @@ def _release_memory() -> None:
 # never-closed quotation, clean-tail substance floor, and the
 # final related-topics invariant (refill after dedupe/promotion/
 # rescue consumed the list).
-_ANSWER_LOGIC_VERSION = 308  # v236 imam arrangement secondary, قصد collocation, garble tail, facet-parent enum scope + gather repair, foreign ordinal demotion, incomplete block adoption (was 303 v235)
+_ANSWER_LOGIC_VERSION = 309  # v237 facet-definition head over parent enumeration (was 308 v236)
 
 _CACHE_PURGED = [False]
 
@@ -22757,6 +22792,153 @@ def _facet_parent_anchor(query: str):
     return None
 
 
+_FACET_SCOPE_CACHE = {}
+
+
+def _facet_scope_forms(query: str):
+    """(prim, parent, facet forms, parent forms) for a
+    sub-facet conditions question. Generic توانایی is not
+    a binding form on its own: «توانایی تشخیص حق از باطل»
+    binds neither استطاعت nor حج (diag v195-estetaat)."""
+    _hit237 = _FACET_SCOPE_CACHE.get(query or "")
+    if _hit237 is not None:
+        return _hit237
+    prim = _primary_topic_anchor(query)
+    parent = _facet_parent_anchor(query)
+    if not prim or not parent:
+        _out237 = (prim, parent, frozenset(), frozenset())
+        if len(_FACET_SCOPE_CACHE) > 256:
+            _FACET_SCOPE_CACHE.clear()
+        _FACET_SCOPE_CACHE[query or ""] = _out237
+        return _out237
+    facet = {prim} | set(_SYNONYMS.get(prim, []))
+    for _grp in _FACET_TERMS.get(parent, []):
+        if prim in _grp:
+            facet |= set(_grp)
+    facet.discard("توانایی")
+    parent_forms = {parent} | {
+        x for x in _SYNONYMS.get(parent, [])
+        if x not in facet and x != "توانایی"}
+    _out237 = (prim, parent, frozenset(facet),
+               frozenset(parent_forms))
+    if len(_FACET_SCOPE_CACHE) > 256:
+        _FACET_SCOPE_CACHE.clear()
+    _FACET_SCOPE_CACHE[query or ""] = _out237
+    return _out237
+
+
+def _facet_form_bound(text: str, forms) -> bool:
+    t = re.sub(r"\[[0-9۰-۹٠-٩]+\]", " ", text or "")
+    t = t.replace("ي", "ی").replace("ك", "ک") \
+        .replace("\u200c", " ")
+    t = re.sub(r"[\u064b-\u0652]", "", t)
+    return any(f and f.replace("\u200c", " ") in t
+               for f in forms)
+
+
+def _facet_definition_sentence(query: str, s: str) -> bool:
+    """v237: sentence defining the asked sub-facet itself
+    («هر کس توشه و مرکب دارد مستطیع حج است»), as opposed
+    to the parent act's whole conditions list headed by
+    an unrelated first item (بلوغ و عقل). The shape is
+    the directness: its rule score (6) can never clear
+    the parent opener's enumeration score (22.5)."""
+    try:
+        if not any(w in (query or "")
+                   for w in ("شرایط", "شروط")):
+            return False
+        prim, parent, facet, parent_forms = \
+            _facet_scope_forms(query)
+        if not parent or not (20 <= len(s or "") <= 420):
+            return False
+        if re.match(
+                r"\s*(?:شرط\s+|رکن\s+)?(اول|دوم|سوم|چهارم|"
+                r"پنجم|ششم|هفتم|هشتم|نهم|دهم)\s*[:：]",
+                s or ""):
+            return False
+        if _secondary_sentence(query, s) \
+                or _garble_fragment_sentence(s):
+            return False
+        # the parent enumeration unit itself binds the
+        # facet downstream («سوم: زاد و راحله … شرط است»);
+        # it is context, never the definition sentence
+        if _is_enum_unit(s) or len(
+                _ENUM_ITEM_ANY_RE.findall(s or "")) >= 2:
+            return False
+        if not _facet_form_bound(s, facet):
+            return False
+        # a specific conditional case («اگر استطاعت ندارد
+        # خود را به سختی بیندازد…») is body substance,
+        # never the facet's definition head
+        if re.search(r"^\s*اگر\b", s or "") and not \
+                re.search(r"(یعنی|عبارت است|مراد|مقصود)",
+                          s or ""):
+            return False
+        if not (_facet_form_bound(s, parent_forms)
+                or _facet_form_bound(
+                    s, {f for f in facet if " " in f})):
+            return False
+        if re.search(
+                r"(یعنی|عبارت است از|عبارتست از|به معنای|"
+                r"به معنی|مراد از|مقصود از|تعریف)",
+                s or ""):
+            return True
+        # facet form predicated with a copula, in either
+        # order («مستطیع حج است» / «استطاعت … است»)
+        for _f in facet:
+            if re.search(
+                    re.escape(_f.replace("\u200c", " "))
+                    + r"[^.؛؟]{0,36}?"
+                    r"(?:است|می‌باشد|می باشد|باشد)\b",
+                    (s or "").replace("\u200c", " ")):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _facet_head_missing(query: str, final: str) -> bool:
+    """v237: sub-facet conditions answer headed by the
+    parent list whose opener + first item never bind the
+    asked facet (استطاعت headed by بلوغ/عقل). The list
+    may ship as context; it must not be the head when a
+    facet definition sentence exists in body/library."""
+    try:
+        prim, parent, facet, _pf = _facet_scope_forms(query)
+        if not parent or not any(
+                w in (query or "")
+                for w in ("شرایط", "شروط")):
+            return False
+        _pm = re.match(r"\s*بر اساس منابع\s*[:：]\s*",
+                       final or "")
+        _body = final[_pm.end():] if _pm else (final or "")
+        _pieces = _atomic_enum_pieces(
+            [p.strip() for p in split_sentences(_body)
+             if p.strip()], query)
+        if not _pieces:
+            return False
+        _head = _pieces[0]
+        if _facet_definition_sentence(query, _head):
+            # uncited definition head still needs the cited
+            # supplement copy (v195 tail sentence shipped
+            # with no [n]); cited head stands
+            return not re.search(
+                r"\[[0-9۰-۹٠-٩]+\]", _head)
+        if not (_is_enum_unit(_head)
+                or _conditions_enumeration(query, _head)
+                or _enum_opener_count(_head)):
+            return False
+        # judge opener + first item only: the atomic unit
+        # binds the facet far downstream (item چهارم
+        # elaboration names استطاعت), which does not make
+        # بلوغ/عقل the استطاعت head
+        _seg = re.split(
+            r"(?:شرط\s+)?دوم\s*[:：]", _head, maxsplit=1)[0]
+        return not _facet_form_bound(_seg, facet)
+    except Exception:
+        return False
+
+
 def _enum_incomplete_stated(query: str, final: str) -> bool:
     """v234: conditions answer whose head states a count
     («هفت شرط…») but whose body lacks the complete
@@ -23378,7 +23560,8 @@ def _thin_supplement(query: str, result: dict, final: str,
             # ordinals); stated-count incompleteness wins
             if len(_ords_t) >= 3 and _ords_t == set(
                     range(1, max(_ords_t) + 1)) and not \
-                    _enum_incomplete_stated(query, final):
+                    _enum_incomplete_stated(query, final) \
+                    and not _facet_head_missing(query, final):
                 return None
         ruling_q = any(w in q for w in ("حکم", "کفاره"))
         interp_q = _interpretation_intent(q)
@@ -23569,7 +23752,21 @@ def _thin_supplement(query: str, result: dict, final: str,
                      (f"{prim} رکعت است", 12),
                      (f"{_topic_m} ابتدا سپس", 12)]
         elif cond_q:
-            specs = ([(f"{prim} {_f}", 12)
+            _par237 = _facet_parent_anchor(query)
+            _facet_specs237 = []
+            if _par237:
+                # v237 definition recall: مستطیع sentence
+                # sits under توشه/مرکب wording, conditions
+                # specs retrieved only the parent list
+                _facet_specs237 = [
+                    (f"{_syn237} {_par237} است", 12)
+                    for _syn237 in _SYNONYMS.get(prim, [])[:2]
+                    if " " not in _syn237]
+                _facet_specs237 += [
+                    (f"تعریف {prim} {_par237}", 12),
+                    (f"{prim} یعنی {_par237}", 12),
+                    (f"{prim} {_par237} توانایی", 12)]
+            specs = _facet_specs237 + ([(f"{prim} {_f}", 12)
                       for _grp in _FACET_TERMS.get(prim, [])
                       for _f in _grp[:3]]
                      + [(f"شرایط وجوب {prim}", 12),
@@ -23809,7 +24006,8 @@ def _thin_supplement(query: str, result: dict, final: str,
                 _need_have_b = len(_seq_b) if \
                     _enum_incomplete_stated(query, final) \
                     else len(_seq_b) - 1
-                if _have_b >= _need_have_b:
+                if _have_b >= _need_have_b and not \
+                        _facet_head_missing(query, final):
                     # v229 complete enumeration already ships:
                     # the length floor must not pad it with
                     # case/anecdote filler (نذر 296->790, three
@@ -23842,7 +24040,9 @@ def _thin_supplement(query: str, result: dict, final: str,
                           flush=True)
                     return None
                 if head_only and _head_enum_b and not \
-                        _enum_incomplete_stated(query, final):
+                        _enum_incomplete_stated(query, final) \
+                        and not _facet_head_missing(
+                            query, final):
                     pass  # existing enum head never displaced
                     # (v234: a stated-count head with an
                     # incomplete/scrambled run is displaced
@@ -24072,9 +24272,14 @@ def _thin_supplement(query: str, result: dict, final: str,
                         r"\s*آیا\b", s):
                     continue  # interrogative, not evidence
                 if re.search(r"(?:بیان داشتم|بیان کردم|"
-                             r"گفته بودم|سلام علیکم)", s):
-                    continue  # v215 author-meta/greeting
-                    # re-added by thin supplement (عصر)
+                             r"گفته بودم|سلام علیکم)", s) or (
+                        _AUTHOR_META_RE.search(s)
+                        and "منظور از" not in s
+                        and "مراد از" not in s):
+                    continue  # v215/v237 author-meta/greeting
+                    # re-added by thin supplement (عصر/تکاثر:
+                    # prune left 14ch, supplement shipped the
+                    # هدف پرداختن framing as the whole answer)
                 # v228 method/ordinal candidate as a merged
                 # unit: «روش دوم: … ادامه دهد؛» cut at the
                 # chunk tail completes from the neighbouring
@@ -24230,7 +24435,8 @@ def _thin_supplement(query: str, result: dict, final: str,
                         or prim in (getattr(ch, "section", "")
                                     or "")
                         or _facet_carrying(query, s))
-                    if _ord_item:
+                    if _ord_item or _facet_definition_sentence(
+                            query, s):
                         pass
                     # v217: >=2 condition items bound to topic
                     # admit without shape word (توبه: پشیمانی+
@@ -24419,6 +24625,10 @@ def _thin_supplement(query: str, result: dict, final: str,
                         and not _remedy:
                     continue
                 score = _direct_head_score(query, s)
+                if _facet_definition_sentence(query, s):
+                    # v237 shape is directness (مستطیع حج
+                    # است scores 6 vs parent opener 22.5)
+                    score = max(score, 12)
                 if _exc:
                     score = max(score, 8)
                 if _tafsir_bound or _method_bound:
@@ -24621,6 +24831,19 @@ def _thin_supplement(query: str, result: dict, final: str,
             # never cleared the 12/head+3 bar against a
             # saturated narrative head (12); identity shape
             # is the directness here
+            _facet_def_h = (
+                _facet_head_missing(query, final)
+                and _facet_definition_sentence(
+                    query, _best_h[1]))
+            if _facet_head_missing(query, final):
+                _fd_cands = [
+                    x for x in cands
+                    if _facet_definition_sentence(
+                        query, x[1])]
+                if _fd_cands:
+                    _best_h = max(_fd_cands,
+                                  key=lambda x: (x[0], x[4]))
+                    _facet_def_h = True
             _whois_id_h = (
                 _WHOIS_RE.search(query or "")
                 and (_identity_referent_named(
@@ -24628,7 +24851,10 @@ def _thin_supplement(query: str, result: dict, final: str,
                     or _identity_description(
                         query, _best_h[1]))
                 and not _whois_head_identity(query, final))
-            if _whois_id_h:
+            if _facet_def_h:
+                if _best_h[4] < 8:
+                    return None
+            elif _whois_id_h:
                 if _best_h[4] < 8:
                     return None
             elif _best_h[4] < 12 \
@@ -24742,6 +24968,22 @@ def _head_direct_first(query: str, ans: str) -> str:
         # items of one list were present — a conditions
         # answer never opens mid-list when item 1 is there
         if any(w in (query or "") for w in ("شرایط", "شروط")):
+            # v237 facet definition heads over the parent
+            # enumeration; complete-run guard below returned
+            # the بلوغ/عقل opener untouched (استطاعت)
+            if _facet_definition_sentence(query, pieces[0]) \
+                    and re.search(
+                        r"\[[0-9۰-۹٠-٩]+\]", pieces[0]):
+                return ans
+            if _facet_head_missing(query, ans):
+                for _i_f in range(1, len(pieces)):
+                    if _facet_definition_sentence(
+                            query, pieces[_i_f]) and re.search(
+                            r"\[[0-9۰-۹٠-٩]+\]",
+                            pieces[_i_f]):
+                        pieces.insert(
+                            0, pieces.pop(_i_f))
+                        return _prefix + " ".join(pieces)
             def _ord_head(p):
                 m = re.match(
                     r"\s*(?:شرط\s+|رکن\s+)?"
@@ -25348,6 +25590,18 @@ def _final_topic_guard(query: str, pre_final: str,
         # Restore a pre-final sentence carrying it, else an
         # honest refusal. Synonym/base forms count (بانکی ->
         # بانک/ربا, استطاعت -> توانایی).
+        # v237 منظور clause is the tafsir itself once the
+        # meta carrier naming the surah is dropped
+        # (تکاثر: «منظور از این آیه فقط حسین بن علی است»,
+        # rare-name guard false-refused it)
+        _interp_clause237 = _interpretation_intent(query) \
+            and any(
+                ("منظور از" in _x or "مراد از" in _x
+                 or "مقصود از" in _x)
+                and len(set(content_tokens(_x)) - {
+                    "منظور", "مراد", "مقصود", "آیه", "این",
+                    "فقط", "است", "می‌باشد"}) >= 2
+                for _x in split_sentences(final or ""))
         _rare_missing = []
         for _t in sorted(_anchor_tokens(query)):
             if _t in _QUESTION_WORDS:
@@ -25365,7 +25619,9 @@ def _final_topic_guard(query: str, pre_final: str,
                              _SYNONYMS.get(_t[:-1], [])
                              if " " not in x}
             if not any(_f in (final or "")
-                       for _f in _forms_t):
+                       for _f in _forms_t) and not (
+                    _interp_clause237 and _t not in (
+                        "تفسیر", "سوره", "آیه")):
                 _rare_missing.append((_t, _forms_t))
         if _rare_missing:
             _cands_r = [x.strip() for x in
@@ -25405,7 +25661,8 @@ def _final_topic_guard(query: str, pre_final: str,
             # v216 tafsir meaning clause stands without
             # naming تفسیر/سوره/عصر once the author-meta
             # carrier is dropped (عصر منظور از انسان)
-            _interp_bound = _interpretation_intent(query) \
+            _interp_bound = _interp_clause237 or (
+                _interpretation_intent(query)
                 and any(
                     ("منظور از" in _x or "مراد از" in _x
                      or "مقصود از" in _x or "یعنی" in _x)
@@ -25417,7 +25674,7 @@ def _final_topic_guard(query: str, pre_final: str,
                         "پیروزی", "زلزله", "قبر", "تکاثر",
                         "ثروت", "محافظت", "حفظ", "معوذتین",
                         "اعوذ", "صمد", "احد"})
-                    for _x in split_sentences(final or ""))
+                    for _x in split_sentences(final or "")))
             if not _interp_bound and not any(
                     _f in (final or "") for _f in _forms_all):
                 _cands_a = [x.strip() for x in
@@ -25444,7 +25701,8 @@ def _final_topic_guard(query: str, pre_final: str,
                         "مال", "حطمه", "نهر", "فاطمه", "خیر",
                         "هلاکت", "ابابیل", "پناه", "شر", "یتیم",
                         "مسکین", "فتح", "پیروزی", "زلزله",
-                        "زمین", "قبر", "تکاثر", "ثروت",
+                        "زمین", "قبر", "تکاثر", "ثروت", "نعمت",
+                        "بازخواست", "حسین",
                         # v193 معوذتین refuge material: the
                         # library files فلق/ناس under معوذتین
                         # protection, not «تفسیر سوره فلق»;
@@ -25475,7 +25733,7 @@ def _final_topic_guard(query: str, pre_final: str,
             # (عصر: «منظور از انسان، جنس انسان می‌باشد» +
             # فاطمه/خسران body, surah name only in the meta)
             if not _bound:
-                _bound = any(
+                _bound = _interp_clause237 or any(
                     ("منظور از" in _x or "مراد از" in _x
                      or "مقصود از" in _x)
                     and (set(content_tokens(_x)) & {
@@ -25525,6 +25783,8 @@ def _final_topic_guard(query: str, pre_final: str,
             if len(_cond_vocab & set(
                     content_tokens(final or ""))) < 2:
                 return NOT_FOUND
+        if _interp_clause237:
+            return final
         prim = _primary_topic_anchor(query)
         if not prim:
             return final
@@ -25689,12 +25949,16 @@ def answer_question(query: str, mode: str = "fast",
                             _final_head_direct(
                                 query, _fin_c, strong=True)) \
                             or not _whois_head_identity(
+                                query, _fin_c) \
+                            or _facet_head_missing(
                                 query, _fin_c):
                         _head_c = _thin_supplement(
                             query, cached, _fin_c,
                             head_only=True)
                         if _head_c is not None:
                             _fin_c, cached["hits"] = _head_c
+                    _fin_c = _drop_author_meta_sentences(
+                        _fin_c)
                     _fin_c = _final_topic_guard(
                         query, _pre_c, _fin_c)
                     if _fin_c != NOT_FOUND:
@@ -26466,6 +26730,9 @@ def answer_question(query: str, mode: str = "fast",
                     # fail was cleared by facet adoption
                     # (سفیانی); identity head shape decides
                     or not _whois_head_identity(query, _final)
+                    # v237 parent-list head, facet definition
+                    # absent from body: supplement fetch
+                    or _facet_head_missing(query, _final)
                     # v225 desc-only head: ref upgrade scan
                     or (_WHOIS_RE.search(query or "")
                         and not _whois_head_referent(
@@ -26586,9 +26853,11 @@ def answer_question(query: str, mode: str = "fast",
                 _clean_answer_text(result.get("answer") or ""))
                 if x.strip()]
             if _head_sents and not _secondary_sentence(
-                    query, _head_sents[0]) and \
+                    query, _head_sents[0]) and (
                     _direct_head_score(
-                        query, _head_sents[0]) >= 15 and len(
+                        query, _head_sents[0]) >= 15
+                    or _facet_definition_sentence(
+                        query, _head_sents[0])) and len(
                         result.get("answer") or "") >= 700:
                 print("cache: head fails cleared by final gate",
                       flush=True)
